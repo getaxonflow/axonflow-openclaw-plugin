@@ -1,5 +1,5 @@
 /**
- * Unit tests for src/upgrade-prompt.ts — V1 Plugin Pro envelope handling.
+ * Unit tests for src/upgrade-prompt.ts — upgrade-envelope handling.
  *
  * Each test runs in a fresh tmp cache dir so the once-per-day stamp +
  * throttle file don't bleed across cases. Envelope fixtures match the
@@ -275,6 +275,88 @@ describe("upgrade-prompt", () => {
         // Throttle stamp present + future-dated.
         expect(fs.existsSync(path.join(cache, "throttle-until"))).toBe(true);
         expect(isThrottleActive(cache, Date.now())).toBe(true);
+      } finally {
+        rmCacheDir(cache);
+      }
+    });
+
+    it("labels the link Hosted Starter whatever upgrade.tier says (HostedStarter or the older Pro)", () => {
+      // 11.6.0+ servers send upgrade.tier "HostedStarter"; older ones "Pro".
+      // The plugin never branches on it: the lines it authors are identical.
+      const authored = (tier: string) => {
+        const cache = mkCacheDir();
+        try {
+          const { logger, calls } = makeLogger();
+          handleEnvelope({
+            status: 429,
+            body: {
+              ...dailyQuotaEnvelope,
+              upgrade: {
+                tier,
+                wording: "SERVER-WORDING",
+                compare_url: "https://getaxonflow.com/pricing/",
+                buy_url: "https://example.test/buy",
+              },
+            },
+            retryAfterHeader: "60",
+            logger,
+            cacheDir: cache,
+          });
+          return calls.filter((c) => c.kind === "info").map((c) => c.msg);
+        } finally {
+          rmCacheDir(cache);
+        }
+      };
+      const current = authored("HostedStarter");
+      const older = authored("Pro");
+      expect(current).toEqual(older);
+      expect(current).toEqual([
+        "[AxonFlow] SERVER-WORDING",
+        "[AxonFlow] Hosted Starter: https://example.test/buy",
+        "[AxonFlow] Compare plans: https://getaxonflow.com/pricing/",
+      ]);
+      for (const line of current) {
+        expect(line).not.toMatch(/\bPro\b/);
+        expect(line).not.toMatch(/licen[cs]e token/i);
+      }
+    });
+
+    it("falls back to Hosted Starter wording and the pricing page, never Pro or a price", () => {
+      const cache = mkCacheDir();
+      try {
+        const { logger, calls } = makeLogger();
+        const bare = { ...dailyQuotaEnvelope, error: "", upgrade: {} } as unknown as V1RateLimitEnvelope;
+        const result = handleEnvelope({ status: 429, body: bare, retryAfterHeader: "60", logger, cacheDir: cache });
+        expect(result.detected).toBe(true);
+        const infos = calls.filter((c) => c.kind === "info").map((c) => c.msg);
+        expect(infos).toEqual([
+          "[AxonFlow] Free-tier limit reached on AxonFlow. Hosted Starter raises this limit.",
+          "[AxonFlow] Hosted Starter: https://getaxonflow.com/pricing/",
+        ]);
+        for (const line of infos) {
+          expect(line).not.toMatch(/\bPro\b|\$\d/);
+        }
+      } finally {
+        rmCacheDir(cache);
+      }
+    });
+
+    it("uses compare_url as the link when the envelope carries no buy_url", () => {
+      const cache = mkCacheDir();
+      try {
+        const { logger, calls } = makeLogger();
+        handleEnvelope({
+          status: 429,
+          body: {
+            ...dailyQuotaEnvelope,
+            upgrade: { tier: "HostedStarter", wording: "W", compare_url: "https://example.test/compare", buy_url: "" },
+          },
+          retryAfterHeader: "60",
+          logger,
+          cacheDir: cache,
+        });
+        const infos = calls.filter((c) => c.kind === "info").map((c) => c.msg);
+        expect(infos).toEqual(["[AxonFlow] W", "[AxonFlow] Hosted Starter: https://example.test/compare"]);
       } finally {
         rmCacheDir(cache);
       }

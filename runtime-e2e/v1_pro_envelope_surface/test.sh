@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# V1 Plugin Pro envelope-surface runtime proof for the OpenClaw plugin.
+# Upgrade-envelope surface runtime proof for the OpenClaw plugin.
 #
 # Drives the plugin's REAL upgrade-prompt module (compiled
 # `dist/upgrade-prompt.js` after `npm run build`) against a REAL 429
@@ -30,8 +30,11 @@ AGENT_URL="${AGENT_URL:-https://try.getaxonflow.com}"
 REGION="${REGION:-us-east-1}"
 STACK="${STACK:-}"
 
-EXPECTED_WORDING="Pro raises this to 2,000/day"
-EXPECTED_BUY_URL="https://buy.stripe.com/bJe28qbztcdVchjdkw8k800"
+# AxonFlow 11.6.0+ wording and links: Hosted Starter is the only paid
+# Hosted plan, and upgrade.tier says "HostedStarter" (older servers said
+# "Pro"; the plugin never branches on it).
+EXPECTED_WORDING="Hosted Starter replaces the daily limit with a monthly allowance"
+EXPECTED_BUY_URL="https://getaxonflow.com/pricing/"
 
 UTC_TS=$(date -u +%Y%m%dT%H%M%SZ)
 EVIDENCE="$SCRIPT_DIR/EVIDENCE/$UTC_TS"
@@ -247,8 +250,10 @@ WORDING_SURFACED=$(jq -r 'if .result.wordingSurfaced == null then "null" else (.
 [ "$WORDING_SURFACED" = "true" ] || fail "handleEnvelope.result.wordingSurfaced != true on first call (got '$WORDING_SURFACED')"
 LOG_HAS_WORDING=$(jq -r --arg w "$EXPECTED_WORDING" '[.messages[] | select(contains($w))] | length' "$DRIVER_OUT")
 [ "$LOG_HAS_WORDING" -ge 1 ] || fail "logger did not receive the locked wording (got $LOG_HAS_WORDING matches)"
-LOG_HAS_URL=$(jq -r --arg u "$EXPECTED_BUY_URL" '[.messages[] | select(contains($u))] | length' "$DRIVER_OUT")
-[ "$LOG_HAS_URL" -ge 1 ] || fail "logger did not receive the locked buy URL (got $LOG_HAS_URL matches)"
+LOG_HAS_URL=$(jq -r --arg u "[AxonFlow] Hosted Starter: $EXPECTED_BUY_URL" '[.messages[] | select(. == $u)] | length' "$DRIVER_OUT")
+[ "$LOG_HAS_URL" -ge 1 ] || fail "logger did not receive '[AxonFlow] Hosted Starter: $EXPECTED_BUY_URL' (got $LOG_HAS_URL matches)"
+LOG_HAS_PRO=$(jq -r '[.messages[] | select(test("\\bPro\\b"))] | length' "$DRIVER_OUT")
+[ "$LOG_HAS_PRO" -eq 0 ] || fail "plugin output still mentions Pro ($LOG_HAS_PRO lines)"
 
 THROTTLE_FILE="$AXONFLOW_CACHE_DIR/throttle-until"
 if [ ! -f "$THROTTLE_FILE" ]; then
@@ -271,7 +276,7 @@ WORDING_RUN2=$(jq -r 'if .result.wordingSurfaced == null then "null" else (.resu
 [ "$WORDING_RUN2" = "false" ] || fail "wording was re-emitted on second handler invocation (once-per-day stamp not honoured; got '$WORDING_RUN2')"
 
 {
-  echo "OpenClaw plugin V1 Plugin Pro envelope-surface runtime proof — $UTC_TS"
+  echo "OpenClaw plugin upgrade-envelope surface runtime proof — $UTC_TS"
   echo "AGENT_URL=$AGENT_URL"
   echo "STACK=$STACK"
   echo "TENANT=$TENANT"

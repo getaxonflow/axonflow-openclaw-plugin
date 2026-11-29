@@ -23,14 +23,13 @@ import {
   formatStatusReport,
   resolveStatusInputs,
   redactLicenseToken,
+  RETIRED_LICENSE_TOKEN_INIT_LINE,
+  RETIRED_LICENSE_TOKEN_STATUS_LINE,
   readPersistedTenantId,
   STATUS_DEFAULT_ENDPOINT,
   STATUS_DEFAULT_UPGRADE_URL,
-  // V1 SaaS Plugin Pro tier-line expiry surface — JWT exp parsing +
-  // canary-line builder used by registerAxonFlowGovernance for the
-  // plugin-init log line. Re-exported so any downstream integration
-  // that wants to surface its own expiry UI can reuse the same
-  // primitives without re-implementing JWT decoding.
+  // Deprecated licence-token helpers (the token is retired in 2.11.0);
+  // still exported for compatibility, removed in 3.0.0.
   buildProTierInitLogLine,
   parseLicenseTokenExpiry,
   formatExpiryDate,
@@ -102,14 +101,19 @@ describe("package exports", () => {
     expect(typeof resolveStatusInputs).toBe("function");
     expect(typeof redactLicenseToken).toBe("function");
     expect(typeof readPersistedTenantId).toBe("function");
+    expect(typeof RETIRED_LICENSE_TOKEN_INIT_LINE).toBe("string");
+    expect(typeof RETIRED_LICENSE_TOKEN_STATUS_LINE).toBe("string");
     expect(typeof STATUS_DEFAULT_ENDPOINT).toBe("string");
     expect(STATUS_DEFAULT_ENDPOINT).toMatch(/^https?:\/\//);
     expect(typeof STATUS_DEFAULT_UPGRADE_URL).toBe("string");
     expect(STATUS_DEFAULT_UPGRADE_URL).toMatch(/^https?:\/\//);
   });
 
-  it("exports V1 SaaS Plugin Pro tier-expiry surface", () => {
+  it("keeps the deprecated licence-token helpers exported until 3.0.0", () => {
+    // Retired with the licence token in 2.11.0, still importable so a
+    // minor release does not break programmatic consumers.
     expect(typeof buildProTierInitLogLine).toBe("function");
+    expect(buildProTierInitLogLine("AXON-anything")).toBeNull();
     expect(typeof parseLicenseTokenExpiry).toBe("function");
     expect(typeof formatExpiryDate).toBe("function");
     expect(typeof daysUntil).toBe("function");

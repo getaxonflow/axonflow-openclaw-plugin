@@ -3,7 +3,7 @@
 #
 # OpenClaw is architecturally distinct from the other plugin hosts —
 # it does NOT consume the agent's MCP HTTP `/api/v1/mcp-server` tools/list
-# auto-discovery. So the 5 V1 Pro MCP tools that flow into Claude /
+# auto-discovery. So the 5 tier-gated MCP tools that flow into Claude /
 # Cursor / Codex automatically don't reach OpenClaw without explicit
 # `api.registerTool(...)` registration. This test asserts the
 # `axonflow_get_tenant_id` tool is in the array returned by
@@ -50,8 +50,8 @@ if [ ! -f "$AGENT_TOOLS_JS" ]; then
 fi
 
 # Hermetic cache + config so the status helper reads from a known empty
-# state — we want to assert the code path runs, not that a real Pro
-# license token is on the operator's disk.
+# state — we want to assert the code path runs, not what plan the
+# operator's account is on.
 TEST_HOME=$(mktemp -d -t axonflow-openclaw-tools.XXXXXX)
 export AXONFLOW_CACHE_DIR="$TEST_HOME/cache"
 export AXONFLOW_CONFIG_DIR="$TEST_HOME/config"
@@ -130,7 +130,7 @@ if ! jq -e '.has_get_tenant_id == true' "$DRIVER_OUT" >/dev/null; then
 fi
 
 # All 11 expected tool names present.
-EXPECTED='["axonflow_audit_search","axonflow_create_override","axonflow_create_tenant_policy","axonflow_explain_decision","axonflow_get_cost_estimate","axonflow_get_tenant_id","axonflow_list_overrides","axonflow_list_pro_features","axonflow_list_recent_decisions","axonflow_request_approval","axonflow_revoke_override"]'
+EXPECTED='["axonflow_audit_search","axonflow_create_override","axonflow_create_tenant_policy","axonflow_explain_decision","axonflow_get_cost_estimate","axonflow_get_tenant_id","axonflow_list_hosted_starter_features","axonflow_list_overrides","axonflow_list_recent_decisions","axonflow_request_approval","axonflow_revoke_override"]'
 ACTUAL=$(jq -c '.names' "$DRIVER_OUT")
 if [ "$ACTUAL" != "$EXPECTED" ]; then
   fail "registered tool names mismatch: got $ACTUAL, want $EXPECTED"

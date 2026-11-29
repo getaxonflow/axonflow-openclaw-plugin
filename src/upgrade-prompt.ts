@@ -1,32 +1,31 @@
 /**
- * V1 Plugin Pro upgrade-prompt envelope handling
- * (umbrella getaxonflow/axonflow-enterprise#1958).
+ * Upgrade-prompt envelope handling.
  *
  * The agent emits a structured upgrade-prompt envelope on every
- * customer-facing limit hit (429 daily-quota, 403 graduated / Pro-only).
+ * customer-facing limit hit (429 daily-quota, 403 graduated / paid-plan-only).
  * Locked shape per
  * `axonflow-enterprise/platform/agent/community_saas_ratelimit_response.go`:
  *
  *   {
  *     error: string,
  *     limit_type: "daily_quota" | "active_policies" | "hitl_approvals_window" | "feature_pro_only",
- *     tier: "Free" | "Pro" | "Premium" | "Enterprise",
+ *     tier: string,          // the caller's tier, e.g. "Free"
  *     limit: number,
  *     remaining: number,
  *     window?: "daily_utc" | "rolling_7d",
  *     resets_at?: string,    // RFC3339
  *     upgrade: {
- *       tier: "Pro",
- *       wording: string,     // ≤200 chars, locked V1 wording
+ *       tier: string,        // "HostedStarter"; servers before 11.6.0 say "Pro".
+ *                            // Display only: the plugin never branches on it.
+ *       wording: string,     // ≤200 chars, server-authored wording
  *       compare_url: string, // https://getaxonflow.com/pricing/
- *       buy_url: string,     // https://buy.stripe.com/bJe28qbztcdVchjdkw8k800
+ *       buy_url: string,     // where the server says to buy Hosted Starter
  *     }
  *   }
  *
- * The 5 V1 Pro MCP tools (axonflow_create_tenant_policy etc.) deliver
+ * The tier-gated MCP tools (axonflow_create_tenant_policy etc.) deliver
  * the same envelope wrapped inside a JSON-RPC `result.content[0].text`
- * blob with `isError: true` (see writeMCPGateError in
- * mcp_v1_pro_tools.go). The dual-shape parser in this module accepts
+ * blob with `isError: true`. The dual-shape parser in this module accepts
  * both bare and wrapped shapes.
  *
  * Surfacing rules:
@@ -36,10 +35,9 @@
  *     for non-governed service tools. Governed input/output calls must
  *     still obtain a fresh decision or block on a recognized limit.
  *
- * Doctrine: `feedback_429_no_upgrade_hint_is_conversion_gap.md` —
- * every Free-tier limit hit pre-V1 was a Pro conversion target lost
- * because the response body was bare and the plugin had no way to
- * surface it. This module closes that gap.
+ * Before the envelope existed, a Free-tier limit hit returned a bare body
+ * and the user had no way to learn what raised the limit. This module
+ * surfaces the server's own wording and links.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -65,6 +63,9 @@ export const V1_LIMIT_TYPES = [
 ] as const;
 
 export type V1LimitType = typeof V1_LIMIT_TYPES[number];
+
+/** Fallback link when an envelope carries neither buy_url nor compare_url. */
+export const DEFAULT_UPGRADE_COMPARE_URL = "https://getaxonflow.com/pricing/";
 
 export interface V1UpgradeBlock {
   tier: string;
@@ -296,7 +297,7 @@ export function handleEnvelope(opts: {
 
   // Three envelope-bearing paths:
   //   - HTTP 429 (daily-quota path on apiAuthMiddleware).
-  //   - HTTP 403 (graduated cap / Pro-only on REST endpoints).
+  //   - HTTP 403 (graduated cap / paid-plan-only on REST endpoints).
   //   - HTTP 200 + JSON-RPC `result.isError = true` (the MCP tools/call
   //     gate path emits the envelope wrapped in JSON-RPC result; the
   //     transport-level status stays 200 because the envelope is the
@@ -328,11 +329,19 @@ export function handleEnvelope(opts: {
 
   const wordingSurfaced = shouldShowPromptToday(cacheDir, now);
   if (wordingSurfaced) {
+    // `upgrade.tier` is "HostedStarter" on 11.6.0+ and "Pro" on older
+    // servers. It is deliberately not read: the wording and links are the
+    // server's own, and the label below names the only paid Hosted plan.
     const wording = envelope.upgrade?.wording || envelope.error
-      || "Free-tier limit reached on AxonFlow. Pro removes this cap.";
-    const buy = envelope.upgrade?.buy_url || "https://try.getaxonflow.com/api/v1/billing/checkout";
+      || "Free-tier limit reached on AxonFlow. Hosted Starter raises this limit.";
+    const buy = envelope.upgrade?.buy_url || envelope.upgrade?.compare_url
+      || DEFAULT_UPGRADE_COMPARE_URL;
     logger.info(`[AxonFlow] ${wording}`);
-    logger.info(`[AxonFlow] Upgrade: ${buy}`);
+    logger.info(`[AxonFlow] Hosted Starter: ${buy}`);
+    const compare = envelope.upgrade?.compare_url;
+    if (compare && compare !== buy) {
+      logger.info(`[AxonFlow] Compare plans: ${compare}`);
+    }
   }
 
   return {

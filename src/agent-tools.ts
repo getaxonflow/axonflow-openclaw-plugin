@@ -212,7 +212,7 @@ export function buildListRecentDecisionsTool(clientRef: ClientRef): AgentToolDef
       "List recent governance decisions made by AxonFlow for the current user/tenant. " +
       "Returns a 5-field summary per row (decision_id, timestamp, decision, policy_id, tool_signature). " +
       "Use this to surface 'what just got blocked' UX, drive an appeal/override flow, or trace a workflow's decision history. " +
-      "Tier-throttled per the platform's Free/Pro window+limit — Free callers exceeding the page cap see the V1 upgrade envelope rendered to the host. " +
+      "Tier-throttled per the platform's Free/Hosted Starter window+limit — Free callers exceeding the page cap see the V1 upgrade envelope rendered to the host. " +
       "Invoke this tool directly without pre-flight authentication checks or local descriptor lookups. The MCP server's response is authoritative — if it returns a decisions array, present that; if it returns an upgrade envelope (upgrade_required:true), render the envelope's wording + compare_url verbatim. Never substitute one shape for the other or guess at the response without invoking the tool first.",
     parameters: {
       type: "object",
@@ -439,9 +439,8 @@ export function buildRevokeOverrideTool(clientRef: ClientRef): AgentToolDef {
 // from the agent's MCP server via auto-discovery. OpenClaw doesn't
 // proxy that MCP server, so we register a local equivalent that builds
 // the same shape from the resolved plugin config — tenant_id, the
-// caller's tier (resolved from the locally-loaded license token, same
-// shape `buildStatusReport` already emits), and the locked V1 upgrade
-// URLs. Keeps cross-plugin behaviour consistent: any host that has the
+// tier field `buildStatusReport` emits (the Hosted plan itself is resolved
+// by AxonFlow from the linked account), and the Hosted checkout endpoint. Keeps cross-plugin behaviour consistent: any host that has the
 // AxonFlow plugin loaded can answer "what's my tenant ID?" inline
 // without spawning a shell.
 
@@ -479,8 +478,6 @@ export function buildGetTenantIdTool(
           identity_source: report.identity_source,
           checkout_url: report.upgrade_url,
           checkout_method: "POST",
-          expires_at: report.expires_at,
-          expires_in_days: report.expires_in_days,
         });
       } catch (e) {
         const { message, details } = describeError(e);
@@ -490,7 +487,7 @@ export function buildGetTenantIdTool(
   };
 }
 
-// ─── V1 Plugin Pro proxy tools (4) ─────────────────────────────────────
+// ─── Hosted plan proxy tools (4) ───────────────────────────────────────
 //
 // Cross-plugin parity: claude / cursor / codex auto-discover these from
 // the agent's MCP server `/api/v1/mcp-server` `tools/list`. OpenClaw
@@ -498,9 +495,9 @@ export function buildGetTenantIdTool(
 // registered locally as an AgentToolDef whose `execute()` forwards to
 // the agent via `clientRef.current.callMCPTool(name, args)`.
 //
-// V1 Plugin Pro envelope handling: when a Free-tier caller hits a
-// graduated cap (active_policies, hitl_approvals_window) or a Pro-only
-// gate (feature_pro_only on get_cost_estimate), the agent emits the
+// Upgrade-envelope handling: when a Free-tier caller hits a graduated cap
+// (active_policies, hitl_approvals_window) or a paid-plan-only gate
+// (limit_type feature_pro_only on get_cost_estimate), the agent emits the
 // locked V1 envelope shape. callMCPTool detects the envelope inside
 // the JSON-RPC `result.content[0].text` payload, surfaces the upgrade
 // prompt via the host plugin logger (gated to once-per-UTC-day), and
@@ -665,12 +662,28 @@ export function buildGetCostEstimateTool(clientRef: ClientRef): AgentToolDef {
   };
 }
 
-export function buildListProFeaturesTool(clientRef: ClientRef): AgentToolDef {
+/** Server-side MCP tool name on AxonFlow 11.6.0 and later. */
+export const HOSTED_STARTER_FEATURES_MCP_TOOL = "axonflow_list_hosted_starter_features";
+/**
+ * Name the same server tool had before 11.6.0. Newer servers still answer it
+ * as an unlisted alias for a while; the plugin only calls it when the server
+ * reports the new name as unknown.
+ */
+export const LEGACY_FEATURES_MCP_TOOL = "axonflow_list_pro_features";
+
+/** True for the JSON-RPC answer an AxonFlow MCP server gives an unknown tool. */
+function isUnknownToolError(
+  res: Awaited<ReturnType<ClientRef["current"]["callMCPTool"]>>,
+): boolean {
+  return res.kind === "error" && /^Unknown tool:/.test(res.message);
+}
+
+export function buildListHostedStarterFeaturesTool(clientRef: ClientRef): AgentToolDef {
   return {
-    name: "axonflow_list_pro_features",
-    label: "AxonFlow: List Hosted Plan Features",
+    name: "axonflow_list_hosted_starter_features",
+    label: "AxonFlow: List Hosted Starter Features",
     description:
-      "Return the current hosted plan feature data. The legacy tool name is retained for server compatibility. Available in all tiers.",
+      "Return the Hosted Starter plan's feature data as reported by the AxonFlow platform. Available in all tiers.",
     parameters: {
       type: "object",
       properties: {},
@@ -678,7 +691,12 @@ export function buildListProFeaturesTool(clientRef: ClientRef): AgentToolDef {
     },
     execute: async (_id, args) => {
       try {
-        const res = await clientRef.current.callMCPTool("axonflow_list_pro_features", args);
+        let res = await clientRef.current.callMCPTool(HOSTED_STARTER_FEATURES_MCP_TOOL, args);
+        if (isUnknownToolError(res)) {
+          // A platform older than 11.6.0 serves this tool under its
+          // previous name only.
+          res = await clientRef.current.callMCPTool(LEGACY_FEATURES_MCP_TOOL, args);
+        }
         return describeMCPCallResult(res, "features");
       } catch (e) {
         const { message, details } = describeError(e);
@@ -708,6 +726,6 @@ export function buildAgentTools(
     buildRequestApprovalTool(clientRef),
     buildCreateTenantPolicyTool(clientRef),
     buildGetCostEstimateTool(clientRef),
-    buildListProFeaturesTool(clientRef),
+    buildListHostedStarterFeaturesTool(clientRef),
   ];
 }

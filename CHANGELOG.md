@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [2.11.0] - Unpublished release candidate
+
+### Changed
+
+- **The plugin-claim licence token is retired.** Hosted Starter, bought in the AxonFlow customer portal and resolved from the linked account, is the only paid Hosted plan. The plugin no longer reads `AXONFLOW_LICENSE_TOKEN` or `pluginConfig.licenseToken` and never sends an `X-License-Token` header. AxonFlow servers ignore the header, so older plugin versions keep working; this release stops advertising a purchase path that no longer exists.
+- **`licenseToken` stays in the config schema as a deprecated, ignored key.** OpenClaw validates plugin config strictly and refuses to start with a key the schema does not declare, so removing it would have broken every existing config that still sets it. The key's settings-UI entry is removed. When the key or `AXONFLOW_LICENSE_TOKEN` is still set, plugin init logs one line saying it is ignored, and `axonflow-openclaw-status` adds a `license:` line; the value is never read or printed.
+- **Status reports no local tier.** `axonflow-openclaw-status` and `axonflow_get_tenant_id` no longer show a Pro or prepaid tier, a token preview, or an expiry date. In `--json` output `tier` is always `"free"` (the plugin holds no local entitlement), `license_token_preview`, `expires_at` and `expires_in_days` are always `null` and are removed in 3.0.0, and a new `legacy_license_token_configured` boolean says whether a retired token is still set. `axonflow_get_tenant_id` no longer returns `expires_at` or `expires_in_days`.
+- **Upgrade prompts point at Hosted Starter.** The prompt prints the server's own wording and links its `buy_url` (or `compare_url`) as `[AxonFlow] Hosted Starter: <url>`, and adds `compare_url` when it differs. The fallback text no longer mentions Pro, and the fallback link is the public pricing page. `upgrade.tier` is accepted as `"HostedStarter"` or the older `"Pro"` and is never branched on.
+- **`axonflow_list_pro_features` is renamed `axonflow_list_hosted_starter_features`.** The agent tool calls the platform's new tool name and falls back to the old name only when the platform reports the new one as unknown, so it keeps working against platforms older than 11.6.0.
+
+### Deprecated
+
+- `buildProTierInitLogLine` (now always returns `null`), `parseLicenseTokenExpiry`, `redactLicenseToken`, `formatExpiryDate` and `daysUntil` stay exported for compatibility; nothing in the plugin calls them, and they are removed in 3.0.0. New exports `RETIRED_LICENSE_TOKEN_INIT_LINE` and `RETIRED_LICENSE_TOKEN_STATUS_LINE` carry the notice text.
+
+### Validation
+
+- `tests/license-token.test.ts` now asserts that no request carries `X-License-Token` (or the token value under any header) across check-input, check-output, both audit calls, audit search, explain, overrides and MCP tool calls, with the token set in the environment, in plugin config, or both, and that such a config still loads.
+- The runtime-e2e suite `v1_paid_tier` now asserts that OpenClaw still accepts a config that sets `licenseToken`, that init logs the token as retired, and that a governed call leaves the agent's plugin-claim counter unchanged; its recovery half is unchanged. The envelope, proxy-tool, tool-registration and per-minute-limit suites are updated for the Hosted Starter wording and tool name.
+
 ### Documentation
 
 - Replace stale closed-enrollment wording with the live $9.99/month Hosted Starter journey: verified email, tenant-bound Portal Checkout, and device linking from the installed OpenClaw plugin.

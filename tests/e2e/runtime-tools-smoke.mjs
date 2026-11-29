@@ -103,7 +103,7 @@ const expectedNames = [
   'axonflow_request_approval',
   'axonflow_create_tenant_policy',
   'axonflow_get_cost_estimate',
-  'axonflow_list_pro_features',
+  'axonflow_list_hosted_starter_features',
 ];
 
 let errors = 0;

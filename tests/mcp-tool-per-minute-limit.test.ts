@@ -83,7 +83,7 @@ function response(status: number, body: unknown, headers: Record<string, string>
 function queueTierCheck429(now: number) {
   mockFetch
     .mockResolvedValueOnce(response(200, { jsonrpc: "2.0", id: "init", result: {} }, { "mcp-session-id": "sess-1" }))
-    .mockResolvedValueOnce(response(429, wrapped("call-axonflow_list_pro_features", tierCheckEnvelope(now)), LIMIT_HEADERS));
+    .mockResolvedValueOnce(response(429, wrapped("call-axonflow_list_hosted_starter_features", tierCheckEnvelope(now)), LIMIT_HEADERS));
 }
 
 function makeClient() {
@@ -121,14 +121,14 @@ describe("callMCPTool over the Free per-minute limit", () => {
     const now = Date.now();
     mockFetch.mockResolvedValueOnce(response(429, wrapped("init", preCredentialEnvelope(now)), LIMIT_HEADERS));
     const { client, infos } = makeClient();
-    const res = await client.callMCPTool("axonflow_list_pro_features", {});
+    const res = await client.callMCPTool("axonflow_list_hosted_starter_features", {});
     expect(res.kind).toBe("envelope");
     if (res.kind === "envelope") {
       expect(res.envelope.limit_type).toBe("per_minute");
       expect(res.envelope.limit).toBe(200);
     }
     expect(infos.some((m) => m.includes("Per-minute limit reached (200 requests)"))).toBe(true);
-    expect(infos.some((m) => m.startsWith("[AxonFlow] Upgrade: "))).toBe(true);
+    expect(infos.some((m) => m.startsWith("[AxonFlow] Hosted Starter: "))).toBe(true);
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(isThrottleActive(cacheDir, now + 50_000)).toBe(true);
   });
@@ -137,14 +137,14 @@ describe("callMCPTool over the Free per-minute limit", () => {
     const now = Date.now();
     queueTierCheck429(now);
     const { client, infos } = makeClient();
-    const res = await client.callMCPTool("axonflow_list_pro_features", {});
+    const res = await client.callMCPTool("axonflow_list_hosted_starter_features", {});
     expect(res.kind).toBe("envelope");
     if (res.kind === "envelope") {
       expect(res.envelope.limit_type).toBe("per_minute");
       expect(res.envelope.tier).toBe("Free");
     }
     expect(infos.some((m) => m.includes("Pro raises this to 200/min"))).toBe(true);
-    expect(infos.some((m) => m.startsWith("[AxonFlow] Upgrade: "))).toBe(true);
+    expect(infos.some((m) => m.startsWith("[AxonFlow] Hosted Starter: "))).toBe(true);
     // The back-off ends with the minute (resets_at, 60 s out), not at the daily reset.
     expect(isThrottleActive(cacheDir, now + 50_000)).toBe(true);
     expect(isThrottleActive(cacheDir, now + 120_000)).toBe(false);
@@ -153,9 +153,9 @@ describe("callMCPTool over the Free per-minute limit", () => {
   it("tier-check path: the next call is answered from the back-off, without a network call", async () => {
     queueTierCheck429(Date.now());
     const { client } = makeClient();
-    await client.callMCPTool("axonflow_list_pro_features", {});
+    await client.callMCPTool("axonflow_list_hosted_starter_features", {});
     mockFetch.mockClear();
-    const next = await client.callMCPTool("axonflow_list_pro_features", {});
+    const next = await client.callMCPTool("axonflow_list_hosted_starter_features", {});
     expect(next.kind).toBe("throttled");
     expect(mockFetch).not.toHaveBeenCalled();
   });

@@ -16,6 +16,9 @@ import {
   buildListOverridesTool,
   buildCreateOverrideTool,
   buildRevokeOverrideTool,
+  buildListHostedStarterFeaturesTool,
+  HOSTED_STARTER_FEATURES_MCP_TOOL,
+  LEGACY_FEATURES_MCP_TOOL,
 } from "../src/agent-tools.js";
 import { AxonFlowClient, AxonFlowHttpError } from "../src/axonflow-client.js";
 import type { ClientRef } from "../src/client-ref.js";
@@ -34,7 +37,7 @@ function makeClientRef(): ClientRef {
 }
 
 describe("agent-tools — buildAgentTools", () => {
-  it("returns 11 tools with axonflow_ prefixed names (W2 governance + V1.1 list + V1 Pro proxies)", () => {
+  it("returns 11 tools with axonflow_ prefixed names (W2 governance + V1.1 list + Hosted plan proxies)", () => {
     const ref = makeClientRef();
     const tools = buildAgentTools(ref);
     expect(tools).toHaveLength(11);
@@ -46,8 +49,8 @@ describe("agent-tools — buildAgentTools", () => {
       "axonflow_explain_decision",
       "axonflow_get_cost_estimate",
       "axonflow_get_tenant_id",
+      "axonflow_list_hosted_starter_features",
       "axonflow_list_overrides",
-      "axonflow_list_pro_features",
       "axonflow_list_recent_decisions",
       "axonflow_request_approval",
       "axonflow_revoke_override",
@@ -484,5 +487,69 @@ describe("axonflow_revoke_override", () => {
     const result = await tool.execute("call-1", { override_id: "ovr-7" });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("Unknown error");
+  });
+});
+
+describe("axonflow_list_hosted_starter_features", () => {
+  it("calls the server's axonflow_list_hosted_starter_features tool", async () => {
+    const ref = makeClientRef();
+    const spy = jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({
+      kind: "ok",
+      result: { success: true, plan: "HostedStarter" },
+    });
+    const tool = buildListHostedStarterFeaturesTool(ref);
+    expect(tool.name).toBe("axonflow_list_hosted_starter_features");
+    const result = await tool.execute("call-1", {});
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith(HOSTED_STARTER_FEATURES_MCP_TOOL, {});
+    expect(HOSTED_STARTER_FEATURES_MCP_TOOL).toBe("axonflow_list_hosted_starter_features");
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0]?.text).toContain("HostedStarter");
+  });
+
+  it("falls back to the pre-11.6 name only when the server reports the new name unknown", async () => {
+    const ref = makeClientRef();
+    const spy = jest
+      .spyOn(ref.current, "callMCPTool")
+      .mockResolvedValueOnce({
+        kind: "error",
+        message: "Unknown tool: axonflow_list_hosted_starter_features",
+        status: 200,
+      })
+      .mockResolvedValueOnce({ kind: "ok", result: { success: true } });
+    const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenNthCalledWith(1, HOSTED_STARTER_FEATURES_MCP_TOOL, {});
+    expect(spy).toHaveBeenNthCalledWith(2, LEGACY_FEATURES_MCP_TOOL, {});
+    expect(LEGACY_FEATURES_MCP_TOOL).toBe("axonflow_list_pro_features");
+    expect(result.isError).toBeFalsy();
+  });
+
+  it("does not fall back on any other error", async () => {
+    const ref = makeClientRef();
+    const spy = jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({
+      kind: "error",
+      message: "MCP initialize returned no session-id (HTTP 503)",
+      status: 503,
+    });
+    const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(result.isError).toBe(true);
+  });
+
+  it("does not fall back on an upgrade envelope", async () => {
+    const ref = makeClientRef();
+    const envelope = {
+      error: "limit",
+      limit_type: "per_minute",
+      tier: "Free",
+      limit: 1,
+      remaining: 0,
+      upgrade: { tier: "HostedStarter", wording: "W", compare_url: "c", buy_url: "b" },
+    } as V1RateLimitEnvelope;
+    const spy = jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({ kind: "envelope", envelope });
+    const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(result.isError).toBe(true);
   });
 });

@@ -14,7 +14,7 @@
       "axonflow_request_approval",
       "axonflow_create_tenant_policy",
       "axonflow_get_cost_estimate",
-      "axonflow_list_pro_features"
+      "axonflow_list_hosted_starter_features"
     ]
   },
   "uiHints": {
@@ -44,12 +44,6 @@
       "sensitive": true,
       "placeholder": "(minted by your org admin)",
       "help": "Per-user authorization token forwarded as the X-User-Token header on every governed request. Minted by an org admin via the AxonFlow user-token mint API and delivered through managed settings/MDM. Gives this developer a validated identity and role on the platform's fleet plane, so role-scoped reads return their own rows and audit attribution keys on the token's canonical email, beating the forgeable userEmail label, on the header-consuming planes (MCP tools + audit/decisions/overrides REST; the check-input/check-output hook plane keeps client-scoped attribution on current platforms). Resolution order: this value, then AXONFLOW_USER_TOKEN env, then ~/.config/axonflow/user-token.json (mode 0600). Optional; when unset, requests are unchanged."
-    },
-    "licenseToken": {
-      "label": "Pro License Token",
-      "sensitive": true,
-      "placeholder": "AXON-...",
-      "help": "AxonFlow Pro plugin-claim license token. When set, the plugin forwards this on every governed request via X-License-Token so the agent applies Pro-tier entitlements (longer audit retention, higher quotas, license-gated capabilities). AXONFLOW_LICENSE_TOKEN env var wins over this value."
     },
     "highRiskTools": {
       "label": "High-Risk Tools",
@@ -107,7 +101,9 @@
         "type": "string"
       },
       "licenseToken": {
-        "type": "string"
+        "type": "string",
+        "deprecated": true,
+        "description": "Retired and ignored. The plugin no longer reads or sends a licence token. Kept only so an existing config that still contains this key continues to load; remove it from your config."
       },
       "highRiskTools": {
         "type": "array",

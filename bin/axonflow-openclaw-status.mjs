@@ -3,14 +3,12 @@
  * AxonFlow OpenClaw plugin status CLI.
  *
  * Surfaces the values a user needs in order to:
- *   - paste their `client_id` (formerly `tenant_id`; same value, see
- *     v2.5.0 CHANGELOG) into the Stripe checkout custom field when
- *     buying AxonFlow Pro — the Stripe form's field is still labeled
- *     "AxonFlow tenant ID" until that surface rebrands separately;
+ *   - read their `client_id` (formerly `tenant_id`; same value, see
+ *     v2.5.0 CHANGELOG), the identity Hosted calls authenticate with;
  *   - confirm which AxonFlow endpoint the plugin is actually governing
  *     against, and under which deployment mode and tenant identity;
- *   - confirm whether a Pro license token is currently wired through
- *     this process (env or pluginConfig).
+ *   - notice a retired licence token that is still configured (the
+ *     plugin ignores it; status says so, without printing it).
  *
  * This process cannot see OpenClaw's `pluginConfig`, nor the environment
  * the OpenClaw runtime was started with. To report what the runtime is
@@ -31,18 +29,16 @@
  *
  * Environment variables (mirror the plugin runtime resolution order):
  *
- *     AXONFLOW_LICENSE_TOKEN  — Pro plugin-claim token. When present,
- *                               status reports tier=Pro and shows a
- *                               redacted preview (last 4 chars only —
- *                               full token is NEVER printed; see
- *                               codex-plugin#41).
+ *     AXONFLOW_LICENSE_TOKEN  — retired. When still set, status notes
+ *                               that it is ignored; its value is never
+ *                               read or printed.
  *     AXONFLOW_ENDPOINT       — agent endpoint to report. Wins over the
  *                               recorded value. When neither is set,
  *                               resolution falls back to the recorded
  *                               clientId or the Community-SaaS default.
- *     AXONFLOW_UPGRADE_URL    — override for the upgrade URL surfaced
- *                               to free-tier users. Defaults to
- *                               https://getaxonflow.com/pricing/.
+ *     AXONFLOW_UPGRADE_URL    — override for the Hosted checkout endpoint
+ *                               shown in status. Defaults to
+ *                               https://try.getaxonflow.com/api/v1/billing/checkout.
  *     AXONFLOW_CONFIG_DIR     — where try-registration.json and the
  *                               plugin runtime-state record are read
  *                               from. Defaults to per-OS convention
@@ -89,10 +85,6 @@ function main() {
   // makes resolveStatusInputs read back the record the last plugin load
   // wrote and resolve from that plus THIS process's environment. Passing
   // `{}` would instead assert the configuration is genuinely empty.
-  //
-  // The license token is NOT recorded (it is a credential), so a user
-  // running inside OpenClaw with pluginConfig.licenseToken set must still
-  // mirror it via AXONFLOW_LICENSE_TOKEN for this CLI to report the tier.
   const inputs = resolveStatusInputs(undefined);
   const report = buildStatusReport(inputs);
 

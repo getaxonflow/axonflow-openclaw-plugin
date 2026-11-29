@@ -63,7 +63,7 @@ export const MAX_REASON_LENGTH = 800;
  * Some reverse proxies and debug endpoints echo the request back in their
  * error page. On this client every governed request carries
  * `Authorization: Basic <clientId:clientSecret>` and may carry
- * `X-License-Token` / `X-User-Token`, so an echoing 401 page would otherwise
+ * `X-User-Token`, so an echoing 401 page would otherwise
  * put live credentials into the agent transcript and the operator's logs the
  * moment we started rendering response bodies.
  */
@@ -71,8 +71,9 @@ const CREDENTIAL_ECHO_PATTERN =
   // Header form first. Two things it must tolerate, both seen in real proxy
   // error bodies: the value may be quoted (a gateway rendering `req.headers`
   // as JSON), and it may carry a `Basic`/`Bearer` scheme token before the
-  // credential. The tokens this client sends — X-License-Token, X-User-Token,
-  // X-API-Key — carry no scheme at all, so a scheme-anchored pattern alone
+  // credential. Tokens such as X-User-Token and X-API-Key carry no scheme at
+  // all (X-License-Token stays in the list: this client no longer sends it,
+  // but an older client's request can still be echoed back), so a scheme-anchored pattern alone
   // leaks them. The value run stops at a quote, comma, semicolon or brace so
   // one header does not swallow the rest of a JSON object. The trailing
   // alternative catches a bare `Basic <b64>` / `Bearer <token>` that appears
@@ -505,7 +506,6 @@ export class AxonFlowClient {
   private readonly authHeader: string;
   private readonly requestTimeoutMs: number;
   private readonly userEmail: string | undefined;
-  private readonly licenseToken: string | undefined;
   private readonly userToken: string | undefined;
   private readonly clientHeader: string;
   /**
@@ -519,7 +519,7 @@ export class AxonFlowClient {
    * path.
    */
   private readonly pepHandshakes: PepHandshakes | undefined;
-  // V1 Plugin Pro upgrade-prompt sink — populated via setUpgradePromptLogger.
+  // Upgrade-prompt sink — populated via setUpgradePromptLogger.
   // When set, V1 envelope detections on 429 / 403 surface the locked
   // wording + buy URL via this logger and stamp a throttle deadline for
   // non-governed service tools. Governed calls must still be checked.
@@ -569,18 +569,6 @@ export class AxonFlowClient {
     this.userEmail = config.userEmail && config.userEmail.trim()
       ? config.userEmail.trim()
       : undefined;
-    // W4 paid Pro v1: when a plugin-claim license token is configured, the
-    // plugin forwards it on every governed request via X-License-Token. The
-    // agent's PluginClaimMiddleware (PR #1847) validates it, looks up the
-    // row in plugin_user_licenses, and enriches the request context with
-    // Pro-tier entitlements (retention, quotas, capabilities). Plugin does
-    // no client-side validation — a malformed token surfaces as the agent's
-    // normal 401 / 503 path. Free-tier installs leave this unset and the
-    // header is omitted entirely so the middleware short-circuits to
-    // "absent" with zero added cost.
-    this.licenseToken = config.licenseToken && config.licenseToken.trim()
-      ? config.licenseToken.trim()
-      : undefined;
     // #2945 per-user token: resolved + wire-safety-validated upstream in
     // resolveConfig (src/user-token.ts); a malformed candidate never reaches
     // this constructor. When set, every governed request carries it as
@@ -604,9 +592,9 @@ export class AxonFlowClient {
   }
 
   /**
-   * Configure the sink for V1 Plugin Pro upgrade-prompt envelopes.
+   * Configure the sink for Upgrade-prompt envelopes.
    * When the agent returns a 429 (daily-quota) or 403 (graduated /
-   * Pro-only) with a structured envelope, the wording + buy URL are
+   * paid-plan-only) with a structured envelope, the wording + buy URL are
    * forwarded to this logger (gated to once-per-UTC-day).
    *
    * Call from index.ts during plugin init:
@@ -651,9 +639,9 @@ export class AxonFlowClient {
     response: Response,
   ): V1RateLimitEnvelope | null {
     // Three envelope-bearing paths today: 429 (apiAuthMiddleware
-    // daily-quota), 403 (REST graduated cap / Pro-only), and HTTP 200
+    // daily-quota), 403 (REST graduated cap / paid-plan-only), and HTTP 200
     // with JSON-RPC `result.isError = true` (the MCP tools/call gate
-    // path, exercised by the V1 Pro proxy tools — see callMCPTool).
+    // path, exercised by the tier-gated proxy tools — see callMCPTool).
     // The full status-vs-shape decision lives in handleV1Envelope so
     // we don't pre-filter here; this wrapper just resolves headers
     // safely against header-less mock Response objects in unit tests.
@@ -670,7 +658,7 @@ export class AxonFlowClient {
   }
 
   /**
-   * V1 Plugin Pro back-off state for service-tool callers. Governed input
+   * Upgrade-envelope back-off state for service-tool callers. Governed input
    * and output checks must never use this state to skip policy evaluation.
    */
   isV1ThrottleActive(): boolean {
@@ -740,10 +728,8 @@ export class AxonFlowClient {
     // orchestrator can scope override ownership and explain access control
     // by real caller rather than by a synthetic client-wide identity.
     //
-    // W4 paid Pro v1 (ADR-049): forward X-License-Token when a plugin-claim
-    // token is configured so the agent middleware can apply tier-aware
-    // entitlements (retention, quotas, capabilities). Header is omitted on
-    // free-tier installs.
+    // No X-License-Token: the plugin-claim licence token is retired and is
+    // never sent, whatever the environment or plugin config still holds.
     const h: Record<string, string> = {
       "Content-Type": "application/json",
       Authorization: this.authHeader,
@@ -751,9 +737,6 @@ export class AxonFlowClient {
     };
     if (this.userEmail) {
       h["X-User-Email"] = this.userEmail;
-    }
-    if (this.licenseToken) {
-      h["X-License-Token"] = this.licenseToken;
     }
     // #2945 (epic #2919): forward the minted per-user token when configured
     // so the platform resolves a validated {identity, role} — role-scoped
@@ -921,12 +904,12 @@ export class AxonFlowClient {
 
     const data = (await response.json()) as Record<string, unknown>;
 
-    // V1 Plugin Pro envelope detection runs BEFORE the policy-block
-    // branch — an envelope-bearing 403 (graduated cap, Pro-only feature)
+    // Upgrade-envelope detection runs BEFORE the policy-block
+    // branch — an envelope-bearing 403 (graduated cap, paid-plan-only feature)
     // is structurally distinguishable from a policy-block 403 by its
     // `limit_type` field, and the user-facing semantics differ:
     // policy block = "this tool call hit a policy",
-    // envelope = "this account hit a tier cap; Pro removes it".
+    // envelope = "this account hit a tier cap; Hosted Starter raises it".
     if (this.handleEnvelope(response.status, data, response)) {
       // A recognized limit cannot serve as permission to execute a tool.
       return deniedGovernedLimit();
@@ -1034,7 +1017,7 @@ export class AxonFlowClient {
 
     const data = (await response.json()) as Record<string, unknown>;
 
-    // V1 Plugin Pro envelope detection — see mcpCheckInput for rationale.
+    // Upgrade-envelope detection — see mcpCheckInput for rationale.
     // An output limit cannot authorize unscanned outbound content.
     if (this.handleEnvelope(response.status, data, response)) {
       return deniedGovernedLimit();
@@ -1530,7 +1513,7 @@ export class AxonFlowClient {
    *   - throws AxonFlowHttpError             — any other non-2xx (auth, 5xx)
    *   - throws underlying Error              — network/timeout
    *
-   * The 429-envelope path is the critical Pro-conversion surface per
+   * The 429-envelope path is the critical upgrade surface per
    * feedback_429_no_upgrade_hint_is_conversion_gap.md — when the Free user
    * exceeds their tier's page cap, the upgrade wording + buy URL must be
    * surfaced to the host. We also stamp the service-tool throttle file;
@@ -1602,7 +1585,7 @@ export class AxonFlowClient {
 
   /**
    * Generic MCP tool-call proxy — POST `tools/call` to the agent's MCP
-   * server and return the parsed result. Used by the four V1 Plugin Pro
+   * server and return the parsed result. Used by the four tier-gated
    * proxy tools (axonflow_request_approval, axonflow_create_tenant_policy,
    * axonflow_get_cost_estimate, axonflow_list_pro_features) so an
    * OpenClaw runtime gets the same toolset claude / cursor / codex
@@ -1612,8 +1595,8 @@ export class AxonFlowClient {
    *   1. POST `initialize` to get `mcp-session-id` from response headers.
    *   2. POST `tools/call` with that session-id header.
    *
-   * V1 Plugin Pro envelope detection runs on the call response — if the
-   * call hit a Free-tier gate (graduated cap or Pro-only feature), the
+   * Upgrade-envelope detection runs on the call response — if the
+   * call hit a Free-tier gate (graduated cap or paid-plan-only feature), the
    * envelope is detected, the upgrade prompt is surfaced via the host
    * logger, and the service-tool throttle file is stamped. The proxy returns an
    * `{ envelope }` shape so the agent-tool wrapper can render the locked
@@ -1723,7 +1706,7 @@ export class AxonFlowClient {
       };
     }
 
-    // The agent's V1 Pro tools return their result payload as a JSON
+    // The agent's tier-gated tools return their result payload as a JSON
     // string inside content[0].text. Try to parse it; if that fails,
     // hand the plain text back so the caller can surface it raw.
     try {

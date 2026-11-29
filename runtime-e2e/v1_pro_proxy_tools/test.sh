@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# V1 Plugin Pro proxy-tools runtime proof for the OpenClaw plugin.
+# Hosted plan proxy-tools runtime proof for the OpenClaw plugin.
 #
 # Drives the COMPILED agent-tool registrations (built from
 # `src/agent-tools.ts` + `src/axonflow-client.ts`'s callMCPTool helper)
 # against the real hosted agent at https://try.getaxonflow.com.
 #
 # What this proves:
-#   - axonflow_list_pro_features.execute() actually round-trips to
-#     /api/v1/mcp-server (initialize → tools/call) and returns the
-#     locked V1 Pro feature shape (5 differentiators + $9.99 / 90-day
-#     pricing).
+#   - axonflow_list_hosted_starter_features.execute() actually
+#     round-trips to /api/v1/mcp-server (initialize → tools/call) and
+#     returns the Hosted Starter feature data (plan "Hosted Starter",
+#     tier "HostedStarter"; AxonFlow 11.6.0+).
 #   - axonflow_get_cost_estimate.execute() on a Free-tier tenant lands
-#     a Pro-only envelope (limit_type=feature_pro_only) — the tool
-#     wrapper renders the locked V1 wording back to the agent as a
+#     a paid-plan-only envelope (limit_type=feature_pro_only) — the tool
+#     wrapper renders the server's wording back to the agent as a
 #     fail() result, the helper stamps the throttle file, and the
 #     once-per-UTC-day stamp gates the prompt.
 #
@@ -186,16 +186,16 @@ cat >"$DRIVER_JS" <<'NODE'
 
   const results = {};
 
-  // Test 1: list_pro_features (Free-accessible) — should round-trip
-  // and return the 5-differentiator + pricing shape.
+  // Test 1: list_hosted_starter_features (every tier) — should
+  // round-trip and return the Hosted Starter feature data.
   try {
-    const r = await byName["axonflow_list_pro_features"].execute("call-1", {});
-    results.list_pro_features = r;
+    const r = await byName["axonflow_list_hosted_starter_features"].execute("call-1", {});
+    results.list_features = r;
   } catch (e) {
-    results.list_pro_features_error = e instanceof Error ? e.message : String(e);
+    results.list_features_error = e instanceof Error ? e.message : String(e);
   }
 
-  // Test 2: get_cost_estimate (Pro-only) — Free tier should land the
+  // Test 2: get_cost_estimate (paid plan only) — Free tier should land the
   // V1 envelope (limit_type=feature_pro_only). Use the underlying
   // callMCPTool directly first so we can see exactly what comes back
   // (kind=envelope/ok/error/throttled), separately from the agent-tool
@@ -300,24 +300,19 @@ fi
 PASS=true
 fail() { echo "FAIL: $1"; PASS=false; }
 
-# Assertion 1: list_pro_features returned the locked V1 shape.
-LIST_OK_KIND=$(jq -r '.list_pro_features.isError // false' "$DRIVER_OUT")
+# Assertion 1: list_hosted_starter_features returned the Hosted Starter data.
+LIST_OK_KIND=$(jq -r '.list_features.isError // false' "$DRIVER_OUT")
 if [ "$LIST_OK_KIND" = "true" ]; then
-  fail "axonflow_list_pro_features returned isError=true"
-  cat "$DRIVER_OUT" | jq '.list_pro_features'
+  fail "axonflow_list_hosted_starter_features returned isError=true"
+  cat "$DRIVER_OUT" | jq '.list_features'
 fi
-DIFF_COUNT=$(jq -r '.list_pro_features.details.differentiators | length // 0' "$DRIVER_OUT" 2>/dev/null)
-if [ "$DIFF_COUNT" != "5" ]; then
-  fail "list_pro_features.differentiators length = $DIFF_COUNT (want 5)"
-fi
-PRICE=$(jq -r '.list_pro_features.details.pricing.price_usd // empty' "$DRIVER_OUT" 2>/dev/null)
-if [ "$PRICE" != "9.99" ]; then
-  fail "list_pro_features.pricing.price_usd = '$PRICE' (want 9.99)"
-fi
-# axonflow-enterprise#1989: top-level success:true on every non-paywall response.
-LIST_SUCCESS=$(jq -r '.list_pro_features.details.success // empty' "$DRIVER_OUT" 2>/dev/null)
+LIST_SUCCESS=$(jq -r '.list_features.details.success // empty' "$DRIVER_OUT" 2>/dev/null)
 if [ "$LIST_SUCCESS" != "true" ]; then
-  fail "list_pro_features.details.success = '$LIST_SUCCESS' (want true; axonflow-enterprise#1989)"
+  fail "list_features.details.success = '$LIST_SUCCESS' (want true)"
+fi
+LIST_PLAN=$(jq -r '.list_features.details.plan // empty' "$DRIVER_OUT" 2>/dev/null)
+if [ "$LIST_PLAN" != "Hosted Starter" ]; then
+  fail "list_features.details.plan = '$LIST_PLAN' (want 'Hosted Starter')"
 fi
 
 # Assertion 2: callMCPTool directly returned an envelope on the first
@@ -333,12 +328,12 @@ if [ "$RAW_LIMIT_TYPE" != "feature_pro_only" ]; then
   fail "envelope.limit_type = '$RAW_LIMIT_TYPE' (want 'feature_pro_only')"
 fi
 RAW_BUY=$(jq -r '.get_cost_estimate_raw.envelope.upgrade.buy_url // empty' "$DRIVER_OUT")
-if [ "$RAW_BUY" != "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800" ]; then
-  fail "envelope.upgrade.buy_url = '$RAW_BUY' (want locked V1)"
+if [ -z "$RAW_BUY" ]; then
+  fail "envelope.upgrade.buy_url is empty"
 fi
 RAW_WORDING=$(jq -r '.get_cost_estimate_raw.envelope.upgrade.wording // empty' "$DRIVER_OUT")
-if ! echo "$RAW_WORDING" | grep -qF "Pro feature"; then
-  fail "envelope.upgrade.wording missing locked phrase 'Pro feature' (got: '$RAW_WORDING')"
+if ! echo "$RAW_WORDING" | grep -qF "Hosted Starter feature"; then
+  fail "envelope.upgrade.wording missing phrase 'Hosted Starter feature' (got: '$RAW_WORDING')"
 fi
 
 # Assertion 2b: the SECOND call (via the agent-tool execute() wrapper)
@@ -354,8 +349,8 @@ if [ "$COST_THROTTLED" != "true" ]; then
 fi
 
 # Assertion 3: the upgrade-prompt logger received the locked wording.
-if ! grep -qF "Pro feature" "$DRIVER_LOG" && ! grep -qF "LLM cost pre-flight" "$DRIVER_LOG"; then
-  fail "logger did not receive the V1 Pro-only wording (expected 'LLM cost pre-flight is a Pro feature')"
+if ! grep -qF "LLM cost pre-flight" "$DRIVER_LOG"; then
+  fail "logger did not receive the paid-plan-only wording (expected 'LLM cost pre-flight is a Hosted Starter feature')"
 fi
 
 # Assertion 4: throttle stamp was written by the envelope handler.
@@ -428,13 +423,13 @@ if [ -z "$GT_TENANT" ] && [ -z "$(jq -r '.get_tenant_id.details.upgrade_url // e
 fi
 
 {
-  echo "OpenClaw V1 Plugin Pro proxy-tools runtime proof — $UTC_TS"
+  echo "OpenClaw Hosted plan proxy-tools runtime proof — $UTC_TS"
   echo "AGENT_URL=$AGENT_URL"
   echo "TENANT=$TENANT"
   echo
-  echo "Tool 1 — axonflow_list_pro_features (Free pass):"
-  echo "  differentiators: $DIFF_COUNT (want 5)"
-  echo "  price_usd: $PRICE (want 9.99)"
+  echo "Tool 1 — axonflow_list_hosted_starter_features (every tier):"
+  echo "  success: $LIST_SUCCESS (want true)"
+  echo "  plan: $LIST_PLAN (want Hosted Starter)"
   echo
   echo "Tool 2 — axonflow_get_cost_estimate (Free → envelope):"
   echo "  callMCPTool kind: $RAW_KIND (want envelope)"
@@ -459,7 +454,7 @@ fi
 
 if $PASS; then
   echo
-  echo "PASS — OpenClaw proxies V1 Pro MCP tools and surfaces envelopes correctly"
+  echo "PASS — OpenClaw proxies the Hosted plan MCP tools and surfaces envelopes correctly"
   exit 0
 else
   echo

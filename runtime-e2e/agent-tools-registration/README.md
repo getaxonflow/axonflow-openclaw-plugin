@@ -1,6 +1,6 @@
 # Runtime E2E — agent-tools registration (`axonflow_get_tenant_id`)
 
-Verifies that the new V1 Plugin Pro agent-tool `axonflow_get_tenant_id`
+Verifies that the agent-tool `axonflow_get_tenant_id`
 is registered in the OpenClaw plugin's `buildAgentTools()` array AND
 that calling its `execute()` actually invokes the `buildStatusReport`
 code path (returning a real StatusReport-shaped payload, not a stubbed
@@ -9,7 +9,7 @@ shape that just looks right at registration time).
 ## Why this test
 
 OpenClaw is the architectural exception in S3: the other plugin hosts
-(Claude / Cursor / Codex) auto-discover the 5 V1 Pro MCP tools via the
+(Claude / Cursor / Codex) auto-discover the 5 tier-gated MCP tools via the
 agent's `/api/v1/mcp-server` `tools/list`. OpenClaw doesn't proxy that
 endpoint — it loads tool definitions locally via
 `api.registerTool(...)` at plugin init. So `axonflow_get_tenant_id`

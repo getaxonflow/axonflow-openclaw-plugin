@@ -5,26 +5,12 @@
  * traffic. The platform binds that identity to Stripe metadata, so a buyer
  * never copies an identifier into Checkout.
  *
- * Also reports tier state (Free vs Pro vs Pro-expired) and a redacted
- * preview of the configured Pro license token, so a user mid-rollout
- * can confirm whether `AXONFLOW_LICENSE_TOKEN` is wired through to
- * this process AND when their license expires.
- *
- * V1 SaaS Plugin Pro tier-line surface parity (codex / cursor / claude /
- * openclaw): the `tier` line includes the JWT `exp` claim from the
- * configured license token in three shapes:
- *   - Pro (expires YYYY-MM-DD, N days remaining)             exp future
- *   - Free (Pro expired YYYY-MM-DD — visit <url> to renew)   exp past
- *   - Free (no Pro license configured)                       no token
- * Plus a fallback "Pro (expires UNKNOWN — could not parse token)" for
- * tokens whose JWT body does not parse. Signature is NEVER validated
- * here — display only; the platform is the source of truth on validity.
- *
- * Security note (codex-plugin#41): we redact the license token to its
- * last 4 chars and never print the full value. The `cmd_status` handler
- * in the Codex plugin printed the raw token in human-readable status
- * output, which made it trivially leakable via screen-share / copy-paste.
- * Same surface here, same defensive redaction.
+ * The plugin-claim licence token is retired: the plugin no longer reads or
+ * sends one, and the paid Hosted plan (Hosted Starter) is resolved by
+ * AxonFlow from the linked account. When a user still has
+ * `AXONFLOW_LICENSE_TOKEN` or `pluginConfig.licenseToken` configured, the
+ * report says so (`legacy_license_token_configured`) so they can remove it;
+ * the value itself is never read into the report or printed.
  *
  * Endpoint / mode / identity all come from `resolveDeploymentTarget`
  * (src/endpoint-env.ts) — the one function the governance runtime also
@@ -69,32 +55,24 @@ export const STATUS_DEFAULT_ENDPOINT = COMMUNITY_SAAS_DEFAULT_ENDPOINT;
 export const STATUS_DEFAULT_UPGRADE_URL = "https://try.getaxonflow.com/api/v1/billing/checkout";
 
 /**
- * Tier the plugin is currently operating under.
+ * Tier the plugin reports.
  *
- * - "free" — no license token loaded. Plugin sends no X-License-Token.
- * - "pro" — token loaded AND its JWT `exp` is in the future (or could
- *   not be parsed; we fall back to Pro for display when parsing fails
- *   so a user with a corrupt-but-valid-looking token sees Pro and the
- *   platform is the source of truth on whether it actually validates).
- * - "pro_expired" — token loaded BUT its JWT `exp` is in the past.
- *   Functionally Free for governance purposes (the agent will reject
- *   an expired token's claims) but distinguished here so the status
- *   surface can show a renew CTA rather than a generic "buy Pro" CTA.
+ * Always "free" since 2.11.0: the plugin holds no local plan entitlement,
+ * and the Hosted plan is resolved by AxonFlow from the linked account. The
+ * "pro" and "pro_expired" members described the retired licence token and
+ * are kept in the type only so existing consumers that compare against them
+ * still compile; they are never produced. Removed in 3.0.0.
  */
 export type StatusTier = "free" | "pro" | "pro_expired";
 
 /** Inputs the status reader resolves up-front (testable). */
 export interface StatusInputs {
   /**
-   * Plugin-claim license token, if configured. Resolution order matches
-   * `resolveConfig` in src/config.ts:
-   *   1. the `AXONFLOW_LICENSE_TOKEN` environment variable
-   *   2. pluginConfig.licenseToken
-   *   3. unset → undefined → free tier
-   *
-   * Empty / whitespace-only strings are treated as unset.
+   * True when the retired licence token is still configured
+   * (`AXONFLOW_LICENSE_TOKEN` or `pluginConfig.licenseToken`). Only its
+   * presence is recorded; the value is never read into the report.
    */
-  licenseToken?: string;
+  legacyLicenseTokenConfigured?: boolean;
 
   /** Endpoint the plugin would talk to. Defaults to STATUS_DEFAULT_ENDPOINT. */
   endpoint?: string;
@@ -158,12 +136,6 @@ export interface StatusInputs {
   /** Override upgrade URL (for the AXONFLOW_UPGRADE_URL env knob). */
   upgradeUrl?: string;
 
-  /**
-   * Override "now" (unix epoch seconds) for tests asserting the
-   * exp-future / exp-past branches deterministically. Production
-   * callers leave this undefined; we use Date.now() / 1000.
-   */
-  nowEpochSeconds?: number;
 }
 
 /** Resolved status report — stable shape for both human + JSON consumers. */
@@ -197,30 +169,26 @@ export interface StatusReport {
   /** Tier indicator — see {@link StatusTier} for the semantics of each value. */
   tier: StatusTier;
   /**
-   * Redacted preview of the license token (e.g. `…AB12`), or null when
-   * no token is configured. NEVER contains more than the trailing 4
-   * chars of the original token. See codex-plugin#41 for the regression
-   * this guards against.
+   * Always null since 2.11.0 (the licence token is retired and never read).
+   * @deprecated Kept for JSON-consumer compatibility; removed in 3.0.0.
    */
-  license_token_preview: string | null;
+  license_token_preview: null;
   /**
-   * Pro license expiry date as `YYYY-MM-DD` (UTC). Set when a token is
-   * loaded AND its JWT `exp` claim parsed cleanly. Null when:
-   *   - no token loaded (tier="free"), OR
-   *   - token loaded but JWT body did not parse (tier="pro" with the
-   *     "could not parse" fallback line in formatStatusReport).
-   * Independent of whether the date is in the future or past — readers
-   * branch on `tier === "pro_expired"` for the past case.
+   * Always null since 2.11.0.
+   * @deprecated Kept for JSON-consumer compatibility; removed in 3.0.0.
    */
-  expires_at: string | null;
+  expires_at: null;
   /**
-   * Days remaining until `expires_at` (forward-rounded so 23h59m left
-   * shows as "1 days remaining"). Null when `expires_at` is null.
-   * Negative when `tier === "pro_expired"` — i.e. days SINCE expiry,
-   * encoded as a negative number so consumers can sort / threshold.
+   * Always null since 2.11.0.
+   * @deprecated Kept for JSON-consumer compatibility; removed in 3.0.0.
    */
-  expires_in_days: number | null;
-  /** Where to buy / manage a Pro license. */
+  expires_in_days: null;
+  /**
+   * True when `AXONFLOW_LICENSE_TOKEN` or `pluginConfig.licenseToken` is
+   * still set. The plugin ignores it; the status text suggests removing it.
+   */
+  legacy_license_token_configured: boolean;
+  /** Authenticated endpoint that creates the Hosted Starter Checkout session. */
   upgrade_url: string;
   /** Absolute path the registration file was read from (or attempted). */
   registration_file: string;
@@ -267,6 +235,9 @@ export interface StatusReport {
 }
 
 /**
+ * @deprecated The licence token is retired; nothing in the plugin calls this
+ * any more. Kept as an export for compatibility and removed in 3.0.0.
+ *
  * Redact a license token to a fixed-shape preview suitable for printing
  * in status output. Returns null for empty / whitespace-only / undefined
  * inputs so callers can branch on tier presence.
@@ -358,6 +329,9 @@ export function readPersistedRegistration(file: string): PersistedRegistrationSu
 }
 
 /**
+ * @deprecated The licence token is retired; nothing in the plugin calls this
+ * any more. Kept as an export for compatibility and removed in 3.0.0.
+ *
  * Parse the JWT `exp` claim out of an `AXON-`-prefixed license token.
  * Returns the unix-epoch second value as an integer, or null on any
  * parse failure (missing prefix, malformed segments, undecodable
@@ -404,6 +378,9 @@ export function parseLicenseTokenExpiry(token: string | undefined | null): numbe
 }
 
 /**
+ * @deprecated Only used for the retired licence token's expiry; removed in
+ * 3.0.0.
+ *
  * Format a unix epoch second value as `YYYY-MM-DD` in UTC. Returns null
  * on any toISOString failure (Date constructor rejects truly enormous
  * values). `Date` accepts ms so we multiply by 1000.
@@ -419,6 +396,9 @@ export function formatExpiryDate(epochSeconds: number | null): string | null {
 }
 
 /**
+ * @deprecated Only used for the retired licence token's expiry; removed in
+ * 3.0.0.
+ *
  * Compute days remaining until `epochSeconds`, given a "now". Forward-
  * rounded (23h59m left → 1 day). Negative when `epochSeconds < now` —
  * encoded as days SINCE expiry so consumers can sort / threshold.
@@ -492,41 +472,15 @@ export function buildStatusReport(inputs: StatusInputs = {}): StatusReport {
     identitySource = clientId ? "community-saas-registration" : "unregistered";
   }
 
-  const licensePreview = redactLicenseToken(inputs.licenseToken);
-
-  // Compute tier + expiry. Three branches:
-  //   1. No token → "free", expires_at null.
-  //   2. Token + exp parsed:
-  //      2a. exp future → "pro", expires_at = YYYY-MM-DD, days_left positive.
-  //      2b. exp past   → "pro_expired", expires_at = YYYY-MM-DD, days_left negative.
-  //   3. Token + exp NOT parsed → "pro", expires_at null (formatter
-  //      surfaces "could not parse token").
-  let tier: StatusTier = "free";
-  let expiresAt: string | null = null;
-  let expiresInDays: number | null = null;
-  if (licensePreview !== null) {
-    // A token was supplied (any non-whitespace string) — start from "pro"
-    // and downgrade to "pro_expired" only if exp is parseable AND past.
-    tier = "pro";
-    const expEpoch = parseLicenseTokenExpiry(inputs.licenseToken);
-    if (expEpoch !== null) {
-      expiresAt = formatExpiryDate(expEpoch);
-      const now = inputs.nowEpochSeconds ?? Math.floor(Date.now() / 1000);
-      expiresInDays = daysUntil(expEpoch, now);
-      if (expEpoch <= now) {
-        tier = "pro_expired";
-      }
-    }
-  }
-
   return {
     client_id: clientId,
     tenant_id: clientId,
     endpoint,
-    tier,
-    license_token_preview: licensePreview,
-    expires_at: expiresAt,
-    expires_in_days: expiresInDays,
+    tier: "free",
+    license_token_preview: null,
+    expires_at: null,
+    expires_in_days: null,
+    legacy_license_token_configured: inputs.legacyLicenseTokenConfigured === true,
     upgrade_url: upgradeUrl,
     registration_file: registrationFile,
     registration_present: registration.tenantId !== null,
@@ -543,13 +497,15 @@ export function buildStatusReport(inputs: StatusInputs = {}): StatusReport {
 
 /**
  * Resolve `StatusInputs` from the process environment + the plugin config
- * (mirrors `resolveConfig` semantics for the licenseToken / endpoint / mode
+ * (mirrors `resolveConfig` semantics for the endpoint / mode
  * / identity fields). Pulled out as its own function so tests can drive the
  * resolution branches directly; note it does touch the filesystem when no
  * plugin configuration is supplied (see below).
  *
  * Resolution order:
- *   - licenseToken: env AXONFLOW_LICENSE_TOKEN > pluginConfig.licenseToken > undefined
+ *   - legacyLicenseTokenConfigured: AXONFLOW_LICENSE_TOKEN or
+ *     pluginConfig.licenseToken is non-empty (presence only; the retired
+ *     token is never read)
  *   - endpoint / mode / clientId: `resolveDeploymentTarget` (src/endpoint-env.ts),
  *     the SAME function `resolveConfig` calls, applying
  *     env AXONFLOW_ENDPOINT > pluginConfig.endpoint > credentials-implied
@@ -605,13 +561,11 @@ export function resolveStatusInputs(
       : {};
   }
 
-  const envToken = typeof process.env["AXONFLOW_LICENSE_TOKEN"] === "string"
-    ? process.env["AXONFLOW_LICENSE_TOKEN"]!.trim()
-    : "";
-  const cfgToken = typeof cfg["licenseToken"] === "string"
-    ? (cfg["licenseToken"] as string).trim()
-    : "";
-  const licenseToken = envToken || cfgToken || undefined;
+  const legacyLicenseTokenConfigured =
+    (typeof process.env["AXONFLOW_LICENSE_TOKEN"] === "string"
+      && process.env["AXONFLOW_LICENSE_TOKEN"]!.trim() !== "")
+    || (typeof cfg["licenseToken"] === "string"
+      && (cfg["licenseToken"] as string).trim() !== "");
 
   const target = resolveDeploymentTarget(cfg);
 
@@ -624,7 +578,7 @@ export function resolveStatusInputs(
     endpoint: target.endpoint,
     mode: target.mode,
   };
-  if (licenseToken !== undefined) inputs.licenseToken = licenseToken;
+  if (legacyLicenseTokenConfigured) inputs.legacyLicenseTokenConfigured = true;
   if (target.clientId !== "") inputs.clientId = target.clientId;
   inputs.clientIdSource = target.clientIdSource;
   if (upgradeUrl !== undefined) inputs.upgradeUrl = upgradeUrl;
@@ -753,74 +707,46 @@ export function formatStatusReport(report: StatusReport): string {
     lines.push("              is still governing against that until it reloads.");
   }
 
-  // V1 SaaS Plugin Pro tier-line surface parity (codex / cursor / claude /
-  // openclaw): four shapes, see StatusTier doc + parseLicenseTokenExpiry.
-  if (report.tier === "pro") {
-    if (report.expires_at !== null && report.expires_in_days !== null) {
-      lines.push(`  tier:       Prepaid Pro (expires ${report.expires_at}, ${report.expires_in_days} days remaining)`);
-    } else {
-      // Token loaded but JWT body did not parse. Treat as Pro for
-      // display; platform is the source of truth on validity.
-      lines.push("  tier:       Prepaid Pro (expiry could not be read)");
-    }
-    lines.push(`  license:    ${report.license_token_preview} (redacted — last 4 chars only)`);
-  } else if (report.tier === "pro_expired") {
-    // Token still on disk but its exp is past — surface the renew CTA in
-    // the tier line itself so users notice it even if they only scan the
-    // first column. Don't print a generic "upgrade:" line on top — that
-    // would be redundant with the renew URL embedded in the tier line.
-    const expiresLabel = report.expires_at ?? "UNKNOWN";
-    lines.push(`  tier:       Prepaid term expired ${expiresLabel}`);
-    lines.push(`  license:    ${report.license_token_preview} (redacted — last 4 chars only)`);
-    lines.push("              The plugin will not forward an expired token.");
+  if (report.mode === "community-saas") {
+    lines.push("  tier:       Hosted (plan and payment status are resolved by AxonFlow from the linked account)");
     lines.push(`  checkout:   POST ${report.upgrade_url}`);
+    lines.push("              Hosted Starter is bought and managed in the AxonFlow customer portal:");
+    lines.push("              https://portal.try.getaxonflow.com/hosted/start");
   } else {
-    if (report.mode === "community-saas") {
-      lines.push("  tier:       Hosted Starter (payment status checked by AxonFlow)");
-      lines.push(`  checkout:   POST ${report.upgrade_url}`);
-      lines.push("              Manage payment at https://portal.try.getaxonflow.com/hosted/start.");
-    } else {
-      lines.push("  tier:       Self-hosted Community");
-    }
+    lines.push("  tier:       Self-hosted Community");
+  }
+  if (report.legacy_license_token_configured) {
+    lines.push(`  license:    ${RETIRED_LICENSE_TOKEN_STATUS_LINE}`);
   }
   lines.push("");
   return lines.join("\n");
 }
 
 /**
- * Build the one-line init log canary for the OpenClaw plugin's
- * `registerAxonFlowGovernance` registration path. Three shapes:
- *   - Pro active   → "[AxonFlow] Pro tier — expires YYYY-MM-DD (N days remaining); X-License-Token forwarded on every governed request"
- *   - Prepaid expired: "[AxonFlow] Prepaid term expired YYYY-MM-DD; create checkout with POST <url>"
- *   - Pro (could not parse) → "[AxonFlow] Pro tier active — license token configured, X-License-Token will be forwarded on every governed request" (preserves the legacy line for unparseable tokens — a noisy regression of the canary on every malformed token would be worse than silent fallback).
- *
- * Returns `null` when `licenseToken` is empty or null. Monthly subscription
- * state is checked by the service and has no local token canary.
+ * Status line shown when a retired licence token is still configured.
+ */
+export const RETIRED_LICENSE_TOKEN_STATUS_LINE =
+  "AXONFLOW_LICENSE_TOKEN / licenseToken is set but retired. The plugin ignores it and sends no licence token; you can remove it.";
+
+/**
+ * One-time plugin-init line logged when a retired licence token is still
+ * configured. Value-free: the token is never read.
+ */
+export const RETIRED_LICENSE_TOKEN_INIT_LINE =
+  "[AxonFlow] AXONFLOW_LICENSE_TOKEN / pluginConfig.licenseToken is retired and ignored; no licence token is sent. The Hosted plan is resolved from your linked account.";
+
+/**
+ * @deprecated The licence token is retired. Always returns null; kept as an
+ * export for compatibility and removed in 3.0.0. Plugin init logs
+ * {@link RETIRED_LICENSE_TOKEN_INIT_LINE} instead.
  */
 export function buildProTierInitLogLine(
-  licenseToken: string | undefined | null,
-  upgradeUrl: string = STATUS_DEFAULT_UPGRADE_URL,
-  nowEpochSeconds?: number,
+  _licenseToken?: string | undefined | null,
+  _upgradeUrl?: string,
+  _nowEpochSeconds?: number,
 ): string | null {
-  if (typeof licenseToken !== "string" || licenseToken.trim().length === 0) {
-    return null;
-  }
-  const expEpoch = parseLicenseTokenExpiry(licenseToken);
-  if (expEpoch === null) {
-    // Legacy fallback — preserves byte-exact compat with the v2.1.x line
-    // for unparseable tokens. Mode-clarity test (tests/mode-clarity.test.ts)
-    // and any external grep on this string keep working.
-    return "[AxonFlow] Pro tier active — license token configured, X-License-Token will be forwarded on every governed request";
-  }
-  const now = nowEpochSeconds ?? Math.floor(Date.now() / 1000);
-  const expDate = formatExpiryDate(expEpoch);
-  const daysLeft = daysUntil(expEpoch, now);
-  if (expEpoch > now && expDate !== null && daysLeft !== null) {
-    return `[AxonFlow] Pro tier — expires ${expDate} (${daysLeft} days remaining); X-License-Token forwarded on every governed request`;
-  }
-  // exp is past: surface the checkout action on init even though the token is
-  // still in config. Users notice this on the next plugin reload rather
-  // than discovering it on a 401 from a governed call.
-  const expLabel = expDate ?? "UNKNOWN";
-  return `[AxonFlow] Prepaid term expired ${expLabel}; create checkout with POST ${upgradeUrl}`;
+  void _licenseToken;
+  void _upgradeUrl;
+  void _nowEpochSeconds;
+  return null;
 }
