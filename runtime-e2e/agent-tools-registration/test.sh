@@ -13,7 +13,9 @@
 #
 # Exit codes:
 #   0   PASS — tool registered + execute returns a real StatusReport-shaped
-#              payload with tenant_id, tier, upgrade_url, buy_url
+#              payload: tenant_id, tier (the mode), plan_source "server",
+#              endpoint and the authenticated checkout_url, and no
+#              buy_url / upgrade_url / payment link
 #   1   FAIL — assertion failed (test output explains which)
 #   0   SKIP — required tool missing (node, npm)
 #
@@ -137,7 +139,8 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
 fi
 
 # execute() resolved (not threw) AND returned the StatusReport-shaped
-# payload (tenant_id key + upgrade_url + buy_url).
+# payload (tenant_id, tier from the mode, plan_source "server", endpoint,
+# and the authenticated hosted checkout endpoint as checkout_url).
 if jq -e '.executeError != null' "$DRIVER_OUT" >/dev/null; then
   fail "axonflow_get_tenant_id.execute() threw: $(jq -r '.executeError.message' "$DRIVER_OUT")"
 fi
@@ -145,16 +148,31 @@ fi
 DETAILS_TYPE=$(jq -r '.executeResult.details | type' "$DRIVER_OUT")
 [ "$DETAILS_TYPE" = "object" ] || fail "executeResult.details is not an object (got '$DETAILS_TYPE')"
 
-for key in tier endpoint upgrade_url buy_url; do
+for key in tenant_id tier plan_source endpoint checkout_url; do
   if ! jq -e ".executeResult.details | has(\"${key}\")" "$DRIVER_OUT" >/dev/null; then
     fail "executeResult.details missing key '${key}'"
   fi
 done
 
-UPGRADE_URL=$(jq -r '.executeResult.details.upgrade_url // empty' "$DRIVER_OUT")
-[ "$UPGRADE_URL" = "https://getaxonflow.com/pricing/" ] || fail "upgrade_url='${UPGRADE_URL}' (want https://getaxonflow.com/pricing/)"
-BUY_URL=$(jq -r '.executeResult.details.buy_url // empty' "$DRIVER_OUT")
-[ "$BUY_URL" = "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800" ] || fail "buy_url='${BUY_URL}' (want https://buy.stripe.com/bJe28qbztcdVchjdkw8k800)"
+# The plan is the server's to decide: the hermetic (unlinked Hosted) run
+# reports the mode, never "free".
+TIER=$(jq -r '.executeResult.details.tier // empty' "$DRIVER_OUT")
+[ "$TIER" = "hosted" ] || fail "tier='${TIER}' (want hosted: the mode, not a plan)"
+PLAN_SOURCE=$(jq -r '.executeResult.details.plan_source // empty' "$DRIVER_OUT")
+[ "$PLAN_SOURCE" = "server" ] || fail "plan_source='${PLAN_SOURCE}' (want server)"
+# The authenticated checkout endpoint, which binds the tenant itself.
+CHECKOUT_URL=$(jq -r '.executeResult.details.checkout_url // empty' "$DRIVER_OUT")
+[ "$CHECKOUT_URL" = "https://try.getaxonflow.com/api/v1/billing/checkout" ] \
+  || fail "checkout_url='${CHECKOUT_URL}' (want https://try.getaxonflow.com/api/v1/billing/checkout)"
+# No payment link and none of the retired link fields.
+for key in upgrade_url buy_url; do
+  if jq -e ".executeResult.details | has(\"${key}\")" "$DRIVER_OUT" >/dev/null; then
+    fail "executeResult.details still has '${key}'"
+  fi
+done
+if jq -r '.executeResult | tostring' "$DRIVER_OUT" | grep -qi 'stripe\.com'; then
+  fail "executeResult carries a stripe.com link"
+fi
 
 # isError must be falsy on the status-report path (no error).
 if jq -e '.executeResult.isError == true' "$DRIVER_OUT" >/dev/null 2>&1; then

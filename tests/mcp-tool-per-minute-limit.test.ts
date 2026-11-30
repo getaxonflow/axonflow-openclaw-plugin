@@ -30,7 +30,7 @@ const mockFetch = jest.fn();
 global.fetch = mockFetch as unknown as typeof fetch;
 
 const PRICING = "https://getaxonflow.com/pricing/";
-const BUY = "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800";
+const BUY = "https://payments.example.invalid/retired-link";
 
 function perMinuteEnvelope(tier: string, limit: number, wording: string, now: number) {
   return {

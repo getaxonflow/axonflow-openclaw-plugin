@@ -56,7 +56,7 @@ const dailyQuotaEnvelope: V1RateLimitEnvelope = {
     tier: "Pro",
     wording: "Daily limit reached on Free tier (200 events). Pro raises this to 2,000/day. Resets at midnight UTC.",
     compare_url: "https://getaxonflow.com/pricing/",
-    buy_url: "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800",
+    buy_url: "https://payments.example.invalid/retired-link",
   },
 };
 
@@ -70,7 +70,7 @@ const activePoliciesEnvelope: V1RateLimitEnvelope = {
     tier: "Pro",
     wording: "Free tier supports 2 active custom policies. Delete one to make room, or Pro removes the cap.",
     compare_url: "https://getaxonflow.com/pricing/",
-    buy_url: "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800",
+    buy_url: "https://payments.example.invalid/retired-link",
   },
 };
 
@@ -89,7 +89,7 @@ const perMinuteEnvelope = {
     tier: "Pro",
     wording: perMinuteWording,
     compare_url: "https://getaxonflow.com/pricing/",
-    buy_url: "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800",
+    buy_url: "https://payments.example.invalid/retired-link",
   },
 };
 
@@ -274,7 +274,7 @@ describe("upgrade-prompt", () => {
         expect(infos).toEqual([
           "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets. It resets at 2099-12-31T23:59:59Z.",
         ]);
-        expect(infos.join("\n")).not.toMatch(/Pro|2,000|stripe\.com/);
+        expect(infos.join("\n")).not.toMatch(/Pro|2,000|payments\.example\.invalid/);
         // Throttle stamp present + future-dated.
         expect(fs.existsSync(path.join(cache, "throttle-until"))).toBe(true);
         expect(isThrottleActive(cache, Date.now())).toBe(true);

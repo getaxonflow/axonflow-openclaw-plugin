@@ -286,7 +286,7 @@ describe("axonflow_list_recent_decisions", () => {
         tier: "Pro",
         wording: "Free tier shows the last 5 decisions in 24h. Pro raises this to 100 decisions in the last 30 days.",
         compare_url: "https://getaxonflow.com/pricing/",
-        buy_url: "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800",
+        buy_url: "https://payments.example.invalid/retired-link",
       },
     };
     jest.spyOn(ref.current, "listRecentDecisionsStrict").mockResolvedValue({
@@ -301,7 +301,7 @@ describe("axonflow_list_recent_decisions", () => {
     const text = result.content[0]?.text ?? "";
     const all = text + JSON.stringify(result.details);
     expect(all).not.toContain("Pro raises this");
-    expect(all).not.toContain("stripe.com");
+    expect(all).not.toContain("payments.example.invalid");
     expect(all).not.toContain("wording");
     expect(all).not.toContain("buy_url");
     expect(text).toContain("decision_list_size");

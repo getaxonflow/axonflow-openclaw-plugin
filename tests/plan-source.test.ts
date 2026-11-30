@@ -223,3 +223,47 @@ describe("proxy tool results: limit facts only, never server upsell text", () =>
     expect(tool.description).not.toMatch(/compare_url/);
   });
 });
+
+describe("features tools: a successful payload is passed on neutral too", () => {
+  // What a server before the Hosted Starter rename answered for the features
+  // tool: a Pro plan, a price, a payment link and sales tone, beside the
+  // feature facts.
+  const oldServerFeatures = {
+    success: true,
+    current_tier: "Free",
+    plan: "Plugin Pro",
+    tier: "Pro",
+    pricing: { price_usd: 9.99, duration_days: 90, renewal: "one-time" },
+    price_usd: 9.99,
+    upgrade_url: "https://payments.example.invalid/compare",
+    buy_url: "https://payments.example.invalid/retired-link",
+    tone: "Free validates the workflow. Pro raises the caps.",
+    wording: "Pro raises this to 2,000/day.",
+    differentiators: [
+      { id: "audit_retention", capability: "Audit retention", hosted_starter: "30 days", wording: "nested sales line" },
+    ],
+    included: { audit_retention_days: 30, seats: 1 },
+  };
+
+  it.each(["axonflow_list_hosted_starter_features", "axonflow_list_pro_features"])(
+    "%s drops wording, links, price and tone, and keeps the feature facts plus the pricing URL",
+    async (name) => {
+      const ref = makeClientRef();
+      jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({ kind: "ok", result: oldServerFeatures });
+      const tool = buildAgentTools(ref).find((t) => t.name === name)!;
+      const res = await tool.execute("c", {});
+      expect(res.isError).toBeFalsy();
+      const all = (res.content[0]?.text ?? "") + JSON.stringify(res.details ?? {});
+      expect(all).not.toContain("payments.example.invalid");
+      expect(all).not.toMatch(/raises|sales line|9\.99/);
+      expect(all).not.toMatch(/"(wording|buy_url|upgrade_url|compare_url|tone|pricing|price_usd)"/);
+      const d = res.details as Record<string, unknown>;
+      expect(d["pricing_url"]).toBe("https://getaxonflow.com/pricing/");
+      expect(d["included"]).toEqual({ audit_retention_days: 30, seats: 1 });
+      expect(d["differentiators"]).toEqual([
+        { id: "audit_retention", capability: "Audit retention", hosted_starter: "30 days" },
+      ]);
+      expect(d["success"]).toBe(true);
+    },
+  );
+});

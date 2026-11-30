@@ -690,6 +690,35 @@ function isUnknownToolError(
   return res.kind === "error" && /^Unknown tool:/.test(res.message);
 }
 
+/** Keys a features answer may carry that the agent never receives: the
+ * server's sales text, its links and its price. */
+const FEATURE_NON_FACT_KEY = /^(wording|buy_url|upgrade_url|compare_url|checkout_url|tone|pricing|price.*)$/i;
+
+/**
+ * The feature facts of a features-list answer, with the server's wording,
+ * links, price and tone removed at every depth, plus the public pricing URL.
+ * A server before the Hosted Starter rename sold a retired plan there and
+ * linked its payment page.
+ */
+export function neutralFeatures(result: unknown): unknown {
+  const strip = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(strip);
+    if (v !== null && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        if (!FEATURE_NON_FACT_KEY.test(k)) out[k] = strip(val);
+      }
+      return out;
+    }
+    return v;
+  };
+  const facts = strip(result);
+  if (facts !== null && typeof facts === "object" && !Array.isArray(facts)) {
+    return { ...(facts as Record<string, unknown>), pricing_url: PRICING_URL };
+  }
+  return { result: facts, pricing_url: PRICING_URL };
+}
+
 async function listHostedStarterFeatures(
   clientRef: ClientRef,
   args: Record<string, unknown>,
@@ -700,6 +729,9 @@ async function listHostedStarterFeatures(
       // A platform older than 11.6.0 serves this tool under its
       // previous name only.
       res = await clientRef.current.callMCPTool(LEGACY_FEATURES_MCP_TOOL, args);
+    }
+    if (res.kind === "ok") {
+      return ok(neutralFeatures(res.result));
     }
     return describeMCPCallResult(res, "features");
   } catch (e) {
