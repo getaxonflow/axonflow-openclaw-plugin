@@ -285,8 +285,8 @@ describe("upgrade-prompt", () => {
 
     // The plugin never prints server upsell text. Every envelope gets the
     // plugin's own neutral limit line; only upgrade.tier "HostedStarter"
-    // also gets an upgrade line, whose URL is buy_url, then compare_url,
-    // then the pricing page, and never a stripe.com payment link.
+    // also gets an upgrade line, which always names the public pricing
+    // page and never the envelope's buy_url or compare_url.
     const promptFor = (upgrade: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
       const cache = mkCacheDir();
       try {
@@ -315,7 +315,7 @@ describe("upgrade-prompt", () => {
       expect(infos).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets."]);
     });
 
-    it("a HostedStarter envelope gets the neutral line and an upgrade line using buy_url, never the server wording", () => {
+    it("a HostedStarter envelope gets the neutral line and an upgrade line to the pricing page, never the server wording or links", () => {
       const infos = promptFor({
         tier: "HostedStarter",
         wording: "SERVER-WORDING",
@@ -324,24 +324,24 @@ describe("upgrade-prompt", () => {
       });
       expect(infos).toEqual([
         "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.",
-        "[AxonFlow] Upgrade: https://example.test/buy (Hosted Starter)",
+        "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)",
       ]);
     });
 
-    it("a stripe.com buy_url falls back to compare_url, then to the pricing page", () => {
+    it("whatever buy_url and compare_url say, the upgrade line names the pricing page", () => {
       expect(promptFor({
         tier: "HostedStarter", wording: "W",
         compare_url: "https://example.test/compare", buy_url: "https://buy.stripe.com/retired-link",
-      })).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://example.test/compare (Hosted Starter)"]);
+      })).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
       expect(promptFor({
         tier: "HostedStarter", wording: "W",
         compare_url: "https://Buy.Stripe.com/other", buy_url: "https://buy.stripe.com/retired-link",
       })).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
     });
 
-    it("uses compare_url when there is no buy_url, and the pricing page when there is neither", () => {
+    it("uses the pricing page with only a compare_url, and with neither link", () => {
       expect(promptFor({ tier: "HostedStarter", wording: "W", compare_url: "https://example.test/compare", buy_url: "" }))
-        .toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://example.test/compare (Hosted Starter)"]);
+        .toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
       const bare = promptFor({ tier: "HostedStarter" }, { error: "" });
       expect(bare).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
       for (const line of bare) {

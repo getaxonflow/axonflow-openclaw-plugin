@@ -39,8 +39,8 @@
  * and the user had no way to learn what raised the limit. This module logs
  * the plugin's OWN neutral limit line and never the server's wording (older
  * servers sold a retired plan in it). Only an envelope whose upgrade.tier
- * is "HostedStarter" also gets an upgrade line, whose URL is buy_url, then
- * compare_url, then the pricing page, and never a stripe.com payment link.
+ * is "HostedStarter" also gets an upgrade line, which always names the
+ * public pricing page; the envelope's buy_url and compare_url are never read.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -67,33 +67,12 @@ export const V1_LIMIT_TYPES = [
 
 export type V1LimitType = typeof V1_LIMIT_TYPES[number];
 
-/** Fallback link when an envelope carries neither buy_url nor compare_url. */
+/** The only link the upgrade line ever names: the public pricing page. */
 export const DEFAULT_UPGRADE_COMPARE_URL = "https://getaxonflow.com/pricing/";
 
 /** The plugin's own limit line; the server's upgrade wording is never logged. */
 export const LIMIT_REACHED_LINE =
   "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.";
-
-/**
- * The first of the candidates that is an https URL and not a stripe.com
- * payment link, else the pricing page.
- */
-export function upgradeUrlFor(...candidates: Array<string | undefined>): string {
-  for (const c of candidates) {
-    if (typeof c !== "string" || c === "") continue;
-    let u: URL;
-    try {
-      u = new URL(c);
-    } catch {
-      continue;
-    }
-    if (u.protocol !== "https:") continue;
-    const host = u.hostname.toLowerCase();
-    if (host === "stripe.com" || host.endsWith(".stripe.com")) continue;
-    return c;
-  }
-  return DEFAULT_UPGRADE_COMPARE_URL;
-}
 
 export interface V1UpgradeBlock {
   tier: string;
@@ -365,8 +344,7 @@ export function handleEnvelope(opts: {
       : "";
     logger.info(`${LIMIT_REACHED_LINE}${resets}`);
     if (envelope.upgrade?.tier === "HostedStarter") {
-      const url = upgradeUrlFor(envelope.upgrade.buy_url, envelope.upgrade.compare_url);
-      logger.info(`[AxonFlow] Upgrade: ${url} (Hosted Starter)`);
+      logger.info(`[AxonFlow] Upgrade: ${DEFAULT_UPGRADE_COMPARE_URL} (Hosted Starter)`);
     }
   }
 

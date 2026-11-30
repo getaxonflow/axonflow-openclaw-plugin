@@ -576,7 +576,7 @@ A blocked unpaid call may show:
 [AxonFlow] Hosted governance needs an active plan. Complete checkout: https://checkout.stripe.com/...
 ```
 
-Free-tier limits (daily, per-minute, active policies, approvals) answer with an upgrade envelope. The plugin prints its own limit notice, never the server's wording, plus, when the envelope names Hosted Starter, an upgrade link (its `buy_url`, else `compare_url`, else the pricing page; never a direct payment link), stamps a local back-off file from `Retry-After` for non-governed service tools, and shows the nudge at most once per UTC day. This does not apply to the Hosted Starter monthly refusal above.
+Free-tier limits (daily, per-minute, active policies, approvals) answer with an upgrade envelope. The plugin prints its own limit notice, never the server's wording, plus, when the envelope names Hosted Starter, a link to the public pricing page (never the envelope's own links), stamps a local back-off file from `Retry-After` for non-governed service tools, and shows the nudge at most once per UTC day. This does not apply to the Hosted Starter monthly refusal above.
 
 ---
 
