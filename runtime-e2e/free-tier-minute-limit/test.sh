@@ -150,7 +150,7 @@ cat > "$DRIVER" <<'NODE'
       initialize: init,
       toolsCall,
       envelopeOn: init && init.limitType ? "initialize" : (toolsCall && toolsCall.limitType ? "tools/call" : null),
-      prompt: prompts.some((p) => p.call === call && p.msg.startsWith("[AxonFlow] Hosted Starter: ")),
+      prompt: prompts.some((p) => p.call === call && p.msg.startsWith("[AxonFlow] Free-tier limit reached on AxonFlow")),
     };
     if (res.kind === "envelope") r.limitType = res.envelope.limit_type;
     if (res.kind === "error") { r.message = res.message; r.status = res.status ?? null; }

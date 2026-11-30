@@ -17,7 +17,7 @@
 #   2. Single POST to /api/v1/audit/tool-call → 429 with the V1 envelope.
 #   3. Pipe the captured wire bytes into a small Node driver that
 #      requires `dist/upgrade-prompt.js` + invokes `handleEnvelope`.
-#   4. Assert: rc=0 (envelope detected), wording printed via the logger,
+#   4. Assert: rc=0 (envelope detected), the plugin's limit line (never the server wording) printed via the logger,
 #      throttle-until file stamped under XDG_CACHE_HOME/axonflow.
 
 set -uo pipefail
@@ -248,10 +248,13 @@ DETECTED=$(jq -r 'if .result.detected == null then "null" else (.result.detected
 [ "$DETECTED" = "true" ] || fail "handleEnvelope.result.detected != true (got '$DETECTED')"
 WORDING_SURFACED=$(jq -r 'if .result.wordingSurfaced == null then "null" else (.result.wordingSurfaced | tostring) end' "$DRIVER_OUT")
 [ "$WORDING_SURFACED" = "true" ] || fail "handleEnvelope.result.wordingSurfaced != true on first call (got '$WORDING_SURFACED')"
+# The plugin logs its own limit line, never the server's wording.
+LOG_HAS_LINE=$(jq -r '[.messages[] | select(startswith("[AxonFlow] Free-tier limit reached on AxonFlow"))] | length' "$DRIVER_OUT")
+[ "$LOG_HAS_LINE" -ge 1 ] || fail "logger did not receive the plugin's limit line (got $LOG_HAS_LINE matches)"
 LOG_HAS_WORDING=$(jq -r --arg w "$EXPECTED_WORDING" '[.messages[] | select(contains($w))] | length' "$DRIVER_OUT")
-[ "$LOG_HAS_WORDING" -ge 1 ] || fail "logger did not receive the locked wording (got $LOG_HAS_WORDING matches)"
-LOG_HAS_URL=$(jq -r --arg u "[AxonFlow] Hosted Starter: $EXPECTED_BUY_URL" '[.messages[] | select(. == $u)] | length' "$DRIVER_OUT")
-[ "$LOG_HAS_URL" -ge 1 ] || fail "logger did not receive '[AxonFlow] Hosted Starter: $EXPECTED_BUY_URL' (got $LOG_HAS_URL matches)"
+[ "$LOG_HAS_WORDING" -eq 0 ] || fail "logger repeated the server's wording ($LOG_HAS_WORDING lines)"
+LOG_HAS_URL=$(jq -r --arg u "[AxonFlow] Upgrade: $EXPECTED_BUY_URL (Hosted Starter)" '[.messages[] | select(. == $u)] | length' "$DRIVER_OUT")
+[ "$LOG_HAS_URL" -ge 1 ] || fail "logger did not receive '[AxonFlow] Upgrade: $EXPECTED_BUY_URL (Hosted Starter)' (got $LOG_HAS_URL matches)"
 LOG_HAS_PRO=$(jq -r '[.messages[] | select(test("\\bPro\\b"))] | length' "$DRIVER_OUT")
 [ "$LOG_HAS_PRO" -eq 0 ] || fail "plugin output still mentions Pro ($LOG_HAS_PRO lines)"
 

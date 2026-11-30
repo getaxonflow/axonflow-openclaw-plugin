@@ -51,7 +51,7 @@ fires.
    the response body is the V1 envelope. Capture it.
 4. Assert the wire envelope shape: `limit_type=daily_quota`,
    `tier=Free`, the 11.6.0 wording phrase `Hosted Starter replaces the daily limit with a monthly allowance`,
-   buy URL `https://getaxonflow.com/pricing/` (logged by the plugin as `[AxonFlow] Hosted Starter: <url>`, with no Pro text), three locked response headers
+   buy URL `https://getaxonflow.com/pricing/` (the plugin logs its own limit line, never this wording, and `[AxonFlow] Upgrade: <url> (Hosted Starter)`, with no Pro text), three locked response headers
    (`X-Axonflow-Tier-Limit`, `X-Axonflow-Upgrade-URL`, `Retry-After`).
 5. Spawn a Node driver (`driver.cjs`) that requires the compiled
    `dist/upgrade-prompt.js`, reads the captured wire body + headers,

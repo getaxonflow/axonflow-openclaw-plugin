@@ -36,8 +36,11 @@
  *     still obtain a fresh decision or block on a recognized limit.
  *
  * Before the envelope existed, a Free-tier limit hit returned a bare body
- * and the user had no way to learn what raised the limit. This module
- * surfaces the server's own wording and links.
+ * and the user had no way to learn what raised the limit. This module logs
+ * the plugin's OWN neutral limit line and never the server's wording (older
+ * servers sold a retired plan in it). Only an envelope whose upgrade.tier
+ * is "HostedStarter" also gets an upgrade line, whose URL is buy_url, then
+ * compare_url, then the pricing page, and never a stripe.com payment link.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -66,6 +69,31 @@ export type V1LimitType = typeof V1_LIMIT_TYPES[number];
 
 /** Fallback link when an envelope carries neither buy_url nor compare_url. */
 export const DEFAULT_UPGRADE_COMPARE_URL = "https://getaxonflow.com/pricing/";
+
+/** The plugin's own limit line; the server's upgrade wording is never logged. */
+export const LIMIT_REACHED_LINE =
+  "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.";
+
+/**
+ * The first of the candidates that is an https URL and not a stripe.com
+ * payment link, else the pricing page.
+ */
+export function upgradeUrlFor(...candidates: Array<string | undefined>): string {
+  for (const c of candidates) {
+    if (typeof c !== "string" || c === "") continue;
+    let u: URL;
+    try {
+      u = new URL(c);
+    } catch {
+      continue;
+    }
+    if (u.protocol !== "https:") continue;
+    const host = u.hostname.toLowerCase();
+    if (host === "stripe.com" || host.endsWith(".stripe.com")) continue;
+    return c;
+  }
+  return DEFAULT_UPGRADE_COMPARE_URL;
+}
 
 export interface V1UpgradeBlock {
   tier: string;
@@ -272,8 +300,9 @@ export interface HandleEnvelopeResult {
 
 /**
  * Detect + handle a V1 envelope on a non-2xx response. When detected:
- *   - logs `upgrade.wording` + buy URL via the supplied logger (gated by
- *     the once-per-UTC-day stamp),
+ *   - logs the plugin's neutral limit line, and for a HostedStarter
+ *     envelope the upgrade link, via the supplied logger (gated by the
+ *     once-per-UTC-day stamp),
  *   - stamps the throttle deadline file based on resets_at / Retry-After,
  *   - returns `{ detected: true, envelope, deadlineEpoch, wordingSurfaced }`.
  *
@@ -329,18 +358,15 @@ export function handleEnvelope(opts: {
 
   const wordingSurfaced = shouldShowPromptToday(cacheDir, now);
   if (wordingSurfaced) {
-    // `upgrade.tier` is "HostedStarter" on 11.6.0+ and "Pro" on older
-    // servers. It is deliberately not read: the wording and links are the
-    // server's own, and the label below names the only paid Hosted plan.
-    const wording = envelope.upgrade?.wording || envelope.error
-      || "Free-tier limit reached on AxonFlow. Hosted Starter raises this limit.";
-    const buy = envelope.upgrade?.buy_url || envelope.upgrade?.compare_url
-      || DEFAULT_UPGRADE_COMPARE_URL;
-    logger.info(`[AxonFlow] ${wording}`);
-    logger.info(`[AxonFlow] Hosted Starter: ${buy}`);
-    const compare = envelope.upgrade?.compare_url;
-    if (compare && compare !== buy) {
-      logger.info(`[AxonFlow] Compare plans: ${compare}`);
+    // Never the server's wording: servers before the Hosted Starter rename
+    // (upgrade.tier "Pro") sold a retired plan in it.
+    const resets = typeof envelope.resets_at === "string" && envelope.resets_at
+      ? ` It resets at ${envelope.resets_at}.`
+      : "";
+    logger.info(`${LIMIT_REACHED_LINE}${resets}`);
+    if (envelope.upgrade?.tier === "HostedStarter") {
+      const url = upgradeUrlFor(envelope.upgrade.buy_url, envelope.upgrade.compare_url);
+      logger.info(`[AxonFlow] Upgrade: ${url} (Hosted Starter)`);
     }
   }
 

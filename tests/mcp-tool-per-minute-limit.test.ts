@@ -127,8 +127,8 @@ describe("callMCPTool over the Free per-minute limit", () => {
       expect(res.envelope.limit_type).toBe("per_minute");
       expect(res.envelope.limit).toBe(200);
     }
-    expect(infos.some((m) => m.includes("Per-minute limit reached (200 requests)"))).toBe(true);
-    expect(infos.some((m) => m.startsWith("[AxonFlow] Hosted Starter: "))).toBe(true);
+    expect(infos.some((m) => m.includes("Per-minute limit reached (200 requests)"))).toBe(false);
+    expect(infos.some((m) => m.startsWith("[AxonFlow] Free-tier limit reached on AxonFlow"))).toBe(true);
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(isThrottleActive(cacheDir, now + 50_000)).toBe(true);
   });
@@ -143,8 +143,8 @@ describe("callMCPTool over the Free per-minute limit", () => {
       expect(res.envelope.limit_type).toBe("per_minute");
       expect(res.envelope.tier).toBe("Free");
     }
-    expect(infos.some((m) => m.includes("Pro raises this to 200/min"))).toBe(true);
-    expect(infos.some((m) => m.startsWith("[AxonFlow] Hosted Starter: "))).toBe(true);
+    expect(infos.some((m) => m.includes("Pro raises this to 200/min"))).toBe(false);
+    expect(infos.some((m) => m.startsWith("[AxonFlow] Free-tier limit reached on AxonFlow"))).toBe(true);
     // The back-off ends with the minute (resets_at, 60 s out), not at the daily reset.
     expect(isThrottleActive(cacheDir, now + 50_000)).toBe(true);
     expect(isThrottleActive(cacheDir, now + 120_000)).toBe(false);
