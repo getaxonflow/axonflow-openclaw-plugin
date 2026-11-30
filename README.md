@@ -554,8 +554,8 @@ Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the ag
 
 | Tool | Hosted Starter |
 |------|----------------|
-| `axonflow_get_tenant_id` | Returns tenant identity, endpoint, tier state, and authenticated checkout endpoint |
-| `axonflow_list_hosted_starter_features` | Lists the Hosted Starter capabilities reported by the current platform (platforms before 11.6.0 serve it as `axonflow_list_pro_features`; the plugin's agent tool falls back to that name automatically) |
+| `axonflow_get_tenant_id` | Returns tenant identity, endpoint, deployment mode (`tier`: `hosted` or `self-hosted`; the plan itself is decided by the server, `plan_source: "server"`), and authenticated checkout endpoint |
+| `axonflow_list_hosted_starter_features` | Lists the Hosted Starter capabilities reported by the current platform (platforms before 11.6.0 serve it as `axonflow_list_pro_features`; the plugin's agent tool falls back to that name automatically; the old name stays registered as a deprecated alias until 3.0.0) |
 | `axonflow_request_approval` | Available within the published hosted limits |
 | `axonflow_create_tenant_policy` | Available within the published hosted limits |
 | `axonflow_get_cost_estimate` | Availability follows the server plan response |

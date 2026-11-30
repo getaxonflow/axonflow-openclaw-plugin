@@ -57,13 +57,16 @@ export const STATUS_DEFAULT_UPGRADE_URL = "https://try.getaxonflow.com/api/v1/bi
 /**
  * Tier the plugin reports.
  *
- * Always "free" since 2.11.0: the plugin holds no local plan entitlement,
- * and the Hosted plan is resolved by AxonFlow from the linked account. The
- * "pro" and "pro_expired" members described the retired licence token and
- * are kept in the type only so existing consumers that compare against them
- * still compile; they are never produced. Removed in 3.0.0.
+ * Since 2.11.0 the plugin holds no local plan entitlement, so it reports
+ * only what it can know: the deployment mode. "hosted" for a Community SaaS
+ * (Hosted) install, whose plan (Free or Hosted Starter) AxonFlow resolves
+ * from the linked account, and "self-hosted" for a self-hosted or in-VPC
+ * deployment. {@link StatusReport.plan_source} says where the plan itself
+ * comes from ("server"). "free", "pro" and "pro_expired" are kept in the
+ * type only so existing consumers that compare against them still compile;
+ * they are never produced. Removed in 3.0.0.
  */
-export type StatusTier = "free" | "pro" | "pro_expired";
+export type StatusTier = "hosted" | "self-hosted" | "free" | "pro" | "pro_expired";
 
 /** Inputs the status reader resolves up-front (testable). */
 export interface StatusInputs {
@@ -168,6 +171,11 @@ export interface StatusReport {
   endpoint: string;
   /** Tier indicator — see {@link StatusTier} for the semantics of each value. */
   tier: StatusTier;
+  /**
+   * Where the plan is decided. Always "server": AxonFlow resolves the
+   * Hosted plan from the linked account; the plugin never claims one.
+   */
+  plan_source: "server";
   /**
    * Always null since 2.11.0 (the licence token is retired and never read).
    * @deprecated Kept for JSON-consumer compatibility; removed in 3.0.0.
@@ -476,7 +484,8 @@ export function buildStatusReport(inputs: StatusInputs = {}): StatusReport {
     client_id: clientId,
     tenant_id: clientId,
     endpoint,
-    tier: "free",
+    tier: mode === "community-saas" ? "hosted" : "self-hosted",
+    plan_source: "server",
     license_token_preview: null,
     expires_at: null,
     expires_in_days: null,

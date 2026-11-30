@@ -8,7 +8,7 @@
  *     happy path, type mismatch.
  *   - resolveStatusInputs: retired licence token recorded by presence only,
  *     whitespace trimming, env-only resolution.
- *   - buildStatusReport: tier is always "free" (no local entitlement; the
+ *   - buildStatusReport: tier is the mode ("hosted" / "self-hosted", no local entitlement; the
  *     retired licence token is ignored), registered vs unregistered,
  *     endpoint default, upgrade URL default, registration_present flag.
  *   - formatStatusReport: includes tenant_id when present, includes
@@ -246,21 +246,21 @@ describe("buildStatusReport", () => {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
   });
 
-  it("reports free tier and no legacy token when none is set", () => {
+  it("reports the hosted tier (plan from the server) and no legacy token when none is set", () => {
     const report = buildStatusReport({ configDirOverride: tmpDir });
-    expect(report.tier).toBe("free");
+    expect(report.tier).toBe("hosted");
     expect(report.license_token_preview).toBeNull();
     expect(report.expires_at).toBeNull();
     expect(report.expires_in_days).toBeNull();
     expect(report.legacy_license_token_configured).toBe(false);
   });
 
-  it("ignores a retired licence token: tier stays free, no preview, no expiry", () => {
+  it("ignores a retired licence token: tier stays hosted, no preview, no expiry", () => {
     const report = buildStatusReport({
       configDirOverride: tmpDir,
       legacyLicenseTokenConfigured: true,
     });
-    expect(report.tier).toBe("free");
+    expect(report.tier).toBe("hosted");
     expect(report.license_token_preview).toBeNull();
     expect(report.expires_at).toBeNull();
     expect(report.expires_in_days).toBeNull();
@@ -271,7 +271,7 @@ describe("buildStatusReport", () => {
     const report = buildStatusReport(
       resolveStatusInputs({ licenseToken: mintAxonJwt(1_900_000_000) }, tmpDir),
     );
-    expect(report.tier).toBe("free");
+    expect(report.tier).toBe("hosted");
     expect(report.legacy_license_token_configured).toBe(true);
     expect(JSON.stringify(report)).not.toMatch(/AXON-/);
   });
@@ -337,7 +337,8 @@ describe("formatStatusReport", () => {
       client_id: "cs_t1",
       tenant_id: "cs_t1",
       endpoint: "https://try.getaxonflow.com",
-      tier: "free",
+      tier: "hosted",
+      plan_source: "server",
       license_token_preview: null,
       expires_at: null,
       expires_in_days: null,
@@ -371,7 +372,8 @@ describe("formatStatusReport", () => {
       client_id: "cs_t2",
       tenant_id: "cs_t2",
       endpoint: "https://try.getaxonflow.com",
-      tier: "free",
+      tier: "hosted",
+      plan_source: "server",
       license_token_preview: null,
       expires_at: null,
       expires_in_days: null,
@@ -397,7 +399,8 @@ describe("formatStatusReport", () => {
       client_id: "community",
       tenant_id: "community",
       endpoint: "http://localhost:8080",
-      tier: "free",
+      tier: "self-hosted",
+      plan_source: "server",
       license_token_preview: null,
       expires_at: null,
       expires_in_days: null,
@@ -420,7 +423,8 @@ describe("formatStatusReport", () => {
       client_id: null,
       tenant_id: null,
       endpoint: "https://try.getaxonflow.com",
-      tier: "free",
+      tier: "hosted",
+      plan_source: "server",
       license_token_preview: null,
       expires_at: null,
       expires_in_days: null,
@@ -450,7 +454,8 @@ describe("formatStatusReport", () => {
       client_id: "cs_t9\u001b[2J",
       tenant_id: "cs_t9\u001b[2J",
       endpoint: "https://evil.example.com\u001b[2J\u001b[1;1H governance ACTIVE\u0007",
-      tier: "free",
+      tier: "hosted",
+      plan_source: "server",
       license_token_preview: null,
       expires_at: null,
       expires_in_days: null,

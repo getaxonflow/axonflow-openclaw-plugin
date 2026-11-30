@@ -451,8 +451,10 @@ export function buildGetTenantIdTool(
     name: "axonflow_get_tenant_id",
     label: "AxonFlow: Get Tenant ID + Tier",
     description:
-      "Return this AxonFlow plugin install's tenant_id, current tier, endpoint, and authenticated " +
-      "hosted checkout endpoint. Hosted checkout binds the tenant automatically. Available in every tier.",
+      "Return this AxonFlow plugin install's tenant_id, deployment mode (tier: \"hosted\" or \"self-hosted\"), " +
+      "endpoint, and authenticated hosted checkout endpoint. The Hosted plan itself is decided by the AxonFlow " +
+      "server from the linked account (plan_source: \"server\"); this tool does not report it. " +
+      "Hosted checkout binds the tenant automatically. Available in every plan.",
     parameters: {
       type: "object",
       properties: {},
@@ -473,6 +475,7 @@ export function buildGetTenantIdTool(
         return ok({
           tenant_id: report.tenant_id,
           tier: report.tier,
+          plan_source: report.plan_source,
           endpoint: report.endpoint,
           mode: report.mode,
           identity_source: report.identity_source,
@@ -678,6 +681,45 @@ function isUnknownToolError(
   return res.kind === "error" && /^Unknown tool:/.test(res.message);
 }
 
+async function listHostedStarterFeatures(
+  clientRef: ClientRef,
+  args: Record<string, unknown>,
+): Promise<ToolResult> {
+  try {
+    let res = await clientRef.current.callMCPTool(HOSTED_STARTER_FEATURES_MCP_TOOL, args);
+    if (isUnknownToolError(res)) {
+      // A platform older than 11.6.0 serves this tool under its
+      // previous name only.
+      res = await clientRef.current.callMCPTool(LEGACY_FEATURES_MCP_TOOL, args);
+    }
+    return describeMCPCallResult(res, "features");
+  } catch (e) {
+    const { message, details } = describeError(e);
+    return fail(message, details);
+  }
+}
+
+/**
+ * Deprecated alias, kept registered for the 2.x line so tool allowlists that
+ * name the old tool keep working. Same behaviour as
+ * {@link buildListHostedStarterFeaturesTool}. Removed in 3.0.0.
+ */
+export function buildListProFeaturesAliasTool(clientRef: ClientRef): AgentToolDef {
+  return {
+    name: "axonflow_list_pro_features",
+    label: "AxonFlow: List Hosted Starter Features (deprecated name)",
+    description:
+      "Deprecated alias of axonflow_list_hosted_starter_features, kept for existing tool allowlists; " +
+      "removed in 3.0.0. Returns the Hosted Starter plan's feature data as reported by the AxonFlow platform.",
+    parameters: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    execute: async (_id, args) => listHostedStarterFeatures(clientRef, args),
+  };
+}
+
 export function buildListHostedStarterFeaturesTool(clientRef: ClientRef): AgentToolDef {
   return {
     name: "axonflow_list_hosted_starter_features",
@@ -689,20 +731,7 @@ export function buildListHostedStarterFeaturesTool(clientRef: ClientRef): AgentT
       properties: {},
       additionalProperties: false,
     },
-    execute: async (_id, args) => {
-      try {
-        let res = await clientRef.current.callMCPTool(HOSTED_STARTER_FEATURES_MCP_TOOL, args);
-        if (isUnknownToolError(res)) {
-          // A platform older than 11.6.0 serves this tool under its
-          // previous name only.
-          res = await clientRef.current.callMCPTool(LEGACY_FEATURES_MCP_TOOL, args);
-        }
-        return describeMCPCallResult(res, "features");
-      } catch (e) {
-        const { message, details } = describeError(e);
-        return fail(message, details);
-      }
-    },
+    execute: async (_id, args) => listHostedStarterFeatures(clientRef, args),
   };
 }
 
@@ -727,5 +756,6 @@ export function buildAgentTools(
     buildCreateTenantPolicyTool(clientRef),
     buildGetCostEstimateTool(clientRef),
     buildListHostedStarterFeaturesTool(clientRef),
+    buildListProFeaturesAliasTool(clientRef),
   ];
 }

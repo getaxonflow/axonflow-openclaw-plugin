@@ -37,10 +37,10 @@ function makeClientRef(): ClientRef {
 }
 
 describe("agent-tools — buildAgentTools", () => {
-  it("returns 11 tools with axonflow_ prefixed names (W2 governance + V1.1 list + Hosted plan proxies)", () => {
+  it("returns 12 tools with axonflow_ prefixed names (W2 governance + V1.1 list + Hosted plan proxies)", () => {
     const ref = makeClientRef();
     const tools = buildAgentTools(ref);
-    expect(tools).toHaveLength(11);
+    expect(tools).toHaveLength(12);
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([
       "axonflow_audit_search",
@@ -51,6 +51,7 @@ describe("agent-tools — buildAgentTools", () => {
       "axonflow_get_tenant_id",
       "axonflow_list_hosted_starter_features",
       "axonflow_list_overrides",
+      "axonflow_list_pro_features",
       "axonflow_list_recent_decisions",
       "axonflow_request_approval",
       "axonflow_revoke_override",
