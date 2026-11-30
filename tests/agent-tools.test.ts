@@ -560,3 +560,18 @@ describe("axonflow_list_hosted_starter_features", () => {
     expect(result.isError).toBe(true);
   });
 });
+
+describe("throttled agent-tool reply", () => {
+  it("states the active limit and the public pricing page, and names no programme or purchase path", async () => {
+    const ref = makeClientRef();
+    jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({ kind: "throttled" });
+    const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+    expect(result.isError).toBe(true);
+    const text = result.content[0]?.text ?? "";
+    expect(text).toContain(
+      "An AxonFlow hosted limit is active. Try again after the reported deadline. Plans: https://getaxonflow.com/pricing/",
+    );
+    expect(text).not.toMatch(/\bPoC\b|pilot|design partner|production program/i);
+    expect((result as { details?: Record<string, unknown> }).details?.["throttled"]).toBe(true);
+  });
+});

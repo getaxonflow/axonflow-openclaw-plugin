@@ -549,7 +549,7 @@ function describeMCPCallResult<T>(
   }
   if (res.kind === "throttled") {
     return fail(
-      "An AxonFlow hosted limit is active. Try again after the reported deadline or use the Enterprise PoC path.",
+      `An AxonFlow hosted limit is active. Try again after the reported deadline. Plans: ${PRICING_URL}`,
       { throttled: true },
     );
   }
