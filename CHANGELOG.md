@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [2.11.0] - Unpublished release candidate
+## [2.11.0] - 2026-12-01
 
 ### Changed
 
