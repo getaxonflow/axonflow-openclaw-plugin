@@ -544,7 +544,7 @@ More examples — content/social agents, data analysts, RAG pipelines, and named
 
 ## MCP tools available to your agent
 
-Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the agent's MCP server at `/api/v1/mcp-server`. These are served by the platform (not the plugin), so new tools become available to every plugin without a code change.
+Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the agent's MCP server at `/api/v1/mcp-server`. These are served by the platform (not the plugin), so new tools become available to every plugin without a code change. Tool results come from the AxonFlow server the plugin is connected to; when a Free-tier limit is hit, the plugin's agent tools pass on only the limit facts (which limit, its numbers, when it resets) and https://getaxonflow.com/pricing/, never the server's wording or links.
 
 **Governance (6):** `check_policy`, `check_output`, `audit_tool_call`, `list_policies`, `get_policy_stats`, `search_audit_events`
 
