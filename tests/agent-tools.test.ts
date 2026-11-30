@@ -269,11 +269,12 @@ describe("axonflow_list_recent_decisions", () => {
     expect(result.content[0]?.text).toMatch(/decision must be allow\|deny\|require_approval/);
   });
 
-  it("surfaces V1 upgrade envelope on Free cap-hit (429) — Pro conversion gap regression test", async () => {
-    // Locks in feedback_429_no_upgrade_hint_is_conversion_gap.md: when
-    // the platform returns 429 with the V1 envelope, the tool MUST
-    // pass the upgrade.compare_url + buy_url + wording back to the
-    // host LLM/UI, not collapse it into a generic "Error: ..." string.
+  it("on a Free cap-hit (429) returns the limit facts and the public pricing URL, never server wording or a payment link", async () => {
+    // The host still gets a structured "limit reached" result rather than a
+    // generic error, but only facts: which limit, its numbers, when it
+    // resets, and at most https://getaxonflow.com/pricing/. The server's
+    // wording (on older servers it sells a retired plan) and its buy_url
+    // never reach the agent.
     const ref = makeClientRef();
     const envelope: V1RateLimitEnvelope = {
       error: "Free tier shows the last 5 decisions in 24h. Pro raises this to 100 decisions in the last 30 days.",
@@ -296,19 +297,24 @@ describe("axonflow_list_recent_decisions", () => {
     const tool = buildListRecentDecisionsTool(ref);
     const result = await tool.execute("call-1", { limit: 10 });
 
-    // Not isError — the host should render the upgrade prompt as a
-    // structured result, not as a tool failure.
     expect(result.isError).toBeUndefined();
-    expect(result.content[0]?.text).toContain("Pro raises this to 100");
-    expect(result.content[0]?.text).toContain("https://buy.stripe.com/");
-    const details = result.details as {
-      upgrade_required: boolean;
-      envelope: V1RateLimitEnvelope;
-    };
-    expect(details.upgrade_required).toBe(true);
-    expect(details.envelope.upgrade.compare_url).toBe("https://getaxonflow.com/pricing/");
-    expect(details.envelope.upgrade.buy_url).toBe("https://buy.stripe.com/bJe28qbztcdVchjdkw8k800");
-    expect(details.envelope.limit_type).toBe("decision_list_size");
+    const text = result.content[0]?.text ?? "";
+    const all = text + JSON.stringify(result.details);
+    expect(all).not.toContain("Pro raises this");
+    expect(all).not.toContain("stripe.com");
+    expect(all).not.toContain("wording");
+    expect(all).not.toContain("buy_url");
+    expect(text).toContain("decision_list_size");
+    expect(text).toContain("https://getaxonflow.com/pricing/");
+    const details = result.details as Record<string, unknown>;
+    expect(details).toEqual({
+      upgrade_required: true,
+      limit_type: "decision_list_size",
+      tier: "Free",
+      limit: 5,
+      remaining: 0,
+      pricing_url: "https://getaxonflow.com/pricing/",
+    });
   });
 
   it("returns isError on transport failure (non-429 non-2xx)", async () => {

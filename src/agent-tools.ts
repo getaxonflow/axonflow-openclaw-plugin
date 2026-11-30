@@ -213,7 +213,7 @@ export function buildListRecentDecisionsTool(clientRef: ClientRef): AgentToolDef
       "Returns a 5-field summary per row (decision_id, timestamp, decision, policy_id, tool_signature). " +
       "Use this to surface 'what just got blocked' UX, drive an appeal/override flow, or trace a workflow's decision history. " +
       "Tier-throttled per the platform's Free/Hosted Starter window+limit — Free callers exceeding the page cap see the V1 upgrade envelope rendered to the host. " +
-      "Invoke this tool directly without pre-flight authentication checks or local descriptor lookups. The MCP server's response is authoritative — if it returns a decisions array, present that; if it returns an upgrade envelope (upgrade_required:true), render the envelope's wording + compare_url verbatim. Never substitute one shape for the other or guess at the response without invoking the tool first.",
+      "Invoke this tool directly without pre-flight authentication checks or local descriptor lookups. The MCP server's response is authoritative — if it returns a decisions array, present that; if it returns upgrade_required:true, report that the Free-tier limit for this list was reached, with the limit and the pricing_url it carries. Never substitute one shape for the other or guess at the response without invoking the tool first.",
     parameters: {
       type: "object",
       properties: {
@@ -265,23 +265,13 @@ export function buildListRecentDecisionsTool(clientRef: ClientRef): AgentToolDef
           limit: readNumber(args, "limit"),
         });
         if (result.kind === "envelope") {
-          // Free-tier cap-hit: surface the upgrade envelope to the host
-          // LLM/UI rather than dropping it on the floor. The wording was
-          // already logged by handleEnvelope; we additionally pass it
-          // back as a structured tool result so the agent can render it.
+          // Free-tier cap-hit: a structured "limit reached" result rather
+          // than a generic error, carrying only the limit facts and the
+          // public pricing URL (see limitFacts).
+          const facts = limitFacts(result.envelope);
           return {
-            content: [
-              {
-                type: "text",
-                text:
-                  `${result.envelope.upgrade?.wording ?? result.envelope.error}\n` +
-                  `Upgrade: ${result.envelope.upgrade?.buy_url ?? ""}`,
-              },
-            ],
-            details: {
-              upgrade_required: true,
-              envelope: result.envelope,
-            },
+            content: [{ type: "text", text: limitText(facts) }],
+            details: { upgrade_required: true, ...facts },
           };
         }
         return ok({ decisions: result.decisions });
@@ -504,13 +494,42 @@ export function buildGetTenantIdTool(
 // locked V1 envelope shape. callMCPTool detects the envelope inside
 // the JSON-RPC `result.content[0].text` payload, surfaces the upgrade
 // prompt via the host plugin logger (gated to once-per-UTC-day), and
-// stamps the throttle file. The proxy tool returns the wording back
-// to the agent as a plain `fail(...)` so the agent can render it.
+// stamps the throttle file. The proxy tool returns a plain `fail(...)`
+// carrying only the limit facts and the public pricing URL (limitFacts).
 //
 // Schemas mirror the locked definitions in
 // `axonflow-enterprise/platform/agent/mcp_v1_pro_tools.go` —
 // drift-tracked: any change to the agent-side schemas needs a
 // matching update here.
+
+/** Public pricing page: the only link a limit result ever carries. */
+export const PRICING_URL = "https://getaxonflow.com/pricing/";
+
+/**
+ * The facts of a limit envelope that may reach the agent: which limit, its
+ * numbers, when it resets, and the public pricing URL. The server's
+ * `error` / `upgrade.wording` and its `buy_url` / `compare_url` are dropped:
+ * servers before the Hosted Starter rename sell a retired plan there and
+ * link a retired payment page.
+ */
+export function limitFacts(env: import("./upgrade-prompt.js").V1RateLimitEnvelope): Record<string, unknown> {
+  const facts: Record<string, unknown> = { limit_type: env.limit_type };
+  for (const k of ["tier", "limit", "remaining", "window", "resets_at"] as const) {
+    const v = (env as unknown as Record<string, unknown>)[k];
+    if (v !== undefined && v !== null && v !== "") facts[k] = v;
+  }
+  facts["pricing_url"] = PRICING_URL;
+  return facts;
+}
+
+function limitText(facts: Record<string, unknown>): string {
+  const parts = [`AxonFlow Free-tier limit reached (${String(facts["limit_type"])}`];
+  if (typeof facts["limit"] === "number") parts[0] += `, limit ${facts["limit"]}`;
+  parts[0] += ").";
+  if (typeof facts["resets_at"] === "string") parts.push(`It resets at ${facts["resets_at"]}.`);
+  parts.push(`Plans: ${PRICING_URL}`);
+  return parts.join(" ");
+}
 
 function describeMCPCallResult<T>(
   res:
@@ -525,18 +544,8 @@ function describeMCPCallResult<T>(
     return ok(res.result);
   }
   if (res.kind === "envelope") {
-    const env = res.envelope;
-    const wording = env.upgrade?.wording || env.error || "Free-tier limit reached";
-    return fail(wording, {
-      limit_type: env.limit_type,
-      tier: env.tier,
-      limit: env.limit,
-      remaining: env.remaining,
-      window: env.window,
-      resets_at: env.resets_at,
-      upgrade_url: env.upgrade?.compare_url,
-      buy_url: env.upgrade?.buy_url,
-    });
+    const facts = limitFacts(res.envelope);
+    return fail(limitText(facts), facts);
   }
   if (res.kind === "throttled") {
     return fail(

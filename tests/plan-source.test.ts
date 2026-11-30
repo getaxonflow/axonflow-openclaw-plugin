@@ -164,3 +164,62 @@ describe("axonflow_list_pro_features: deprecated alias for the 2.x line", () => 
     expect(res.isError).toBeFalsy();
   });
 });
+
+describe("proxy tool results: limit facts only, never server upsell text", () => {
+  const upsellEnvelope = {
+    error: "SERVER-ERROR-TEXT Pro removes the cap.",
+    limit_type: "active_policies",
+    tier: "Free",
+    limit: 4,
+    remaining: 0,
+    window: "rolling_7d",
+    resets_at: "2099-12-31T23:59:59Z",
+    upgrade: {
+      tier: "Pro",
+      wording: "SERVER-WORDING Pro removes the cap for $9.99.",
+      compare_url: "https://buy.stripe.com/compare-link",
+      buy_url: "https://buy.stripe.com/retired-link",
+    },
+  };
+
+  it.each([
+    "axonflow_request_approval",
+    "axonflow_create_tenant_policy",
+    "axonflow_get_cost_estimate",
+    "axonflow_list_hosted_starter_features",
+    "axonflow_list_pro_features",
+  ])("%s hands the agent only the limit facts and the pricing URL", async (name) => {
+    const ref = makeClientRef();
+    jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({
+      kind: "envelope",
+      envelope: upsellEnvelope as never,
+    });
+    const tool = buildAgentTools(ref).find((t) => t.name === name)!;
+    const res = await tool.execute("c", { plan: "p", name: "n", pattern: "x", action: "warn" });
+    const all = (res.content[0]?.text ?? "") + JSON.stringify(res.details ?? {});
+    expect(all).not.toContain("SERVER-WORDING");
+    expect(all).not.toContain("SERVER-ERROR-TEXT");
+    expect(all).not.toContain("stripe.com");
+    expect(all).not.toMatch(/\bPro\b|\$\d/);
+    expect(all).not.toMatch(/buy_url|compare_url|wording/);
+    expect(res.isError).toBe(true);
+    expect(res.details).toEqual({
+      error: expect.stringContaining("Free-tier limit reached"),
+      limit_type: "active_policies",
+      tier: "Free",
+      limit: 4,
+      remaining: 0,
+      window: "rolling_7d",
+      resets_at: "2099-12-31T23:59:59Z",
+      pricing_url: "https://getaxonflow.com/pricing/",
+    });
+    expect(res.content[0]?.text).toContain("active_policies");
+    expect(res.content[0]?.text).toContain("2099-12-31T23:59:59Z");
+  });
+
+  it("the list_recent_decisions description no longer tells the agent to render server wording", () => {
+    const tool = buildAgentTools(makeClientRef()).find((t) => t.name === "axonflow_list_recent_decisions")!;
+    expect(tool.description).not.toMatch(/wording/i);
+    expect(tool.description).not.toMatch(/compare_url/);
+  });
+});

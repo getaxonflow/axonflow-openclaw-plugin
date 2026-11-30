@@ -12,8 +12,9 @@ Tools under test:
   server's previous name, `axonflow_list_pro_features`.
 - `axonflow_get_cost_estimate` — paid plan only. On Free tier the agent
   returns the V1 envelope `limit_type=feature_pro_only`; the proxy
-  surfaces the wording back to the agent as a `fail()` result and
-  stamps the throttle file.
+  hands the agent only the limit facts and the public pricing URL as a
+  `fail()` result (never the server's wording or buy link) and stamps the
+  throttle file.
 - `axonflow_request_approval` — exercised by the unit suite (graduated
   cap is HITL-state-dependent; not driven from prod).
 - `axonflow_create_tenant_policy` — exercised by the unit suite (would
@@ -49,8 +50,10 @@ helper on `AxonFlowClient`.
      `success: true` and `plan: "Hosted Starter"`.
    - `get_cost_estimate` returned `isError=true` with
      `details.limit_type === "feature_pro_only"` and
-     a non-empty `details.buy_url`.
-   - The upgrade-prompt logger received the server's wording on stderr.
+     `details.pricing_url === "https://getaxonflow.com/pricing/"`, with no
+     server wording or buy link in the result.
+   - The upgrade-prompt logger received the plugin's own limit line, not
+     the server's wording.
    - `${AXONFLOW_CACHE_DIR}/throttle-until` is stamped.
 
 ## Skip conditions

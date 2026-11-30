@@ -12,9 +12,10 @@
 #     tier "HostedStarter"; AxonFlow 11.6.0+).
 #   - axonflow_get_cost_estimate.execute() on a Free-tier tenant lands
 #     a paid-plan-only envelope (limit_type=feature_pro_only) — the tool
-#     wrapper renders the server's wording back to the agent as a
-#     fail() result, the helper stamps the throttle file, and the
-#     once-per-UTC-day stamp gates the prompt.
+#     wrapper hands the agent only the limit facts and the public pricing
+#     URL as a fail() result (never the server's wording or buy_url), the
+#     helper stamps the throttle file, and the once-per-UTC-day stamp
+#     gates the prompt.
 #
 # Per HARD RULE #0: real plugin code (built dist/) against real wire
 # bytes from a real registered tenant on prod. No fixtures.
@@ -348,9 +349,14 @@ if [ "$COST_THROTTLED" != "true" ]; then
   fail "agent-tool execute() did not honour throttle gate (details.throttled = '$COST_THROTTLED'; expected true)"
 fi
 
-# Assertion 3: the upgrade-prompt logger received the locked wording.
-if ! grep -qF "LLM cost pre-flight" "$DRIVER_LOG"; then
-  fail "logger did not receive the paid-plan-only wording (expected 'LLM cost pre-flight is a Hosted Starter feature')"
+# Assertion 3: the upgrade-prompt logger received the plugin's own limit
+# line, and never the server's wording.
+if ! grep -qF "Free-tier limit reached on AxonFlow" "$DRIVER_LOG" || grep -qF "LLM cost pre-flight" "$DRIVER_LOG"; then
+  fail "logger did not receive the plugin's limit line, or repeated the server wording"
+fi
+# Assertion 3b: the agent-tool result carries no server wording or buy link.
+if jq -r '.get_cost_estimate | tostring' "$DRIVER_OUT" | grep -qE 'LLM cost pre-flight|stripe\.com|buy_url|wording'; then
+  fail "axonflow_get_cost_estimate result handed the agent server wording or a buy link"
 fi
 
 # Assertion 4: throttle stamp was written by the envelope handler.
