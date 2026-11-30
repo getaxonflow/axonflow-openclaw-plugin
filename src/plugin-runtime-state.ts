@@ -50,7 +50,7 @@
  * status surfaces independent; the runtimes themselves are unaffected either
  * way, since each governs from its own in-process config.
  *
- * NO CREDENTIALS ARE WRITTEN. `clientSecret`, `licenseToken` and `userToken`
+ * NO CREDENTIALS ARE WRITTEN. `clientSecret`, the retired `licenseToken` and `userToken`
  * are excluded. `clientId` is a tenant identifier, not a secret, and the
  * endpoint is already emitted in cleartext by the init canary. The file is
  * still written 0600 inside the 0700 config dir, matching every other file

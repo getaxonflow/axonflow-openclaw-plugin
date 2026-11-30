@@ -150,13 +150,13 @@ cat > "$DRIVER" <<'NODE'
       initialize: init,
       toolsCall,
       envelopeOn: init && init.limitType ? "initialize" : (toolsCall && toolsCall.limitType ? "tools/call" : null),
-      prompt: prompts.some((p) => p.call === call && p.msg.startsWith("[AxonFlow] Upgrade: ")),
+      prompt: prompts.some((p) => p.call === call && p.msg.startsWith("[AxonFlow] Free-tier limit reached on AxonFlow")),
     };
     if (res.kind === "envelope") r.limitType = res.envelope.limit_type;
     if (res.kind === "error") { r.message = res.message; r.status = res.status ?? null; }
     return r;
   };
-  const invoke = (call) => als.run(call, () => client.callMCPTool("axonflow_list_pro_features", {}));
+  const invoke = (call) => als.run(call, () => client.callMCPTool("axonflow_list_hosted_starter_features", {}));
 
   const results = [];
   let n = 0;

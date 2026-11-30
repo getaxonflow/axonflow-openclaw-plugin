@@ -15,9 +15,6 @@
 > Choose the path that fits:
 > - **Hosted Starter:** $9.99/month; [verify your email and start secure Checkout](https://getaxonflow.com/saas-pricing/), then link this OpenClaw installation through the Portal
 > - **Free self-hosted:** Community Edition on infrastructure you operate
-> - **Paid production program:** [Design Partner or Confidential Pilot](https://getaxonflow.com/design-partner?utm_source=readme_plugin_openclaw)  -  one scoped workflow over 60 or 75 days, founder-led rollout support, upfront conversion pricing, and a fixed decision date; public track from $2,000 or confidential track from $4,000
->
-> The paid program requires a dated forcing event, written controls, an executive sponsor, and a technical owner. Prices are subject to eligibility and a signed agreement.
 
 ---
 
@@ -45,7 +42,7 @@ The plugin governs tool calls and outbound messages by sending each one to an Ax
 > For any serious use, choose one of the following instead:
 >
 > 1. **[Self-host AxonFlow Community Edition](https://docs.getaxonflow.com/docs/deployment/self-hosted/)** — runs entirely on your infrastructure and keeps data within your boundary. Recommended for any real workload.
-> 2. **Community Edition with an [Evaluation License](https://docs.getaxonflow.com/docs/deployment/evaluation-rollout-guide/)** — for production use with real users or clients on the open core; adds production-fit limits and license-gated features. Free 90-day [evaluation license](https://getaxonflow.com/plugins/evaluation-license).
+> 2. **Community Edition with an [Evaluation License](https://docs.getaxonflow.com/docs/deployment/evaluation-rollout-guide/)** — for production use with real users or clients on Community Edition; adds production-fit limits and license-gated features. Free 90-day [evaluation license](https://getaxonflow.com/plugins/evaluation-license).
 > 3. **[AxonFlow Enterprise](https://docs.getaxonflow.com/docs/deployment/community-to-enterprise-migration/)** — production-grade governance, regulatory-grade controls, SLOs, and contractual commitments suitable for regulated industries. Contact [hello@getaxonflow.com](mailto:hello@getaxonflow.com).
 >
 > To skip Community SaaS entirely: set `pluginConfig.endpoint` to a self-hosted AxonFlow URL. That alone flips the plugin into self-hosted mode — hosted linking is not attempted, and no env var is required. Get the AxonFlow platform from [getaxonflow/axonflow](https://github.com/getaxonflow/axonflow) and follow the [Getting Started](https://docs.getaxonflow.com/docs/getting-started/) guide for the Docker Compose setup. For air-gapped environments where AxonFlow is not yet reachable but you want to suppress hosted setup, set `AXONFLOW_COMMUNITY_SAAS=0`; set `AXONFLOW_TELEMETRY=off` to also disable the 7-day usage heartbeat.
@@ -78,7 +75,7 @@ Until a fresh Hosted install loads a linked credential, governed tool calls are 
 | After linking: governed tool audit records include tool name, tool input (top-level string values are truncated after 500 characters; nested values are not truncated), up to 500 characters of the serialized result, error text when present, and duration | — |
 | Usage heartbeat (plugin version, OS, runtime, instance ID) | Files outside the OpenClaw runtime |
 
-Hosted Starter includes the governance foundation and a Hosted case Portal. The verified account shows its exact governed-event, case, seat, integration, retention, and burst limits before purchase and through billing status. Higher volume, additional integrations, longer retention, production financial actions, and contractual controls follow the paid Enterprise PoC or design-partner path. Read the [Community SaaS documentation](https://docs.getaxonflow.com/docs/deployment/community-saas/) for the data boundary and current limits.
+Hosted Starter includes the governance foundation and a Hosted case Portal. The verified account shows its exact governed-event, case, seat, integration, retention, and burst limits before purchase and through billing status. Higher volume, additional integrations, longer retention, production financial actions, and contractual controls are part of [AxonFlow Enterprise](https://docs.getaxonflow.com/docs/deployment/community-to-enterprise-migration/); contact [hello@getaxonflow.com](mailto:hello@getaxonflow.com). Read the [Community SaaS documentation](https://docs.getaxonflow.com/docs/deployment/community-saas/) for the data boundary and current limits.
 
 ### Air-gapped: zero outbound
 
@@ -103,7 +100,7 @@ The plugin recognizes the following environment variables. All are optional with
 | `AXONFLOW_LEGACY_AUTO_REGISTER` | Obsolete Hosted flag. Setting it cannot create or renew an anonymous Hosted credential; link the client through the Portal instead. |
 | `AXONFLOW_CACHE_DIR` | Overrides the per-user cache dir (telemetry stamp, rate-limit backoff, free-tier throttle + upgrade-prompt stamps). Defaults to `$XDG_CACHE_HOME/axonflow` (Linux), `~/Library/Caches/axonflow` (macOS), `%LOCALAPPDATA%\axonflow` (Windows). |
 | `AXONFLOW_CONFIG_DIR` | Overrides the per-user config dir (Community-SaaS registration file, disclosure stamp, plugin runtime-state record read by `axonflow-openclaw-status`). Defaults to OS conventions: `$XDG_CONFIG_HOME/axonflow` (Linux), `~/Library/Application Support/axonflow` (macOS), `%APPDATA%\axonflow` (Windows). |
-| `AXONFLOW_LICENSE_TOKEN` | Legacy prepaid plugin-claim token. Existing 90-day purchases remain valid through their paid term. New monthly hosted subscriptions are resolved from the registered account and require no token. |
+| `AXONFLOW_LICENSE_TOKEN` | Retired. Since 2.11.0 the plugin ignores it and sends no licence token; plugin init and `axonflow-openclaw-status` note that it is still set so you can remove it. Hosted Starter is resolved from your linked account. |
 | `AXONFLOW_USER_TOKEN` | Per-user authorization token forwarded on every governed request via the `X-User-Token` header, giving this developer a **validated** `{identity, role}` on the AxonFlow fleet plane: role-scoped reads return the developer's own rows, and audit attribution keys on the token's canonical email — beating the forgeable `userEmail` label — on the planes that consume the header (the MCP tools at `/api/v1/mcp-server` and the audit/decisions/overrides REST surface; the `check-input`/`check-output` hook plane keeps client-scoped attribution on current platforms). Minted by an org admin via the AxonFlow user-token mint API; delivered via managed settings/MDM. Resolution order: `pluginConfig.userToken` wins over this env var, which wins over the `0600` provisioning file `~/.config/axonflow/user-token.json` (a cross-plugin path shared with the other AxonFlow plugins). A malformed value is dropped with a warning — never sent — and resolution falls through to the next source. Unset (default): no header is sent; requests are byte-identical to v2.6.x. |
 | `AXONFLOW_PEP_AUDIENCE` | The audience your AxonFlow decision proofs are bound to. Set it and this plugin declares what it can enforce on every governed call (ADR-065 PEP capability handshake, sent as `X-Axonflow-PEP-Handshake`): a platform running v10.4.0 or later then **refuses** to hand this plugin a mandatory obligation it has declared it cannot discharge, rather than assuming it will. The plugin presents **two** declarations under separate names, because its request and response paths discharge different obligations. A malformed value throws at construction rather than silently disabling the handshake. Unset (default): no header is sent and requests are byte-identical to v2.8.x. |
 | `AXONFLOW_RECOVERY_TIMEOUT_MS` | Per-HTTP-request timeout in milliseconds for the bundled `axonflow-openclaw-recover` CLI's calls to `/api/v1/recover` and `/api/v1/recover/verify`. Default `10000` (10s). Increase for high-latency networks; decrease for fail-fast CI environments. |
@@ -139,11 +136,11 @@ To activate an installed plugin:
 
 4. **Make a governed call.** Unpaid calls remain blocked. A paid account uses the linked tenant and needs no license token.
 
-Existing 90-day prepaid tokens continue working until their recorded expiry. Renewals, failed payments, cancellation, invoices, and recovery are available through the billing status and secure billing portal endpoints.
+Renewals, failed payments, cancellation, invoices, and recovery are available through the billing status and secure billing portal endpoints.
 
 ### Check status
 
-Use the status command to confirm the registered identity, endpoint, deployment mode, legacy prepaid token state, and authenticated checkout endpoint:
+Use the status command to confirm the registered identity, endpoint, deployment mode, and authenticated checkout endpoint:
 
 ```bash
 # Installed via OpenClaw plugin install:
@@ -164,9 +161,10 @@ AxonFlow OpenClaw plugin status
   client_id:  cs_demo_tenant_abc123  (formerly tenant_id)
               (tenant identity used for authenticated Hosted calls)
   endpoint:   https://try.getaxonflow.com  (mode=community-saas)
-  tier:       Hosted Starter (payment status checked by AxonFlow)
+  tier:       Hosted (plan and payment status are resolved by AxonFlow from the linked account)
   checkout:   POST https://try.getaxonflow.com/api/v1/billing/checkout
-              Manage payment at https://portal.try.getaxonflow.com/hosted/start.
+              Hosted Starter is bought and managed in the AxonFlow customer portal:
+              https://portal.try.getaxonflow.com/hosted/start
 ```
 
 Sample output (self-hosted):
@@ -182,23 +180,11 @@ AxonFlow OpenClaw plugin status
   tier:       Self-hosted Community
 ```
 
-Sample output (legacy prepaid term active):
-
-```
-AxonFlow OpenClaw plugin status
-
-  client_id:  cs_demo_tenant_abc123  (formerly tenant_id)
-              (tenant identity used for authenticated Hosted calls)
-  endpoint:   https://try.getaxonflow.com  (mode=community-saas)
-  tier:       Prepaid Pro (expires 2026-10-14, 78 days remaining)
-  license:    ...XYZ9 (redacted; last 4 chars only)
-```
-
-The license token is **never** printed in full — only the last four characters are shown so you can confirm the token is the one you expect without exposing it via screen-share, copy-paste, or shell history. If `client_id` is missing, the CLI points you at the [installed plugin's link command](#link-your-hosted-account) to pair with your Hosted account. Legacy auto-registered clients can use `axonflow-openclaw-recover` to re-issue credentials against their registered email. JSON output (`--json`) populates BOTH `client_id` and the legacy `tenant_id` key with the same value so v2.4.x consumers keep working unchanged.
+If `AXONFLOW_LICENSE_TOKEN` or `pluginConfig.licenseToken` is still set, the output adds a `license:` line saying the retired token is ignored; the token itself is never read or printed. If `client_id` is missing, the CLI points you at the [installed plugin's link command](#link-your-hosted-account) to pair with your Hosted account. Legacy auto-registered clients can use `axonflow-openclaw-recover` to re-issue credentials against their registered email. JSON output (`--json`) populates BOTH `client_id` and the legacy `tenant_id` key with the same value so v2.4.x consumers keep working unchanged.
 
 **Self-hosted installs.** The CLI runs as its own process. It can see neither OpenClaw's `pluginConfig` nor the environment the OpenClaw runtime was started with, so through v2.8.4 it reported the Community-SaaS default endpoint and the cached Community-SaaS `client_id` even when governed traffic was going to a self-hosted stack ([#167](https://github.com/getaxonflow/axonflow-openclaw-plugin/issues/167)).
 
-It now resolves the endpoint, mode and identity through the same helper the governance runtime uses. To give that helper the inputs it otherwise could not see, every plugin load records them at `$AXONFLOW_CONFIG_DIR/openclaw-plugin-runtime-state.json` (mode `0600`): the endpoint override the runtime resolved — from **either** `AXONFLOW_ENDPOINT` or `pluginConfig.endpoint` — plus the configured `clientId`. No credentials are written: `clientSecret`, `licenseToken` and `userToken` are excluded.
+It now resolves the endpoint, mode and identity through the same helper the governance runtime uses. To give that helper the inputs it otherwise could not see, every plugin load records them at `$AXONFLOW_CONFIG_DIR/openclaw-plugin-runtime-state.json` (mode `0600`): the endpoint override the runtime resolved — from **either** `AXONFLOW_ENDPOINT` or `pluginConfig.endpoint` — plus the configured `clientId`. No credentials are written: `clientSecret`, the retired `licenseToken` and `userToken` are excluded.
 
 What is recorded is your input, not the resolved answer. `AXONFLOW_ENDPOINT` is still read live from whatever shell you run the CLI in, and still wins, so a recorded value only ever fills a gap and can never override your current environment. Three consequences worth knowing:
 
@@ -319,10 +305,6 @@ Six months later, a regulator asks: *"For this interaction on March 14, which to
 
 Solo developers and self-serve teams can use the free 90-day [Plugin Evaluation License](https://getaxonflow.com/plugins/evaluation-license?utm_source=readme_plugin_openclaw_eval) to validate hook behavior, policy packs, and override workflows.
 
-Organizations with a dated production requirement, written controls, an executive sponsor, and a technical owner can use AxonFlow's paid [Production Program](https://getaxonflow.com/design-partner?utm_source=readme_plugin_openclaw). It takes one scoped workflow into production over 60 or 75 days with Enterprise access, founder-led rollout support, upfront conversion pricing, and a fixed decision date.
-
-Public Design Partner pricing starts at $2,000; the Confidential Paid Pilot starts at $4,000. Prices are subject to eligibility and a signed agreement.
-
 ### See AxonFlow in Action
 
 Videos covering different angles of the platform:
@@ -387,7 +369,7 @@ We recommend the npm-spec form as our primary install path. npm is our source-of
 To pin a specific version (recommended in production / CI):
 
 ```bash
-openclaw plugins install @axonflow/openclaw@2.10.2
+openclaw plugins install @axonflow/openclaw@2.11.0
 ```
 
 The `clawhub:@axonflow/openclaw` form is also supported and pulls from the [ClawHub](https://clawhub.ai/plugins/%40axonflow%2Fopenclaw) mirror, which we publish to alongside [npm](https://www.npmjs.com/package/@axonflow/openclaw) on each release.
@@ -466,7 +448,7 @@ See [Configure](#configure) below for the full pluginConfig schema (`highRiskToo
 | `endpoint` | No | `https://try.getaxonflow.com` (Community SaaS) when unset; `http://localhost:8080` when self-hosted with no endpoint specified | AxonFlow agent gateway URL |
 | `clientId` | No | `"community"` (self-hosted) or the ID from a saved Hosted link | Tenant identity for data isolation. Override for Evaluation License or Enterprise tenants. |
 | `clientSecret` | No | `""` (self-hosted) or the secret from a saved Hosted link | Basic-auth secret paired with `clientId`. Required for self-hosted Community Edition with an Evaluation License or AxonFlow Enterprise; supplied by device linking for a new Hosted account; can be left unset for self-hosted Community Edition without a license. |
-| `licenseToken` | No | `process.env.AXONFLOW_LICENSE_TOKEN` if set | Legacy prepaid plugin-claim token. Existing 90-day purchases remain valid through expiry. New monthly hosted subscriptions need no token. Env var wins over `pluginConfig.licenseToken`. |
+| `licenseToken` | No | — | Retired and ignored since 2.11.0. The key is still accepted so an existing config keeps loading under OpenClaw's strict config validation; remove it at your convenience. No licence token is ever sent. |
 | `userEmail` | No | — | Per-user identity forwarded on explain/override calls. Shared agents should set this from session context. |
 | `userToken` | No | `process.env.AXONFLOW_USER_TOKEN`, else `~/.config/axonflow/user-token.json` (mode `0600`) | Per-user authorization token, sent as `X-User-Token` on every governed request. Yields a **validated** `{identity, role}` on the platform's fleet plane — role-scoped reads return this developer's own rows (a token-less caller gets zero rows on those read tools against current platforms), and audit attribution keys on the token's canonical email rather than the forgeable `userEmail` label on the header-consuming planes (MCP tools + audit/decisions/overrides REST; the `check-input`/`check-output` hook plane keeps client-scoped attribution on current platforms). Minted by an org admin via the platform's user-token mint API. This config value wins over the env var, which wins over the provisioning file; a malformed candidate at any source is dropped with a warning (never sent) and resolution falls through to the next source. Unset: header omitted, wire behavior unchanged. |
 | `highRiskTools` | No | `["web_fetch"]` | Tools that require human approval even when policy allows |
@@ -555,7 +537,7 @@ More examples — content/social agents, data analysts, RAG pipelines, and named
 
 ## MCP tools available to your agent
 
-Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the agent's MCP server at `/api/v1/mcp-server`. These are served by the platform (not the plugin), so new tools become available to every plugin without a code change.
+Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the agent's MCP server at `/api/v1/mcp-server`. These are served by the platform (not the plugin), so new tools become available to every plugin without a code change. Tool results come from the AxonFlow server the plugin is connected to; when a Free-tier limit is hit, the plugin's agent tools pass on only the limit facts (which limit, its numbers, when it resets) and https://getaxonflow.com/pricing/, never the server's wording or links.
 
 **Governance (6):** `check_policy`, `check_output`, `audit_tool_call`, `list_policies`, `get_policy_stats`, `search_audit_events`
 
@@ -565,13 +547,13 @@ Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the ag
 
 | Tool | Hosted Starter |
 |------|----------------|
-| `axonflow_get_tenant_id` | Returns tenant identity, endpoint, tier state, and authenticated checkout endpoint |
-| `axonflow_list_pro_features` | Lists the capabilities reported by the current platform |
+| `axonflow_get_tenant_id` | Returns tenant identity, endpoint, deployment mode (`tier`: `hosted` or `self-hosted`; the plan itself is decided by the server, `plan_source: "server"`), and authenticated checkout endpoint |
+| `axonflow_list_hosted_starter_features` | Lists the Hosted Starter capabilities reported by the current platform (platforms before 11.6.0 serve it as `axonflow_list_pro_features`; the plugin's agent tool falls back to that name automatically; the old name stays registered as a deprecated alias until 3.0.0) |
 | `axonflow_request_approval` | Available within the published hosted limits |
 | `axonflow_create_tenant_policy` | Available within the published hosted limits |
 | `axonflow_get_cost_estimate` | Availability follows the server plan response |
 
-OpenClaw also registers `axonflow_get_tenant_id` locally as a plugin agent tool. It returns `tenant_id`, `tier`, `checkout_url`, `checkout_method`, and legacy prepaid expiry fields.
+OpenClaw also registers `axonflow_get_tenant_id` locally as a plugin agent tool. It returns `tenant_id`, `tier`, `endpoint`, `mode`, `checkout_url`, and `checkout_method`.
 
 When a tool call is blocked, the agent can surface the `decision_id` to the operator, call `explain_decision` to reveal the triggering policy family, and — if the decision is overridable — call `create_override` with mandatory justification for a short-lived, audit-logged exception. Operators never leave the OpenClaw session.
 
@@ -587,7 +569,7 @@ A blocked unpaid call may show:
 [AxonFlow] Hosted governance needs an active plan. Complete checkout: https://checkout.stripe.com/...
 ```
 
-Separate legacy Plugin Pro limits can stamp a local back-off file from `Retry-After`; this does not apply to the Hosted Starter monthly refusal. The legacy upgrade nudge is shown at most once per UTC day.
+Free-tier limits (daily, per-minute, active policies, approvals) answer with an upgrade envelope. The plugin prints its own limit notice, never the server's wording, plus, when the envelope names Hosted Starter, a link to the public pricing page (never the envelope's own links), stamps a local back-off file from `Retry-After` for non-governed service tools, and shows the nudge at most once per UTC day. This does not apply to the Hosted Starter monthly refusal above.
 
 ---
 

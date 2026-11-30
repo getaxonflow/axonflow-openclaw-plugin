@@ -39,7 +39,7 @@ import { runPluginVersionCheck } from "./plugin-version-check.js";
 import { buildAgentTools, type AgentToolDef } from "./agent-tools.js";
 import { axonflowConfigDir } from "./cache-dir.js";
 import { writePluginRuntimeState } from "./plugin-runtime-state.js";
-import { buildProTierInitLogLine } from "./status.js";
+import { RETIRED_LICENSE_TOKEN_INIT_LINE } from "./status.js";
 import { VERSION } from "./version.js";
 
 /** Plugin version — re-exported from version.ts so non-index consumers
@@ -93,6 +93,8 @@ export {
   redactLicenseToken,
   readPersistedRegistration,
   readPersistedTenantId,
+  RETIRED_LICENSE_TOKEN_INIT_LINE,
+  RETIRED_LICENSE_TOKEN_STATUS_LINE,
   STATUS_DEFAULT_ENDPOINT,
   STATUS_DEFAULT_UPGRADE_URL,
 } from "./status.js";
@@ -175,27 +177,11 @@ export function registerAxonFlowGovernance(api: {
     `[AxonFlow] Connected to AxonFlow at ${config.endpoint} (mode=${config.mode})`,
   );
 
-  // W4 paid Pro v1 tier-active canary — emitted only when a plugin-claim
-  // license token is configured. Mirrors the mode canary's "always know
-  // your state" posture: a user who paid for Pro should see one line on
-  // every plugin init confirming the token is wired through. Free-tier
-  // installs see no extra line. The token itself is never logged.
-  //
-  // V1 SaaS Plugin Pro tier-line surface parity (codex / cursor / claude
-  // / openclaw): the canary now includes the JWT exp date so users notice
-  // their renewal window on every plugin reload, and surfaces a Pro-
-  // expired state on init rather than waiting for the platform to reject
-  // the token on the next governed call. Three shapes:
-  //   - Pro active   → "[AxonFlow] Pro tier — expires YYYY-MM-DD (N days remaining); X-License-Token forwarded on every governed request"
-  //   - Prepaid expired: "[AxonFlow] Prepaid term expired YYYY-MM-DD; create checkout with POST <url>"
-  //   - Could not parse JWT → legacy "Pro tier active — license token configured, X-License-Token will be forwarded on every governed request" (preserves pre-v2.2 byte-exact compat for unparseable tokens; mode-clarity test + any external grep on this string keep working)
-  // Falls back silently for free-tier (no token) — buildProTierInitLogLine
-  // returns null and we skip the log call.
-  if (config.licenseToken) {
-    const tierLine = buildProTierInitLogLine(config.licenseToken);
-    if (tierLine !== null) {
-      api.logger.info(tierLine);
-    }
+  // The plugin-claim licence token is retired. When a user still has one
+  // configured, say once at init that it is ignored, so a stale setting is
+  // visible rather than silently inert. Value-free: the token is never read.
+  if (config.legacyLicenseTokenConfigured) {
+    (api.logger.warn ?? api.logger.info)(RETIRED_LICENSE_TOKEN_INIT_LINE);
   }
 
   // #2945 per-user token canaries. Two surfaces, both value-free:
@@ -204,7 +190,7 @@ export function registerAxonFlowGovernance(api: {
   //      contain the token value, surfaced here because resolveConfig has
   //      no logger of its own.
   //   2. A one-line "token configured" canary naming the SOURCE (config /
-  //      env / provisioning file), mirroring the Pro-tier canary's "always
+  //      env / provisioning file), mirroring the mode canary's "always
   //      know your state" posture. The token itself is never logged.
   // Unconfigured installs (the common state today) emit neither line —
   // init output stays byte-identical to v2.6.7.
@@ -238,7 +224,7 @@ export function registerAxonFlowGovernance(api: {
     hostedLinkRequired: config.mode === "community-saas",
     hostedAuditLinkRequired: config.mode === "community-saas",
   };
-  // V1 Plugin Pro upgrade-prompt sink — when the agent returns a 429 /
+  // Upgrade-prompt sink — when the agent returns a 429 /
   // 403 with a structured upgrade envelope, the plugin surfaces the
   // locked wording + buy URL through the host's standard logger.
   // (umbrella axonflow-enterprise#1958, sub-issue #1965)

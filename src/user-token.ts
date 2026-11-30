@@ -26,9 +26,9 @@
  *      try-registration.json); a file with other permissions is REJECTED
  *      with a warning rather than loaded silently.
  *
- *   Note the deliberate divergence from `licenseToken` (where env wins over
- *   config per ADR-049): for the per-user token the plugin-native config is
- *   the highest-priority source, per the #2945 parity contract.
+ *   Note the deliberate divergence from the usual env-over-config order: for
+ *   the per-user token the plugin-native config is the highest-priority
+ *   source, per the #2945 parity contract.
  *
  * A malformed candidate at a higher-priority source is DROPPED (with a
  * warning that never contains the value) and resolution FALLS THROUGH to the

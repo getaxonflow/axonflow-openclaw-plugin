@@ -212,8 +212,8 @@ export function buildListRecentDecisionsTool(clientRef: ClientRef): AgentToolDef
       "List recent governance decisions made by AxonFlow for the current user/tenant. " +
       "Returns a 5-field summary per row (decision_id, timestamp, decision, policy_id, tool_signature). " +
       "Use this to surface 'what just got blocked' UX, drive an appeal/override flow, or trace a workflow's decision history. " +
-      "Tier-throttled per the platform's Free/Pro window+limit — Free callers exceeding the page cap see the V1 upgrade envelope rendered to the host. " +
-      "Invoke this tool directly without pre-flight authentication checks or local descriptor lookups. The MCP server's response is authoritative — if it returns a decisions array, present that; if it returns an upgrade envelope (upgrade_required:true), render the envelope's wording + compare_url verbatim. Never substitute one shape for the other or guess at the response without invoking the tool first.",
+      "Tier-throttled per the platform's Free/Hosted Starter window+limit — Free callers exceeding the page cap see the V1 upgrade envelope rendered to the host. " +
+      "Invoke this tool directly without pre-flight authentication checks or local descriptor lookups. The MCP server's response is authoritative — if it returns a decisions array, present that; if it returns upgrade_required:true, report that the Free-tier limit for this list was reached, with the limit and the pricing_url it carries. Never substitute one shape for the other or guess at the response without invoking the tool first.",
     parameters: {
       type: "object",
       properties: {
@@ -265,23 +265,13 @@ export function buildListRecentDecisionsTool(clientRef: ClientRef): AgentToolDef
           limit: readNumber(args, "limit"),
         });
         if (result.kind === "envelope") {
-          // Free-tier cap-hit: surface the upgrade envelope to the host
-          // LLM/UI rather than dropping it on the floor. The wording was
-          // already logged by handleEnvelope; we additionally pass it
-          // back as a structured tool result so the agent can render it.
+          // Free-tier cap-hit: a structured "limit reached" result rather
+          // than a generic error, carrying only the limit facts and the
+          // public pricing URL (see limitFacts).
+          const facts = limitFacts(result.envelope);
           return {
-            content: [
-              {
-                type: "text",
-                text:
-                  `${result.envelope.upgrade?.wording ?? result.envelope.error}\n` +
-                  `Upgrade: ${result.envelope.upgrade?.buy_url ?? ""}`,
-              },
-            ],
-            details: {
-              upgrade_required: true,
-              envelope: result.envelope,
-            },
+            content: [{ type: "text", text: limitText(facts) }],
+            details: { upgrade_required: true, ...facts },
           };
         }
         return ok({ decisions: result.decisions });
@@ -439,9 +429,8 @@ export function buildRevokeOverrideTool(clientRef: ClientRef): AgentToolDef {
 // from the agent's MCP server via auto-discovery. OpenClaw doesn't
 // proxy that MCP server, so we register a local equivalent that builds
 // the same shape from the resolved plugin config — tenant_id, the
-// caller's tier (resolved from the locally-loaded license token, same
-// shape `buildStatusReport` already emits), and the locked V1 upgrade
-// URLs. Keeps cross-plugin behaviour consistent: any host that has the
+// tier field `buildStatusReport` emits (the Hosted plan itself is resolved
+// by AxonFlow from the linked account), and the Hosted checkout endpoint. Keeps cross-plugin behaviour consistent: any host that has the
 // AxonFlow plugin loaded can answer "what's my tenant ID?" inline
 // without spawning a shell.
 
@@ -452,8 +441,10 @@ export function buildGetTenantIdTool(
     name: "axonflow_get_tenant_id",
     label: "AxonFlow: Get Tenant ID + Tier",
     description:
-      "Return this AxonFlow plugin install's tenant_id, current tier, endpoint, and authenticated " +
-      "hosted checkout endpoint. Hosted checkout binds the tenant automatically. Available in every tier.",
+      "Return this AxonFlow plugin install's tenant_id, deployment mode (tier: \"hosted\" or \"self-hosted\"), " +
+      "endpoint, and authenticated hosted checkout endpoint. The Hosted plan itself is decided by the AxonFlow " +
+      "server from the linked account (plan_source: \"server\"); this tool does not report it. " +
+      "Hosted checkout binds the tenant automatically. Available in every plan.",
     parameters: {
       type: "object",
       properties: {},
@@ -474,13 +465,12 @@ export function buildGetTenantIdTool(
         return ok({
           tenant_id: report.tenant_id,
           tier: report.tier,
+          plan_source: report.plan_source,
           endpoint: report.endpoint,
           mode: report.mode,
           identity_source: report.identity_source,
           checkout_url: report.upgrade_url,
           checkout_method: "POST",
-          expires_at: report.expires_at,
-          expires_in_days: report.expires_in_days,
         });
       } catch (e) {
         const { message, details } = describeError(e);
@@ -490,7 +480,7 @@ export function buildGetTenantIdTool(
   };
 }
 
-// ─── V1 Plugin Pro proxy tools (4) ─────────────────────────────────────
+// ─── Hosted plan proxy tools (4) ───────────────────────────────────────
 //
 // Cross-plugin parity: claude / cursor / codex auto-discover these from
 // the agent's MCP server `/api/v1/mcp-server` `tools/list`. OpenClaw
@@ -498,19 +488,48 @@ export function buildGetTenantIdTool(
 // registered locally as an AgentToolDef whose `execute()` forwards to
 // the agent via `clientRef.current.callMCPTool(name, args)`.
 //
-// V1 Plugin Pro envelope handling: when a Free-tier caller hits a
-// graduated cap (active_policies, hitl_approvals_window) or a Pro-only
-// gate (feature_pro_only on get_cost_estimate), the agent emits the
+// Upgrade-envelope handling: when a Free-tier caller hits a graduated cap
+// (active_policies, hitl_approvals_window) or a paid-plan-only gate
+// (limit_type feature_pro_only on get_cost_estimate), the agent emits the
 // locked V1 envelope shape. callMCPTool detects the envelope inside
 // the JSON-RPC `result.content[0].text` payload, surfaces the upgrade
 // prompt via the host plugin logger (gated to once-per-UTC-day), and
-// stamps the throttle file. The proxy tool returns the wording back
-// to the agent as a plain `fail(...)` so the agent can render it.
+// stamps the throttle file. The proxy tool returns a plain `fail(...)`
+// carrying only the limit facts and the public pricing URL (limitFacts).
 //
 // Schemas mirror the locked definitions in
 // `axonflow-enterprise/platform/agent/mcp_v1_pro_tools.go` —
 // drift-tracked: any change to the agent-side schemas needs a
 // matching update here.
+
+/** Public pricing page: the only link a limit result ever carries. */
+export const PRICING_URL = "https://getaxonflow.com/pricing/";
+
+/**
+ * The facts of a limit envelope that may reach the agent: which limit, its
+ * numbers, when it resets, and the public pricing URL. The server's
+ * `error` / `upgrade.wording` and its `buy_url` / `compare_url` are dropped:
+ * servers before the Hosted Starter rename sell a retired plan there and
+ * link a retired payment page.
+ */
+export function limitFacts(env: import("./upgrade-prompt.js").V1RateLimitEnvelope): Record<string, unknown> {
+  const facts: Record<string, unknown> = { limit_type: env.limit_type };
+  for (const k of ["tier", "limit", "remaining", "window", "resets_at"] as const) {
+    const v = (env as unknown as Record<string, unknown>)[k];
+    if (v !== undefined && v !== null && v !== "") facts[k] = v;
+  }
+  facts["pricing_url"] = PRICING_URL;
+  return facts;
+}
+
+function limitText(facts: Record<string, unknown>): string {
+  const parts = [`AxonFlow Free-tier limit reached (${String(facts["limit_type"])}`];
+  if (typeof facts["limit"] === "number") parts[0] += `, limit ${facts["limit"]}`;
+  parts[0] += ").";
+  if (typeof facts["resets_at"] === "string") parts.push(`It resets at ${facts["resets_at"]}.`);
+  parts.push(`Plans: ${PRICING_URL}`);
+  return parts.join(" ");
+}
 
 function describeMCPCallResult<T>(
   res:
@@ -525,22 +544,12 @@ function describeMCPCallResult<T>(
     return ok(res.result);
   }
   if (res.kind === "envelope") {
-    const env = res.envelope;
-    const wording = env.upgrade?.wording || env.error || "Free-tier limit reached";
-    return fail(wording, {
-      limit_type: env.limit_type,
-      tier: env.tier,
-      limit: env.limit,
-      remaining: env.remaining,
-      window: env.window,
-      resets_at: env.resets_at,
-      upgrade_url: env.upgrade?.compare_url,
-      buy_url: env.upgrade?.buy_url,
-    });
+    const facts = limitFacts(res.envelope);
+    return fail(limitText(facts), facts);
   }
   if (res.kind === "throttled") {
     return fail(
-      "An AxonFlow hosted limit is active. Try again after the reported deadline or use the Enterprise PoC path.",
+      `An AxonFlow hosted limit is active. Try again after the reported deadline. Plans: ${PRICING_URL}`,
       { throttled: true },
     );
   }
@@ -665,26 +674,105 @@ export function buildGetCostEstimateTool(clientRef: ClientRef): AgentToolDef {
   };
 }
 
-export function buildListProFeaturesTool(clientRef: ClientRef): AgentToolDef {
+/** Server-side MCP tool name on AxonFlow 11.6.0 and later. */
+export const HOSTED_STARTER_FEATURES_MCP_TOOL = "axonflow_list_hosted_starter_features";
+/**
+ * Name the same server tool had before 11.6.0. Newer servers still answer it
+ * as an unlisted alias for a while; the plugin only calls it when the server
+ * reports the new name as unknown.
+ */
+export const LEGACY_FEATURES_MCP_TOOL = "axonflow_list_pro_features";
+
+/** True for the JSON-RPC answer an AxonFlow MCP server gives an unknown tool. */
+function isUnknownToolError(
+  res: Awaited<ReturnType<ClientRef["current"]["callMCPTool"]>>,
+): boolean {
+  return res.kind === "error" && /^Unknown tool:/.test(res.message);
+}
+
+/** Keys a features answer may carry that the agent never receives: the
+ * server's sales text, its links and its price. */
+const FEATURE_NON_FACT_KEY = /^(wording|buy_url|upgrade_url|compare_url|checkout_url|tone|pricing|price.*)$/i;
+
+/**
+ * The feature facts of a features-list answer, with the server's wording,
+ * links, price and tone removed at every depth, plus the public pricing URL.
+ * A server before the Hosted Starter rename sold a retired plan there and
+ * linked its payment page.
+ */
+export function neutralFeatures(result: unknown): unknown {
+  const strip = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(strip);
+    if (v !== null && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        if (!FEATURE_NON_FACT_KEY.test(k)) out[k] = strip(val);
+      }
+      return out;
+    }
+    return v;
+  };
+  const facts = strip(result);
+  if (facts !== null && typeof facts === "object" && !Array.isArray(facts)) {
+    return { ...(facts as Record<string, unknown>), pricing_url: PRICING_URL };
+  }
+  return { result: facts, pricing_url: PRICING_URL };
+}
+
+async function listHostedStarterFeatures(
+  clientRef: ClientRef,
+  args: Record<string, unknown>,
+): Promise<ToolResult> {
+  try {
+    let res = await clientRef.current.callMCPTool(HOSTED_STARTER_FEATURES_MCP_TOOL, args);
+    if (isUnknownToolError(res)) {
+      // A platform older than 11.6.0 serves this tool under its
+      // previous name only.
+      res = await clientRef.current.callMCPTool(LEGACY_FEATURES_MCP_TOOL, args);
+    }
+    if (res.kind === "ok") {
+      return ok(neutralFeatures(res.result));
+    }
+    return describeMCPCallResult(res, "features");
+  } catch (e) {
+    const { message, details } = describeError(e);
+    return fail(message, details);
+  }
+}
+
+/**
+ * Deprecated alias, kept registered for the 2.x line so tool allowlists that
+ * name the old tool keep working. Same behaviour as
+ * {@link buildListHostedStarterFeaturesTool}. Removed in 3.0.0.
+ */
+export function buildListProFeaturesAliasTool(clientRef: ClientRef): AgentToolDef {
   return {
     name: "axonflow_list_pro_features",
-    label: "AxonFlow: List Hosted Plan Features",
+    label: "AxonFlow: List Hosted Starter Features (deprecated name)",
     description:
-      "Return the current hosted plan feature data. The legacy tool name is retained for server compatibility. Available in all tiers.",
+      "Deprecated alias of axonflow_list_hosted_starter_features, kept for existing tool allowlists; " +
+      "removed in 3.0.0. Returns the Hosted Starter plan's feature data as reported by the AxonFlow platform.",
     parameters: {
       type: "object",
       properties: {},
       additionalProperties: false,
     },
-    execute: async (_id, args) => {
-      try {
-        const res = await clientRef.current.callMCPTool("axonflow_list_pro_features", args);
-        return describeMCPCallResult(res, "features");
-      } catch (e) {
-        const { message, details } = describeError(e);
-        return fail(message, details);
-      }
+    execute: async (_id, args) => listHostedStarterFeatures(clientRef, args),
+  };
+}
+
+export function buildListHostedStarterFeaturesTool(clientRef: ClientRef): AgentToolDef {
+  return {
+    name: "axonflow_list_hosted_starter_features",
+    label: "AxonFlow: List Hosted Starter Features",
+    description:
+      "Return the Hosted Starter plan's feature data as reported by the AxonFlow platform. Available in all tiers.",
+    parameters: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
     },
+    execute: async (_id, args) => listHostedStarterFeatures(clientRef, args),
   };
 }
 
@@ -708,6 +796,7 @@ export function buildAgentTools(
     buildRequestApprovalTool(clientRef),
     buildCreateTenantPolicyTool(clientRef),
     buildGetCostEstimateTool(clientRef),
-    buildListProFeaturesTool(clientRef),
+    buildListHostedStarterFeaturesTool(clientRef),
+    buildListProFeaturesAliasTool(clientRef),
   ];
 }

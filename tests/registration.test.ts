@@ -237,6 +237,46 @@ describe("registerAxonFlowGovernance", () => {
     );
   });
 
+  it("loads a config that still names the retired licenseToken and logs once that it is ignored", () => {
+    const logger = { info: jest.fn(), error: jest.fn(), warn: jest.fn() };
+    const api = {
+      pluginConfig: {
+        endpoint: "http://localhost:8080",
+        clientId: "test",
+        clientSecret: "secret",
+        licenseToken: "AXON-retired-config-token-1234",
+      },
+      logger,
+      on: jest.fn(),
+    };
+    expect(() => registerAxonFlowGovernance(api)).not.toThrow();
+    const lines = [...logger.info.mock.calls, ...logger.warn.mock.calls].map((c) => String(c[0]));
+    const retired = lines.filter((l) => l.includes("licenseToken is retired and ignored"));
+    expect(retired).toHaveLength(1);
+    for (const l of lines) {
+      expect(l).not.toContain("AXON-retired-config-token-1234");
+      expect(l).not.toMatch(/\bPro\b/);
+      expect(l).not.toContain("X-License-Token");
+    }
+  });
+
+  it("logs no retired-token line when no licence token is configured", () => {
+    const logger = { info: jest.fn(), error: jest.fn(), warn: jest.fn() };
+    const saved = process.env.AXONFLOW_LICENSE_TOKEN;
+    delete process.env.AXONFLOW_LICENSE_TOKEN;
+    try {
+      registerAxonFlowGovernance({
+        pluginConfig: { endpoint: "http://localhost:8080", clientId: "test", clientSecret: "secret" },
+        logger,
+        on: jest.fn(),
+      });
+    } finally {
+      if (saved !== undefined) process.env.AXONFLOW_LICENSE_TOKEN = saved;
+    }
+    const lines = [...logger.info.mock.calls, ...logger.warn.mock.calls].map((c) => String(c[0]));
+    expect(lines.some((l) => l.includes("retired"))).toBe(false);
+  });
+
   it("registers all 10 agent-callable tools when registerTool API is present", () => {
     const registered: Array<{ name: string; description: string }> = [];
     const logger = { info: jest.fn(), error: jest.fn() };
@@ -257,7 +297,7 @@ describe("registerAxonFlowGovernance", () => {
 
     registerAxonFlowGovernance(api);
 
-    expect(api.registerTool).toHaveBeenCalledTimes(11);
+    expect(api.registerTool).toHaveBeenCalledTimes(12);
     expect(registered.map((t) => t.name).sort()).toEqual([
       "axonflow_audit_search",
       "axonflow_create_override",
@@ -265,6 +305,7 @@ describe("registerAxonFlowGovernance", () => {
       "axonflow_explain_decision",
       "axonflow_get_cost_estimate",
       "axonflow_get_tenant_id",
+      "axonflow_list_hosted_starter_features",
       "axonflow_list_overrides",
       "axonflow_list_pro_features",
       "axonflow_list_recent_decisions",
@@ -272,7 +313,7 @@ describe("registerAxonFlowGovernance", () => {
       "axonflow_revoke_override",
     ]);
     expect(logger.info).toHaveBeenCalledWith(
-      "[AxonFlow] Registered 11 agent-callable tools",
+      "[AxonFlow] Registered 12 agent-callable tools",
     );
   });
 

@@ -1,32 +1,31 @@
 /**
- * V1 Plugin Pro upgrade-prompt envelope handling
- * (umbrella getaxonflow/axonflow-enterprise#1958).
+ * Upgrade-prompt envelope handling.
  *
  * The agent emits a structured upgrade-prompt envelope on every
- * customer-facing limit hit (429 daily-quota, 403 graduated / Pro-only).
+ * customer-facing limit hit (429 daily-quota, 403 graduated / paid-plan-only).
  * Locked shape per
  * `axonflow-enterprise/platform/agent/community_saas_ratelimit_response.go`:
  *
  *   {
  *     error: string,
  *     limit_type: "daily_quota" | "active_policies" | "hitl_approvals_window" | "feature_pro_only",
- *     tier: "Free" | "Pro" | "Premium" | "Enterprise",
+ *     tier: string,          // the caller's tier, e.g. "Free"
  *     limit: number,
  *     remaining: number,
  *     window?: "daily_utc" | "rolling_7d",
  *     resets_at?: string,    // RFC3339
  *     upgrade: {
- *       tier: "Pro",
- *       wording: string,     // ≤200 chars, locked V1 wording
+ *       tier: string,        // "HostedStarter"; servers before 11.6.0 say "Pro".
+ *                            // Display only: the plugin never branches on it.
+ *       wording: string,     // ≤200 chars, server-authored wording
  *       compare_url: string, // https://getaxonflow.com/pricing/
- *       buy_url: string,     // https://buy.stripe.com/bJe28qbztcdVchjdkw8k800
+ *       buy_url: string,     // where the server says to buy Hosted Starter
  *     }
  *   }
  *
- * The 5 V1 Pro MCP tools (axonflow_create_tenant_policy etc.) deliver
+ * The tier-gated MCP tools (axonflow_create_tenant_policy etc.) deliver
  * the same envelope wrapped inside a JSON-RPC `result.content[0].text`
- * blob with `isError: true` (see writeMCPGateError in
- * mcp_v1_pro_tools.go). The dual-shape parser in this module accepts
+ * blob with `isError: true`. The dual-shape parser in this module accepts
  * both bare and wrapped shapes.
  *
  * Surfacing rules:
@@ -36,10 +35,12 @@
  *     for non-governed service tools. Governed input/output calls must
  *     still obtain a fresh decision or block on a recognized limit.
  *
- * Doctrine: `feedback_429_no_upgrade_hint_is_conversion_gap.md` —
- * every Free-tier limit hit pre-V1 was a Pro conversion target lost
- * because the response body was bare and the plugin had no way to
- * surface it. This module closes that gap.
+ * Before the envelope existed, a Free-tier limit hit returned a bare body
+ * and the user had no way to learn what raised the limit. This module logs
+ * the plugin's OWN neutral limit line and never the server's wording (older
+ * servers sold a retired plan in it). Only an envelope whose upgrade.tier
+ * is "HostedStarter" also gets an upgrade line, which always names the
+ * public pricing page; the envelope's buy_url and compare_url are never read.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -65,6 +66,13 @@ export const V1_LIMIT_TYPES = [
 ] as const;
 
 export type V1LimitType = typeof V1_LIMIT_TYPES[number];
+
+/** The only link the upgrade line ever names: the public pricing page. */
+export const DEFAULT_UPGRADE_COMPARE_URL = "https://getaxonflow.com/pricing/";
+
+/** The plugin's own limit line; the server's upgrade wording is never logged. */
+export const LIMIT_REACHED_LINE =
+  "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.";
 
 export interface V1UpgradeBlock {
   tier: string;
@@ -271,8 +279,9 @@ export interface HandleEnvelopeResult {
 
 /**
  * Detect + handle a V1 envelope on a non-2xx response. When detected:
- *   - logs `upgrade.wording` + buy URL via the supplied logger (gated by
- *     the once-per-UTC-day stamp),
+ *   - logs the plugin's neutral limit line, and for a HostedStarter
+ *     envelope the upgrade link, via the supplied logger (gated by the
+ *     once-per-UTC-day stamp),
  *   - stamps the throttle deadline file based on resets_at / Retry-After,
  *   - returns `{ detected: true, envelope, deadlineEpoch, wordingSurfaced }`.
  *
@@ -296,7 +305,7 @@ export function handleEnvelope(opts: {
 
   // Three envelope-bearing paths:
   //   - HTTP 429 (daily-quota path on apiAuthMiddleware).
-  //   - HTTP 403 (graduated cap / Pro-only on REST endpoints).
+  //   - HTTP 403 (graduated cap / paid-plan-only on REST endpoints).
   //   - HTTP 200 + JSON-RPC `result.isError = true` (the MCP tools/call
   //     gate path emits the envelope wrapped in JSON-RPC result; the
   //     transport-level status stays 200 because the envelope is the
@@ -328,11 +337,15 @@ export function handleEnvelope(opts: {
 
   const wordingSurfaced = shouldShowPromptToday(cacheDir, now);
   if (wordingSurfaced) {
-    const wording = envelope.upgrade?.wording || envelope.error
-      || "Free-tier limit reached on AxonFlow. Pro removes this cap.";
-    const buy = envelope.upgrade?.buy_url || "https://try.getaxonflow.com/api/v1/billing/checkout";
-    logger.info(`[AxonFlow] ${wording}`);
-    logger.info(`[AxonFlow] Upgrade: ${buy}`);
+    // Never the server's wording: servers before the Hosted Starter rename
+    // (upgrade.tier "Pro") sold a retired plan in it.
+    const resets = typeof envelope.resets_at === "string" && envelope.resets_at
+      ? ` It resets at ${envelope.resets_at}.`
+      : "";
+    logger.info(`${LIMIT_REACHED_LINE}${resets}`);
+    if (envelope.upgrade?.tier === "HostedStarter") {
+      logger.info(`[AxonFlow] Upgrade: ${DEFAULT_UPGRADE_COMPARE_URL} (Hosted Starter)`);
+    }
   }
 
   return {

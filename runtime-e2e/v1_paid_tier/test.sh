@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# OpenClaw runtime E2E: V1 paid Pro tier + free email recovery.
+# OpenClaw runtime E2E: the retired licence token + free email recovery.
 #
-# Two features wired in one PR per repo, so one runtime test exercises both:
+# (The directory keeps its historical name; the paid-tier path it was named
+# for is retired.)
 #
-#   Feature 1 — X-License-Token forwarding (W4 paid Pro v1, ADR-049)
-#     • Configure the plugin with a license token (env or pluginConfig).
-#     • Confirm the plugin install log emits the "Pro tier active" canary.
-#     • Drive a governed request through the plugin against the live agent.
-#     • Confirm the agent's plugin-claim middleware counter incremented —
-#       proves the X-License-Token header crossed the wire and reached the
-#       middleware (regardless of whether the token validated; we use a
-#       deliberately-invalid test token).
+#   Feature 1 — the retired plugin-claim licence token
+#     • Configure the plugin with a licence token (pluginConfig.licenseToken).
+#     • Confirm the OpenClaw runtime still loads the plugin: the key stays in
+#       the manifest's configSchema as deprecated, so strict config
+#       validation accepts an existing config that still sets it.
+#     • Confirm plugin init logs that the token is retired and ignored, and
+#       never a Pro-tier canary.
+#     • Drive a governed request and, where the agent exposes the
+#       plugin-claim counter, confirm it did NOT move: no X-License-Token
+#       reached the agent.
 #
 #   Feature 2 — clawhub-style `recover` flow (W3 free recovery)
 #     • Register a fresh community-saas tenant bound to a test email.
@@ -24,21 +27,11 @@
 #
 # PREREQ ENV (on the agent container):
 #   AXONFLOW_RECOVERY_TEST_CAPTURE_FILE  — path the agent writes magic links to
-#   STRIPE_WEBHOOK_SIGNING_SECRET        — only needed for the full Stripe
-#                                          flow tested by the platform-side
-#                                          runtime-e2e test; this plugin test
-#                                          uses a deliberately-invalid token
-#                                          to verify forwarding only.
-#
+
 # PREREQ ENV (on the test-driver shell):
 #   AXONFLOW_ENDPOINT       — agent base URL (default http://localhost:8080)
 #   AXONFLOW_CLIENT_ID      — community-saas tenant id (default demo-client)
 #   AXONFLOW_CLIENT_SECRET  — community-saas tenant secret
-#   AXONFLOW_LICENSE_TOKEN  — optional. If set, the test uses this real token
-#                             and asserts validations="valid" (full happy
-#                             path). If unset, the test mints a sentinel
-#                             test-token and asserts validations="invalid_token"
-#                             (header-only happy path).
 
 set -uo pipefail
 
@@ -63,19 +56,9 @@ TEST_EMAIL="${TEST_EMAIL:-w3-w4-runtime-test-$$-$(date +%s)@axonflow-test.invali
 # in the local stack, and this header has no effect on routing.
 RUNTIME_E2E_XFF="${RUNTIME_E2E_XFF:-10.99.$((RANDOM % 250)).$((RANDOM % 250))}"
 
-# The license token: either the user supplied a real one (full happy path)
-# or we mint a deliberately-invalid sentinel (header-forwarding happy path).
-# The sentinel must be parseable by the agent middleware (so it reaches the
-# DB lookup), but its JTI will not match any plugin_user_licenses row — the
-# middleware will increment {result="invalid_token"} or {result="not_found"}.
-# Either bucket proves the header was forwarded.
-if [ -n "${AXONFLOW_LICENSE_TOKEN:-}" ]; then
-    LICENSE_TOKEN_FOR_TEST="$AXONFLOW_LICENSE_TOKEN"
-    EXPECT_VALID=1
-else
-    LICENSE_TOKEN_FOR_TEST="AXON-runtime-e2e-test-token-$(date +%s)-$$"
-    EXPECT_VALID=0
-fi
+# A sentinel licence token. The plugin must ignore it; nothing about this
+# test depends on it being valid.
+LICENSE_TOKEN_FOR_TEST="AXON-runtime-e2e-retired-token-$(date +%s)-$$"
 
 CONFIG_DIR_OVERRIDE="${AXONFLOW_CONFIG_DIR:-$(mktemp -d -t axonflow-recover-cfg.XXXXXX)}"
 export AXONFLOW_CONFIG_DIR="$CONFIG_DIR_OVERRIDE"
@@ -92,51 +75,40 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== runtime-e2e: V1 paid tier (X-License-Token) + W3 recovery — OpenClaw plugin ==="
+echo "=== runtime-e2e: retired licence token + W3 recovery — OpenClaw plugin ==="
 echo "Agent URL:       $AXONFLOW_ENDPOINT"
 echo "Capture file:    $CAPTURE_FILE"
 echo "Config dir:      $CONFIG_DIR_OVERRIDE"
 echo "Test email:      $TEST_EMAIL"
-echo "License token:   ${LICENSE_TOKEN_FOR_TEST:0:24}… (length=${#LICENSE_TOKEN_FOR_TEST})"
+echo "Retired token:   ${LICENSE_TOKEN_FOR_TEST:0:24}… (must be ignored)"
 echo "Synthetic XFF:   $RUNTIME_E2E_XFF (per-IP rate-limit dodge for /api/v1/register + /api/v1/recover)"
-echo "Expect:          $([ "$EXPECT_VALID" = 1 ] && echo "result=valid (real token supplied)" || echo "result=invalid_token (test sentinel)")"
 echo ""
 
 # -----------------------------------------------------------------------------
-# Feature 1 — X-License-Token forwarding
+# Feature 1 — the retired licence token is accepted in config and ignored
 # -----------------------------------------------------------------------------
-echo "--- Feature 1: X-License-Token forwarding ---"
+echo "--- Feature 1: retired licence token ---"
 
-# 1a. Capture pre-test counter values from /metrics (Prometheus exposition).
-#     The agent only exposes plugin-claim counters when the enterprise build
-#     is in use; for community-only stacks we skip the counter assertion and
-#     fall back to the install-log + verbose-stderr capture proof.
-echo "Step 1a: snapshot agent /metrics counters (if exposed)"
+# 1a. Snapshot the agent's plugin-claim counter, when exposed. A plugin that
+#     still sent X-License-Token would move it.
+echo "Step 1a: snapshot agent /metrics plugin-claim counter (if exposed)"
+claim_total() {
+    printf '%s' "$1" \
+        | awk '/^axonflow_agent_plugin_claim_validations_total\{/ {sum += $2} END {print sum + 0}'
+}
 METRICS_BEFORE=$(curl -sf "$AXONFLOW_ENDPOINT/metrics" 2>/dev/null || true)
 if printf '%s' "$METRICS_BEFORE" | grep -q "axonflow_agent_plugin_claim_validations_total"; then
     METRICS_EXPOSED=1
-    BEFORE_INVALID=$(printf '%s' "$METRICS_BEFORE" \
-        | awk '/^axonflow_agent_plugin_claim_validations_total\{result="invalid_token"\}/ {print $2}' \
-        | head -1)
-    BEFORE_NOT_FOUND=$(printf '%s' "$METRICS_BEFORE" \
-        | awk '/^axonflow_agent_plugin_claim_validations_total\{result="not_found"\}/ {print $2}' \
-        | head -1)
-    BEFORE_VALID=$(printf '%s' "$METRICS_BEFORE" \
-        | awk '/^axonflow_agent_plugin_claim_validations_total\{result="valid"\}/ {print $2}' \
-        | head -1)
-    BEFORE_INVALID="${BEFORE_INVALID:-0}"
-    BEFORE_NOT_FOUND="${BEFORE_NOT_FOUND:-0}"
-    BEFORE_VALID="${BEFORE_VALID:-0}"
-    echo "  ✓ counter exposed; baseline: invalid=$BEFORE_INVALID not_found=$BEFORE_NOT_FOUND valid=$BEFORE_VALID"
+    BEFORE_CLAIMS=$(claim_total "$METRICS_BEFORE")
+    echo "  ✓ counter exposed; baseline total=$BEFORE_CLAIMS"
 else
     METRICS_EXPOSED=0
     echo "  ⚠ axonflow_agent_plugin_claim_validations_total not exposed at $AXONFLOW_ENDPOINT/metrics"
-    echo "    (community-only build, or middleware not registered) — relying on install-log capture"
+    echo "    — relying on the init-log assertions (the unit suite pins the wire)"
 fi
 
-# 1b. Build + install the local plugin and capture the install output so we
-#     can grep for the "Pro tier active" canary.
-echo "Step 1b: build + install local plugin with license token configured"
+# 1b. Build + install the local plugin, then set licenseToken in its config.
+echo "Step 1b: build + install local plugin, set pluginConfig.licenseToken"
 ( cd "$PLUGIN_DIR" && npm run --silent build ) >/dev/null 2>&1 || {
     echo "  ✗ FAIL: plugin build failed"
     exit 1
@@ -147,8 +119,8 @@ INSTALL_LOG=$(mktemp -t axonflow-install.XXXXXX)
     && openclaw plugins install --force --dangerously-force-unsafe-install . 2>&1
 ) > "$INSTALL_LOG"
 
-if ! grep -q "Registered 5 agent-callable tools" "$INSTALL_LOG"; then
-    echo "  ✗ FAIL: OpenClaw runtime did not log 'Registered 5 agent-callable tools'"
+if ! grep -qE "Registered [0-9]+ agent-callable tools" "$INSTALL_LOG"; then
+    echo "  ✗ FAIL: OpenClaw runtime did not log 'Registered N agent-callable tools'"
     tail -20 "$INSTALL_LOG" | sed 's/^/      /'
     exit 1
 fi
@@ -159,19 +131,18 @@ openclaw config set "plugins.entries.axonflow-governance.config.clientId" "$AXON
 openclaw config set "plugins.entries.axonflow-governance.config.clientSecret" "$AXONFLOW_CLIENT_SECRET" >/dev/null
 openclaw config set "plugins.entries.axonflow-governance.config.userEmail" \
     "${AXONFLOW_TEST_USER_EMAIL:-dev@getaxonflow.com}" >/dev/null
-openclaw config set "plugins.entries.axonflow-governance.config.licenseToken" \
-    "$LICENSE_TOKEN_FOR_TEST" >/dev/null
-echo "  ✓ pluginConfig.licenseToken set"
+if ! openclaw config set "plugins.entries.axonflow-governance.config.licenseToken" \
+    "$LICENSE_TOKEN_FOR_TEST" >/dev/null 2>&1; then
+    echo "  ✗ FAIL: OpenClaw refused pluginConfig.licenseToken — the deprecated key must stay in configSchema"
+    exit 1
+fi
+echo "  ✓ pluginConfig.licenseToken accepted by config validation"
 
-# 1c. Fire one short agent turn so the plugin actually loads + emits the
-#     canary line. The agent doesn't need to do anything substantive — we
-#     just want the init log captured. Tool dispatch and HTTP forwarding
-#     happen as a side effect.
-echo "Step 1c: drive one short agent turn so plugin loads + canary fires"
+# 1c. One short agent turn so the plugin loads and logs its init lines.
+echo "Step 1c: drive one short agent turn so the plugin loads"
 TURN_LOG=$(mktemp -t axonflow-turn.XXXXXX)
 TURN_PROMPT="Say only the literal words DONE. Do not call any tools."
 timeout 90 openclaw agent \
-  --session-id "$(openclaw_fresh_session_id)" \
     --session-id "$(openclaw_fresh_session_id)" \
     --local \
     --agent main \
@@ -181,34 +152,28 @@ timeout 90 openclaw agent \
     --thinking off \
     >"$TURN_LOG" 2>&1 || true
 
-# V1 SaaS Plugin Pro tier-line surface parity (codex / cursor / claude /
-# openclaw): the canary now has three shapes depending on the token's JWT
-# `exp` claim. Match either the parseable-Pro shape ("Pro tier — expires
-# YYYY-MM-DD") or the legacy unparseable-Pro shape ("Pro tier active").
-# A synthesized non-JWT token (the LICENSE_TOKEN_FOR_TEST fallback) hits
-# the legacy branch; a real JWT-shaped token hits the new branch.
-if grep -qE "\[AxonFlow\] Pro tier (active|— expires [0-9]{4}-[0-9]{2}-[0-9]{2})" "$TURN_LOG" "$INSTALL_LOG"; then
-    echo "  ✓ PASS: Pro tier canary observed in plugin output (active OR expires YYYY-MM-DD shape)"
+if grep -q "licenseToken is retired and ignored" "$TURN_LOG" "$INSTALL_LOG"; then
+    echo "  ✓ PASS: init logged that the licence token is retired and ignored"
 else
-    echo "  ✗ FAIL: Pro tier canary not found in turn log or install log"
-    echo "    (either pluginConfig.licenseToken did not stick, or the canary line changed)"
-    echo "    install log tail:"
-    tail -20 "$INSTALL_LOG" | sed 's/^/      /'
-    echo "    turn log tail:"
+    echo "  ✗ FAIL: retired-token init line not found in turn log or install log"
     tail -20 "$TURN_LOG" | sed 's/^/      /'
     exit 1
 fi
+if grep -qE "\[AxonFlow\] Pro tier|X-License-Token forwarded" "$TURN_LOG" "$INSTALL_LOG"; then
+    echo "  ✗ FAIL: a Pro-tier canary is still emitted"
+    exit 1
+fi
+if grep -qF "$LICENSE_TOKEN_FOR_TEST" "$TURN_LOG" "$INSTALL_LOG"; then
+    echo "  ✗ FAIL: the token value appeared in plugin output"
+    exit 1
+fi
+echo "  ✓ PASS: no Pro-tier canary and no token value in plugin output"
 
-# 1d. Drive a governed call so the X-License-Token header lands at the
-#     agent. The simplest forced-governance turn is to ask the agent to
-#     call axonflow_audit_search — that triggers a request with the same
-#     headers as every other governed call (baseHeaders() is the single
-#     emit point).
-echo "Step 1d: drive a governed call so X-License-Token reaches the agent"
+# 1d. Drive a governed call (audit search) through the plugin.
+echo "Step 1d: drive a governed call"
 GOVERNED_LOG=$(mktemp -t axonflow-governed.XXXXXX)
 GOVERNED_PROMPT="Use the axonflow_audit_search tool with limit=5 to fetch recent audit events. Output exactly the literal text RUNTIME_PROBE_DONE on success."
 timeout 120 openclaw agent \
-  --session-id "$(openclaw_fresh_session_id)" \
     --session-id "$(openclaw_fresh_session_id)" \
     --local \
     --agent main \
@@ -217,50 +182,20 @@ timeout 120 openclaw agent \
     --json \
     --thinking off \
     >"$GOVERNED_LOG" 2>&1 || true
-
-# Even on auth failure (sentinel token is rejected by the middleware), the
-# governed request DID reach the agent — that's the proof we want.
 sleep 1
 
-# 1e. Compare /metrics counters before/after if exposed.
+# 1e. The plugin-claim counter must not have moved.
 if [ "$METRICS_EXPOSED" = 1 ]; then
-    echo "Step 1e: assert plugin-claim middleware processed the X-License-Token"
-    METRICS_AFTER=$(curl -sf "$AXONFLOW_ENDPOINT/metrics" 2>/dev/null || true)
-    AFTER_INVALID=$(printf '%s' "$METRICS_AFTER" \
-        | awk '/^axonflow_agent_plugin_claim_validations_total\{result="invalid_token"\}/ {print $2}' | head -1)
-    AFTER_NOT_FOUND=$(printf '%s' "$METRICS_AFTER" \
-        | awk '/^axonflow_agent_plugin_claim_validations_total\{result="not_found"\}/ {print $2}' | head -1)
-    AFTER_VALID=$(printf '%s' "$METRICS_AFTER" \
-        | awk '/^axonflow_agent_plugin_claim_validations_total\{result="valid"\}/ {print $2}' | head -1)
-    AFTER_INVALID="${AFTER_INVALID:-0}"
-    AFTER_NOT_FOUND="${AFTER_NOT_FOUND:-0}"
-    AFTER_VALID="${AFTER_VALID:-0}"
-    echo "  after: invalid=$AFTER_INVALID not_found=$AFTER_NOT_FOUND valid=$AFTER_VALID"
-
-    DELTA_INVALID=$((AFTER_INVALID - BEFORE_INVALID))
-    DELTA_NOT_FOUND=$((AFTER_NOT_FOUND - BEFORE_NOT_FOUND))
-    DELTA_VALID=$((AFTER_VALID - BEFORE_VALID))
-
-    if [ "$EXPECT_VALID" = 1 ]; then
-        if [ "$DELTA_VALID" -ge 1 ]; then
-            echo "  ✓ PASS: middleware accepted the real license token (Δvalid=$DELTA_VALID)"
-        else
-            echo "  ✗ FAIL: real license token did not validate (Δvalid=0; Δinvalid=$DELTA_INVALID Δnot_found=$DELTA_NOT_FOUND)"
-            exit 1
-        fi
+    echo "Step 1e: assert no X-License-Token reached the agent"
+    AFTER_CLAIMS=$(claim_total "$(curl -sf "$AXONFLOW_ENDPOINT/metrics" 2>/dev/null || true)")
+    if [ "$AFTER_CLAIMS" = "$BEFORE_CLAIMS" ]; then
+        echo "  ✓ PASS: plugin-claim counter unchanged ($BEFORE_CLAIMS → $AFTER_CLAIMS)"
     else
-        if [ "$((DELTA_INVALID + DELTA_NOT_FOUND))" -ge 1 ]; then
-            echo "  ✓ PASS: middleware processed the X-License-Token header (Δinvalid=$DELTA_INVALID Δnot_found=$DELTA_NOT_FOUND)"
-            echo "         — sentinel token rejected as expected; header forwarding confirmed"
-        else
-            echo "  ✗ FAIL: no plugin-claim counter incremented after governed turn"
-            echo "         X-License-Token may not be reaching the agent"
-            exit 1
-        fi
+        echo "  ✗ FAIL: plugin-claim counter moved ($BEFORE_CLAIMS → $AFTER_CLAIMS): X-License-Token was sent"
+        exit 1
     fi
 else
     echo "Step 1e: skipped /metrics assertion (counter not exposed)"
-    echo "  → install-log canary above is the operative proof for community-only builds"
 fi
 
 echo ""

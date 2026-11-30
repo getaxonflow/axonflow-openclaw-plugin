@@ -1,5 +1,5 @@
 /**
- * Unit tests for src/upgrade-prompt.ts — V1 Plugin Pro envelope handling.
+ * Unit tests for src/upgrade-prompt.ts — upgrade-envelope handling.
  *
  * Each test runs in a fresh tmp cache dir so the once-per-day stamp +
  * throttle file don't bleed across cases. Envelope fixtures match the
@@ -56,7 +56,7 @@ const dailyQuotaEnvelope: V1RateLimitEnvelope = {
     tier: "Pro",
     wording: "Daily limit reached on Free tier (200 events). Pro raises this to 2,000/day. Resets at midnight UTC.",
     compare_url: "https://getaxonflow.com/pricing/",
-    buy_url: "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800",
+    buy_url: "https://payments.example.invalid/retired-link",
   },
 };
 
@@ -70,7 +70,7 @@ const activePoliciesEnvelope: V1RateLimitEnvelope = {
     tier: "Pro",
     wording: "Free tier supports 2 active custom policies. Delete one to make room, or Pro removes the cap.",
     compare_url: "https://getaxonflow.com/pricing/",
-    buy_url: "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800",
+    buy_url: "https://payments.example.invalid/retired-link",
   },
 };
 
@@ -89,7 +89,7 @@ const perMinuteEnvelope = {
     tier: "Pro",
     wording: perMinuteWording,
     compare_url: "https://getaxonflow.com/pricing/",
-    buy_url: "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800",
+    buy_url: "https://payments.example.invalid/retired-link",
   },
 };
 
@@ -268,15 +268,84 @@ describe("upgrade-prompt", () => {
         expect(result.detected).toBe(true);
         expect(result.envelope?.limit_type).toBe("daily_quota");
         expect(result.wordingSurfaced).toBe(true);
-        // Wording lands on the logger.
+        // The plugin's own neutral line lands on the logger; an older
+        // server's "Pro" upsell wording and its payment link never do.
         const infos = calls.filter((c) => c.kind === "info").map((c) => c.msg);
-        expect(infos.some((m) => m.includes("Pro raises this to 2,000/day"))).toBe(true);
-        expect(infos.some((m) => m.includes("buy.stripe.com/bJe28qbztcdVchjdkw8k800"))).toBe(true);
+        expect(infos).toEqual([
+          "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets. It resets at 2099-12-31T23:59:59Z.",
+        ]);
+        expect(infos.join("\n")).not.toMatch(/Pro|2,000|payments\.example\.invalid/);
         // Throttle stamp present + future-dated.
         expect(fs.existsSync(path.join(cache, "throttle-until"))).toBe(true);
         expect(isThrottleActive(cache, Date.now())).toBe(true);
       } finally {
         rmCacheDir(cache);
+      }
+    });
+
+    // The plugin never prints server upsell text. Every envelope gets the
+    // plugin's own neutral limit line; only upgrade.tier "HostedStarter"
+    // also gets an upgrade line, which always names the public pricing
+    // page and never the envelope's buy_url or compare_url.
+    const promptFor = (upgrade: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const cache = mkCacheDir();
+      try {
+        const { logger, calls } = makeLogger();
+        const result = handleEnvelope({
+          status: 429,
+          body: { ...dailyQuotaEnvelope, resets_at: undefined, ...extra, upgrade },
+          retryAfterHeader: "60",
+          logger,
+          cacheDir: cache,
+        });
+        expect(result.detected).toBe(true);
+        return calls.filter((c) => c.kind === "info").map((c) => c.msg);
+      } finally {
+        rmCacheDir(cache);
+      }
+    };
+
+    it("an older server's Pro envelope gets only the neutral line: no upsell, no upgrade line, no payment link", () => {
+      const infos = promptFor({
+        tier: "Pro",
+        wording: "SERVER-WORDING Pro removes the cap.",
+        compare_url: "https://getaxonflow.com/pricing/",
+        buy_url: "https://buy.stripe.com/retired-link",
+      });
+      expect(infos).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets."]);
+    });
+
+    it("a HostedStarter envelope gets the neutral line and an upgrade line to the pricing page, never the server wording or links", () => {
+      const infos = promptFor({
+        tier: "HostedStarter",
+        wording: "SERVER-WORDING",
+        compare_url: "https://example.test/compare",
+        buy_url: "https://example.test/buy",
+      });
+      expect(infos).toEqual([
+        "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.",
+        "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)",
+      ]);
+    });
+
+    it("whatever buy_url and compare_url say, the upgrade line names the pricing page", () => {
+      expect(promptFor({
+        tier: "HostedStarter", wording: "W",
+        compare_url: "https://example.test/compare", buy_url: "https://buy.stripe.com/retired-link",
+      })).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
+      expect(promptFor({
+        tier: "HostedStarter", wording: "W",
+        compare_url: "https://Buy.Stripe.com/other", buy_url: "https://buy.stripe.com/retired-link",
+      })).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
+    });
+
+    it("uses the pricing page with only a compare_url, and with neither link", () => {
+      expect(promptFor({ tier: "HostedStarter", wording: "W", compare_url: "https://example.test/compare", buy_url: "" }))
+        .toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
+      const bare = promptFor({ tier: "HostedStarter" }, { error: "" });
+      expect(bare).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
+      for (const line of bare) {
+        expect(line).not.toMatch(/\bPro\b|\$\d|licen[cs]e token/i);
       }
     });
 
@@ -293,7 +362,8 @@ describe("upgrade-prompt", () => {
         });
         expect(result.detected).toBe(true);
         expect(result.envelope?.limit_type).toBe("active_policies");
-        expect(calls.some((c) => c.msg.includes("Delete one"))).toBe(true);
+        expect(calls.some((c) => c.msg.startsWith("[AxonFlow] Free-tier limit reached on AxonFlow"))).toBe(true);
+        expect(calls.some((c) => c.msg.includes("Delete one") || c.msg.includes("Pro"))).toBe(false);
       } finally {
         rmCacheDir(cache);
       }
@@ -320,7 +390,8 @@ describe("upgrade-prompt", () => {
           cacheDir: cache,
         });
         expect(result.detected).toBe(true);
-        expect(calls.some((c) => c.msg.includes("Delete one"))).toBe(true);
+        expect(calls.some((c) => c.msg.startsWith("[AxonFlow] Free-tier limit reached on AxonFlow"))).toBe(true);
+        expect(calls.some((c) => c.msg.includes("Delete one") || c.msg.includes("Pro"))).toBe(false);
       } finally {
         rmCacheDir(cache);
       }
@@ -386,10 +457,10 @@ describe("upgrade-prompt", () => {
           cacheDir: cache,
           now: today, // same UTC day
         });
-        expect(calls1.some((c) => c.msg.includes("2,000/day"))).toBe(true);
+        expect(calls1.some((c) => c.msg.includes("Free-tier limit reached on AxonFlow"))).toBe(true);
         expect(result2.detected).toBe(true);
         expect(result2.wordingSurfaced).toBe(false);
-        expect(calls2.some((c) => c.msg.includes("2,000/day"))).toBe(false);
+        expect(calls2.some((c) => c.msg.includes("Free-tier limit reached on AxonFlow"))).toBe(false);
       } finally {
         rmCacheDir(cache);
       }
@@ -419,7 +490,8 @@ describe("upgrade-prompt", () => {
         expect(result.detected).toBe(true);
         expect(result.envelope?.limit_type).toBe("per_minute");
         expect(result.deadlineEpoch).toBe(Math.floor(resetsAt.getTime() / 1000));
-        expect(calls.some((c) => c.msg.includes("Pro raises this to 200/min"))).toBe(true);
+        expect(calls.some((c) => c.msg.startsWith("[AxonFlow] Free-tier limit reached on AxonFlow"))).toBe(true);
+        expect(calls.some((c) => c.msg.includes("Pro raises this to 200/min"))).toBe(false);
       } finally {
         rmCacheDir(cache);
       }

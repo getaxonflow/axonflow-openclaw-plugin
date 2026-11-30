@@ -16,6 +16,9 @@ import {
   buildListOverridesTool,
   buildCreateOverrideTool,
   buildRevokeOverrideTool,
+  buildListHostedStarterFeaturesTool,
+  HOSTED_STARTER_FEATURES_MCP_TOOL,
+  LEGACY_FEATURES_MCP_TOOL,
 } from "../src/agent-tools.js";
 import { AxonFlowClient, AxonFlowHttpError } from "../src/axonflow-client.js";
 import type { ClientRef } from "../src/client-ref.js";
@@ -34,10 +37,10 @@ function makeClientRef(): ClientRef {
 }
 
 describe("agent-tools — buildAgentTools", () => {
-  it("returns 11 tools with axonflow_ prefixed names (W2 governance + V1.1 list + V1 Pro proxies)", () => {
+  it("returns 12 tools with axonflow_ prefixed names (W2 governance + V1.1 list + Hosted plan proxies)", () => {
     const ref = makeClientRef();
     const tools = buildAgentTools(ref);
-    expect(tools).toHaveLength(11);
+    expect(tools).toHaveLength(12);
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([
       "axonflow_audit_search",
@@ -46,6 +49,7 @@ describe("agent-tools — buildAgentTools", () => {
       "axonflow_explain_decision",
       "axonflow_get_cost_estimate",
       "axonflow_get_tenant_id",
+      "axonflow_list_hosted_starter_features",
       "axonflow_list_overrides",
       "axonflow_list_pro_features",
       "axonflow_list_recent_decisions",
@@ -265,11 +269,12 @@ describe("axonflow_list_recent_decisions", () => {
     expect(result.content[0]?.text).toMatch(/decision must be allow\|deny\|require_approval/);
   });
 
-  it("surfaces V1 upgrade envelope on Free cap-hit (429) — Pro conversion gap regression test", async () => {
-    // Locks in feedback_429_no_upgrade_hint_is_conversion_gap.md: when
-    // the platform returns 429 with the V1 envelope, the tool MUST
-    // pass the upgrade.compare_url + buy_url + wording back to the
-    // host LLM/UI, not collapse it into a generic "Error: ..." string.
+  it("on a Free cap-hit (429) returns the limit facts and the public pricing URL, never server wording or a payment link", async () => {
+    // The host still gets a structured "limit reached" result rather than a
+    // generic error, but only facts: which limit, its numbers, when it
+    // resets, and at most https://getaxonflow.com/pricing/. The server's
+    // wording (on older servers it sells a retired plan) and its buy_url
+    // never reach the agent.
     const ref = makeClientRef();
     const envelope: V1RateLimitEnvelope = {
       error: "Free tier shows the last 5 decisions in 24h. Pro raises this to 100 decisions in the last 30 days.",
@@ -281,7 +286,7 @@ describe("axonflow_list_recent_decisions", () => {
         tier: "Pro",
         wording: "Free tier shows the last 5 decisions in 24h. Pro raises this to 100 decisions in the last 30 days.",
         compare_url: "https://getaxonflow.com/pricing/",
-        buy_url: "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800",
+        buy_url: "https://payments.example.invalid/retired-link",
       },
     };
     jest.spyOn(ref.current, "listRecentDecisionsStrict").mockResolvedValue({
@@ -292,19 +297,24 @@ describe("axonflow_list_recent_decisions", () => {
     const tool = buildListRecentDecisionsTool(ref);
     const result = await tool.execute("call-1", { limit: 10 });
 
-    // Not isError — the host should render the upgrade prompt as a
-    // structured result, not as a tool failure.
     expect(result.isError).toBeUndefined();
-    expect(result.content[0]?.text).toContain("Pro raises this to 100");
-    expect(result.content[0]?.text).toContain("https://buy.stripe.com/");
-    const details = result.details as {
-      upgrade_required: boolean;
-      envelope: V1RateLimitEnvelope;
-    };
-    expect(details.upgrade_required).toBe(true);
-    expect(details.envelope.upgrade.compare_url).toBe("https://getaxonflow.com/pricing/");
-    expect(details.envelope.upgrade.buy_url).toBe("https://buy.stripe.com/bJe28qbztcdVchjdkw8k800");
-    expect(details.envelope.limit_type).toBe("decision_list_size");
+    const text = result.content[0]?.text ?? "";
+    const all = text + JSON.stringify(result.details);
+    expect(all).not.toContain("Pro raises this");
+    expect(all).not.toContain("payments.example.invalid");
+    expect(all).not.toContain("wording");
+    expect(all).not.toContain("buy_url");
+    expect(text).toContain("decision_list_size");
+    expect(text).toContain("https://getaxonflow.com/pricing/");
+    const details = result.details as Record<string, unknown>;
+    expect(details).toEqual({
+      upgrade_required: true,
+      limit_type: "decision_list_size",
+      tier: "Free",
+      limit: 5,
+      remaining: 0,
+      pricing_url: "https://getaxonflow.com/pricing/",
+    });
   });
 
   it("returns isError on transport failure (non-429 non-2xx)", async () => {
@@ -484,5 +494,84 @@ describe("axonflow_revoke_override", () => {
     const result = await tool.execute("call-1", { override_id: "ovr-7" });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("Unknown error");
+  });
+});
+
+describe("axonflow_list_hosted_starter_features", () => {
+  it("calls the server's axonflow_list_hosted_starter_features tool", async () => {
+    const ref = makeClientRef();
+    const spy = jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({
+      kind: "ok",
+      result: { success: true, plan: "HostedStarter" },
+    });
+    const tool = buildListHostedStarterFeaturesTool(ref);
+    expect(tool.name).toBe("axonflow_list_hosted_starter_features");
+    const result = await tool.execute("call-1", {});
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith(HOSTED_STARTER_FEATURES_MCP_TOOL, {});
+    expect(HOSTED_STARTER_FEATURES_MCP_TOOL).toBe("axonflow_list_hosted_starter_features");
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0]?.text).toContain("HostedStarter");
+  });
+
+  it("falls back to the pre-11.6 name only when the server reports the new name unknown", async () => {
+    const ref = makeClientRef();
+    const spy = jest
+      .spyOn(ref.current, "callMCPTool")
+      .mockResolvedValueOnce({
+        kind: "error",
+        message: "Unknown tool: axonflow_list_hosted_starter_features",
+        status: 200,
+      })
+      .mockResolvedValueOnce({ kind: "ok", result: { success: true } });
+    const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenNthCalledWith(1, HOSTED_STARTER_FEATURES_MCP_TOOL, {});
+    expect(spy).toHaveBeenNthCalledWith(2, LEGACY_FEATURES_MCP_TOOL, {});
+    expect(LEGACY_FEATURES_MCP_TOOL).toBe("axonflow_list_pro_features");
+    expect(result.isError).toBeFalsy();
+  });
+
+  it("does not fall back on any other error", async () => {
+    const ref = makeClientRef();
+    const spy = jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({
+      kind: "error",
+      message: "MCP initialize returned no session-id (HTTP 503)",
+      status: 503,
+    });
+    const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(result.isError).toBe(true);
+  });
+
+  it("does not fall back on an upgrade envelope", async () => {
+    const ref = makeClientRef();
+    const envelope = {
+      error: "limit",
+      limit_type: "per_minute",
+      tier: "Free",
+      limit: 1,
+      remaining: 0,
+      upgrade: { tier: "HostedStarter", wording: "W", compare_url: "c", buy_url: "b" },
+    } as V1RateLimitEnvelope;
+    const spy = jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({ kind: "envelope", envelope });
+    const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(result.isError).toBe(true);
+  });
+});
+
+describe("throttled agent-tool reply", () => {
+  it("states the active limit and the public pricing page, and names no programme or purchase path", async () => {
+    const ref = makeClientRef();
+    jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({ kind: "throttled" });
+    const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+    expect(result.isError).toBe(true);
+    const text = result.content[0]?.text ?? "";
+    expect(text).toContain(
+      "An AxonFlow hosted limit is active. Try again after the reported deadline. Plans: https://getaxonflow.com/pricing/",
+    );
+    expect(text).not.toMatch(/\bPoC\b|pilot|design partner|production program/i);
+    expect((result as { details?: Record<string, unknown> }).details?.["throttled"]).toBe(true);
   });
 });

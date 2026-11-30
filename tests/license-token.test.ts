@@ -1,13 +1,13 @@
 /**
- * X-License-Token plumbing — W4 paid Pro v1 tier.
+ * The plugin-claim licence token is retired.
  *
- * Asserts every governed HTTP path forwards `X-License-Token` when the
- * plugin is configured with a license token, and omits the header when
- * unconfigured. Also asserts the env-var precedence in resolveConfig.
- *
- * Runtime correctness for this feature lives in
- * `runtime-e2e/v1_paid_tier/test.sh` — these unit tests are the additive
- * regression net per FEATURE_RUNTIME_COVERAGE.md rule #1.
+ * AxonFlow no longer issues or honours `X-License-Token`; the paid Hosted
+ * plan (Hosted Starter) is resolved from the linked account. These tests
+ * pin the client side of that: whatever a user still has configured
+ * (`AXONFLOW_LICENSE_TOKEN` in the environment, `licenseToken` in the
+ * plugin config, or both), no request the plugin makes carries an
+ * `X-License-Token` header, and a config that still names `licenseToken`
+ * loads normally.
  */
 
 import { AxonFlowClient } from "../src/axonflow-client.js";
@@ -21,227 +21,111 @@ function jsonResponse(status: number, body: Record<string, unknown>) {
     ok: status >= 200 && status < 300,
     status,
     statusText: status === 200 ? "OK" : `HTTP ${status}`,
+    headers: { get: () => null },
     text: () => Promise.resolve(JSON.stringify(body)),
     json: () => Promise.resolve(body),
   };
 }
 
-function makeProClient() {
-  return new AxonFlowClient({
-    endpoint: "http://localhost:8080",
-    clientId: "test-client",
-    clientSecret: "test-secret",
-    licenseToken: "AXON-test-pro-token-abcdef",
-    mode: "self-hosted",
-  });
+const ENV_TOKEN = "AXON-retired-env-token-abcdef";
+const CFG_TOKEN = "AXON-retired-config-token-uvwxyz";
+
+/** Every header name the plugin put on the wire, across every fetch call. */
+function sentHeaderNames(): string[] {
+  const names: string[] = [];
+  for (const call of mockFetch.mock.calls) {
+    const headers = (call[1]?.headers ?? {}) as Record<string, string>;
+    names.push(...Object.keys(headers));
+  }
+  return names;
 }
 
-function makeFreeClient() {
-  return new AxonFlowClient({
-    endpoint: "http://localhost:8080",
-    clientId: "test-client",
-    clientSecret: "test-secret",
-    mode: "self-hosted",
-  });
+/** Every header value the plugin put on the wire, across every fetch call. */
+function sentHeaderValues(): string[] {
+  const values: string[] = [];
+  for (const call of mockFetch.mock.calls) {
+    const headers = (call[1]?.headers ?? {}) as Record<string, string>;
+    values.push(...Object.values(headers).map(String));
+  }
+  return values;
 }
+
+function clientFromConfig(pluginConfig: Record<string, unknown>): AxonFlowClient {
+  // Built through resolveConfig, the path the plugin runtime takes, so the
+  // test covers resolution AND the wire rather than a hand-built config.
+  return new AxonFlowClient(resolveConfig(pluginConfig));
+}
+
+async function exerciseEveryGovernedPath(client: AxonFlowClient): Promise<void> {
+  mockFetch.mockResolvedValue(jsonResponse(200, { allowed: true }));
+  await client.mcpCheckInput("openclaw.web_fetch", "{}");
+  await client.mcpCheckOutput("openclaw.send_message", "hi");
+  await client.auditToolCall("test_tool", { x: 1 });
+  await client.auditLLMCall(
+    "provider",
+    "model",
+    "q",
+    "r",
+    { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    150,
+  );
+  await client.searchAuditEvents();
+  await client.explainDecision("d-1");
+  mockFetch.mockResolvedValue(jsonResponse(200, { overrides: [], count: 0 }));
+  await client.listOverrides();
+  mockFetch.mockResolvedValue(
+    jsonResponse(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "{}" }] } }),
+  );
+  await client.callMCPTool("axonflow_list_hosted_starter_features", {});
+}
+
+const SELF_HOSTED = {
+  endpoint: "http://localhost:8080",
+  clientId: "test-client",
+  clientSecret: "test-secret",
+};
 
 beforeEach(() => {
   mockFetch.mockReset();
-  // Don't let real env contaminate config-resolution tests.
   delete process.env.AXONFLOW_LICENSE_TOKEN;
 });
 
-describe("X-License-Token forwarding", () => {
-  it("includes X-License-Token on mcpCheckInput when configured", async () => {
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, { allowed: true }));
-    await makeProClient().mcpCheckInput("openclaw.web_fetch", "{}");
-    expect(mockFetch).toHaveBeenCalledWith(
-      "http://localhost:8080/api/v1/mcp/check-input",
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          "X-License-Token": "AXON-test-pro-token-abcdef",
-        }),
-      }),
-    );
-  });
+afterAll(() => {
+  delete process.env.AXONFLOW_LICENSE_TOKEN;
+});
 
-  it("includes X-License-Token on mcpCheckOutput when configured", async () => {
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, { allowed: true }));
-    await makeProClient().mcpCheckOutput("openclaw.send_message", "hi");
-    expect(mockFetch).toHaveBeenCalledWith(
-      expect.stringContaining("/api/v1/mcp/check-output"),
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          "X-License-Token": "AXON-test-pro-token-abcdef",
-        }),
-      }),
-    );
-  });
+describe("retired licence token: never sent", () => {
+  it.each([
+    ["AXONFLOW_LICENSE_TOKEN is set", { env: ENV_TOKEN, cfg: undefined }],
+    ["pluginConfig.licenseToken is set", { env: undefined, cfg: CFG_TOKEN }],
+    ["both are set", { env: ENV_TOKEN, cfg: CFG_TOKEN }],
+  ])("sends no X-License-Token header when %s", async (_label, { env, cfg }) => {
+    if (env !== undefined) process.env.AXONFLOW_LICENSE_TOKEN = env;
+    const pluginConfig: Record<string, unknown> = { ...SELF_HOSTED };
+    if (cfg !== undefined) pluginConfig["licenseToken"] = cfg;
 
-  it("includes X-License-Token on auditToolCall when configured", async () => {
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, {}));
-    await makeProClient().auditToolCall("test_tool", { x: 1 });
-    expect(mockFetch).toHaveBeenCalledWith(
-      expect.stringContaining("/api/v1/audit/tool-call"),
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          "X-License-Token": "AXON-test-pro-token-abcdef",
-        }),
-      }),
-    );
-  });
+    await exerciseEveryGovernedPath(clientFromConfig(pluginConfig));
 
-  it("includes X-License-Token on auditLLMCall when configured", async () => {
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, {}));
-    await makeProClient().auditLLMCall(
-      "anthropic",
-      "claude-haiku-4-5",
-      "q",
-      "r",
-      { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-      150,
-    );
-    expect(mockFetch).toHaveBeenCalledWith(
-      expect.stringContaining("/api/v1/audit/tool-call"),
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          "X-License-Token": "AXON-test-pro-token-abcdef",
-        }),
-      }),
-    );
-  });
-
-  it("includes X-License-Token on searchAuditEvents when configured", async () => {
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, { entries: [], total: 0 }));
-    await makeProClient().searchAuditEvents();
-    expect(mockFetch).toHaveBeenCalledWith(
-      expect.stringContaining("/api/v1/audit/search"),
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          "X-License-Token": "AXON-test-pro-token-abcdef",
-        }),
-      }),
-    );
-  });
-
-  it("includes X-License-Token on createOverride / revokeOverride / listOverrides", async () => {
-    const client = makeProClient();
-    mockFetch.mockResolvedValueOnce(jsonResponse(201, { id: "ov_1" }));
-    await client.createOverride({
-      policyId: "p",
-      policyType: "static",
-      overrideReason: "test",
-    });
-
-    mockFetch.mockResolvedValueOnce(jsonResponse(204, {}));
-    await client.revokeOverride("ov_1");
-
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, { overrides: [], count: 0 }));
-    await client.listOverrides();
-
-    for (const call of mockFetch.mock.calls) {
-      expect(call[1]?.headers).toEqual(
-        expect.objectContaining({ "X-License-Token": "AXON-test-pro-token-abcdef" }),
-      );
+    expect(mockFetch.mock.calls.length).toBeGreaterThanOrEqual(8);
+    const lowered = sentHeaderNames().map((n) => n.toLowerCase());
+    expect(lowered).not.toContain("x-license-token");
+    // The token value must not reach the wire under any other header name.
+    for (const value of sentHeaderValues()) {
+      expect(value).not.toContain(ENV_TOKEN);
+      expect(value).not.toContain(CFG_TOKEN);
     }
-  });
-
-  it("includes X-License-Token on explainDecision when configured", async () => {
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, { decision_id: "d" }));
-    await makeProClient().explainDecision("d-1");
-    expect(mockFetch).toHaveBeenCalledWith(
-      expect.stringContaining("/api/v1/decisions/d-1/explain"),
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          "X-License-Token": "AXON-test-pro-token-abcdef",
-        }),
-      }),
-    );
-  });
-
-  it("does NOT include X-License-Token on free-tier client", async () => {
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, { allowed: true }));
-    await makeFreeClient().mcpCheckInput("openclaw.web_fetch", "{}");
-    const headers = mockFetch.mock.calls[0]?.[1]?.headers as Record<string, string>;
-    expect(headers["X-License-Token"]).toBeUndefined();
-  });
-
-  it("treats whitespace-only licenseToken as unset", async () => {
-    const client = new AxonFlowClient({
-      endpoint: "http://localhost:8080",
-      clientId: "c",
-      clientSecret: "s",
-      licenseToken: "   ",
-      mode: "self-hosted",
-    });
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, { allowed: true }));
-    await client.mcpCheckInput("t", "{}");
-    const headers = mockFetch.mock.calls[0]?.[1]?.headers as Record<string, string>;
-    expect(headers["X-License-Token"]).toBeUndefined();
-  });
-
-  it("trims whitespace around a valid licenseToken before forwarding", async () => {
-    const client = new AxonFlowClient({
-      endpoint: "http://localhost:8080",
-      clientId: "c",
-      clientSecret: "s",
-      licenseToken: "  AXON-padded-token  ",
-      mode: "self-hosted",
-    });
-    mockFetch.mockResolvedValueOnce(jsonResponse(200, { allowed: true }));
-    await client.mcpCheckInput("t", "{}");
-    const headers = mockFetch.mock.calls[0]?.[1]?.headers as Record<string, string>;
-    expect(headers["X-License-Token"]).toBe("AXON-padded-token");
   });
 });
 
-describe("resolveConfig license-token resolution", () => {
-  it("reads from process.env.AXONFLOW_LICENSE_TOKEN when set", () => {
-    process.env.AXONFLOW_LICENSE_TOKEN = "AXON-from-env";
-    const cfg = resolveConfig({ endpoint: "http://localhost:8080" });
-    expect(cfg.licenseToken).toBe("AXON-from-env");
-  });
-
-  it("falls back to pluginConfig.licenseToken when env unset", () => {
-    delete process.env.AXONFLOW_LICENSE_TOKEN;
-    const cfg = resolveConfig({
-      endpoint: "http://localhost:8080",
-      licenseToken: "AXON-from-config",
-    });
-    expect(cfg.licenseToken).toBe("AXON-from-config");
-  });
-
-  it("env wins over pluginConfig (consistent with other AxonFlow surfaces)", () => {
-    process.env.AXONFLOW_LICENSE_TOKEN = "AXON-from-env-wins";
-    const cfg = resolveConfig({
-      endpoint: "http://localhost:8080",
-      licenseToken: "AXON-config-loses",
-    });
-    expect(cfg.licenseToken).toBe("AXON-from-env-wins");
-  });
-
-  it("returns undefined when neither source is set", () => {
-    delete process.env.AXONFLOW_LICENSE_TOKEN;
-    const cfg = resolveConfig({ endpoint: "http://localhost:8080" });
-    expect(cfg.licenseToken).toBeUndefined();
-  });
-
-  it("treats empty / whitespace env value as unset", () => {
-    process.env.AXONFLOW_LICENSE_TOKEN = "   ";
-    const cfg = resolveConfig({
-      endpoint: "http://localhost:8080",
-      licenseToken: "AXON-config-fallback",
-    });
-    // Whitespace env is treated as unset → config value wins.
-    expect(cfg.licenseToken).toBe("AXON-config-fallback");
-  });
-
-  it("treats non-string config value as unset", () => {
-    delete process.env.AXONFLOW_LICENSE_TOKEN;
-    const cfg = resolveConfig({
-      endpoint: "http://localhost:8080",
-      licenseToken: 12345 as unknown as string,
-    });
-    expect(cfg.licenseToken).toBeUndefined();
+describe("retired licence token: config still loads", () => {
+  it("resolveConfig accepts a config that still names licenseToken", () => {
+    process.env.AXONFLOW_LICENSE_TOKEN = ENV_TOKEN;
+    const cfg = resolveConfig({ ...SELF_HOSTED, licenseToken: CFG_TOKEN });
+    expect(cfg.endpoint).toBe("http://localhost:8080");
+    expect(cfg.clientId).toBe("test-client");
+    expect(cfg.mode).toBe("self-hosted");
+    // Nothing on the resolved config carries the token forward.
+    expect(JSON.stringify(cfg)).not.toContain(ENV_TOKEN);
+    expect(JSON.stringify(cfg)).not.toContain(CFG_TOKEN);
   });
 });

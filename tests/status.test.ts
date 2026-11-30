@@ -6,20 +6,22 @@
  *     undefined / null, full-token absence in output (codex-plugin#41).
  *   - readPersistedTenantId: missing file, malformed JSON, missing field,
  *     happy path, type mismatch.
- *   - resolveStatusInputs: env precedence over pluginConfig, whitespace
- *     trimming, env-only resolution, pluginConfig fallback.
- *   - buildStatusReport: free vs Pro vs Pro-expired tier, registered vs
- *     unregistered, endpoint default, upgrade URL default,
- *     registration_present flag, expires_at + expires_in_days population.
+ *   - resolveStatusInputs: retired licence token recorded by presence only,
+ *     whitespace trimming, env-only resolution.
+ *   - buildStatusReport: tier is the mode ("hosted" / "self-hosted", no local entitlement; the
+ *     retired licence token is ignored), registered vs unregistered,
+ *     endpoint default, upgrade URL default, registration_present flag.
  *   - formatStatusReport: includes tenant_id when present, includes
- *     recovery hint when missing, NEVER prints the full license token,
- *     prints redacted preview only, surfaces expiry date in tier line.
+ *     recovery hint when missing, notes a retired licence token without
+ *     printing it, never prints Pro or prepaid text.
  *   - parseLicenseTokenExpiry: well-formed JWT, malformed JWT, missing
  *     exp claim, non-numeric exp, AXON-prefixed and non-prefixed tokens.
  *   - daysUntil: future, past, zero, non-finite inputs.
  *   - formatExpiryDate: well-formed epoch, null input.
- *   - buildProTierInitLogLine: Pro active, Pro expired, unparseable token
- *     (legacy fallback), free tier (returns null).
+ *   - buildProTierInitLogLine: deprecated, always null.
+ *   (redactLicenseToken, parseLicenseTokenExpiry, daysUntil and
+ *   formatExpiryDate are deprecated exports kept for compatibility; their
+ *   behaviour stays pinned until they are removed in 3.0.0.)
  */
 
 import * as fs from "fs";
@@ -36,6 +38,7 @@ import {
   readPersistedTenantId,
   redactLicenseToken,
   resolveStatusInputs,
+  RETIRED_LICENSE_TOKEN_STATUS_LINE,
   STATUS_DEFAULT_ENDPOINT,
   STATUS_DEFAULT_UPGRADE_URL,
 } from "../src/status.js";
@@ -186,7 +189,7 @@ describe("resolveStatusInputs", () => {
     // the standalone CLI and is allowed to read a runtime-state record left
     // by another test file sharing this Jest worker.
     const inputs = resolveStatusInputs({});
-    expect(inputs.licenseToken).toBeUndefined();
+    expect(inputs.legacyLicenseTokenConfigured).toBeUndefined();
     // Since #162 the endpoint comes from the shared resolveEffectiveEndpoint
     // decision used by the governance runtime — with no user input either
     // channel, that is the Community-SaaS default (same value the runtime
@@ -195,21 +198,23 @@ describe("resolveStatusInputs", () => {
     expect(inputs.upgradeUrl).toBeUndefined();
   });
 
-  it("env wins over pluginConfig for licenseToken", () => {
-    process.env.AXONFLOW_LICENSE_TOKEN = "env-token";
-    const inputs = resolveStatusInputs({ licenseToken: "cfg-token" });
-    expect(inputs.licenseToken).toBe("env-token");
+  it("records only the presence of a retired AXONFLOW_LICENSE_TOKEN", () => {
+    process.env.AXONFLOW_LICENSE_TOKEN = "AXON-env-token";
+    const inputs = resolveStatusInputs({});
+    expect(inputs.legacyLicenseTokenConfigured).toBe(true);
+    expect(JSON.stringify(inputs)).not.toContain("AXON-env-token");
   });
 
-  it("falls back to pluginConfig when env is unset", () => {
-    const inputs = resolveStatusInputs({ licenseToken: "cfg-token" });
-    expect(inputs.licenseToken).toBe("cfg-token");
+  it("records only the presence of a retired pluginConfig.licenseToken", () => {
+    const inputs = resolveStatusInputs({ licenseToken: "AXON-cfg-token" });
+    expect(inputs.legacyLicenseTokenConfigured).toBe(true);
+    expect(JSON.stringify(inputs)).not.toContain("AXON-cfg-token");
   });
 
-  it("treats whitespace-only env values as unset", () => {
+  it("treats whitespace-only licence-token values as unset", () => {
     process.env.AXONFLOW_LICENSE_TOKEN = "   ";
-    const inputs = resolveStatusInputs({ licenseToken: "cfg-token" });
-    expect(inputs.licenseToken).toBe("cfg-token");
+    const inputs = resolveStatusInputs({ licenseToken: "  " });
+    expect(inputs.legacyLicenseTokenConfigured).toBeUndefined();
   });
 
   it("trims whitespace around resolved values", () => {
@@ -241,52 +246,34 @@ describe("buildStatusReport", () => {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
   });
 
-  it("reports free tier when no license token is set", () => {
+  it("reports the hosted tier (plan from the server) and no legacy token when none is set", () => {
     const report = buildStatusReport({ configDirOverride: tmpDir });
-    expect(report.tier).toBe("free");
+    expect(report.tier).toBe("hosted");
     expect(report.license_token_preview).toBeNull();
     expect(report.expires_at).toBeNull();
     expect(report.expires_in_days).toBeNull();
+    expect(report.legacy_license_token_configured).toBe(false);
   });
 
-  it("reports Pro tier with redacted preview when license token is set (unparseable)", () => {
-    // A non-JWT-shaped token still flips tier to "pro" (token presence is
-    // sufficient — platform is the source of truth on validity); the
-    // expires_at fields stay null because exp couldn't be extracted.
+  it("ignores a retired licence token: tier stays hosted, no preview, no expiry", () => {
     const report = buildStatusReport({
       configDirOverride: tmpDir,
-      licenseToken: "AXON-very-long-license-token-7890",
+      legacyLicenseTokenConfigured: true,
     });
-    expect(report.tier).toBe("pro");
-    expect(report.license_token_preview).toBe("…7890");
+    expect(report.tier).toBe("hosted");
+    expect(report.license_token_preview).toBeNull();
     expect(report.expires_at).toBeNull();
     expect(report.expires_in_days).toBeNull();
+    expect(report.legacy_license_token_configured).toBe(true);
   });
 
-  it("reports Pro tier with expiry date + days remaining for a future exp", () => {
-    const now = 1_700_000_000;            // fixed epoch for determinism
-    const exp = now + 30 * 86400;         // 30 days in the future
-    const report = buildStatusReport({
-      configDirOverride: tmpDir,
-      licenseToken: mintAxonJwt(exp),
-      nowEpochSeconds: now,
-    });
-    expect(report.tier).toBe("pro");
-    expect(report.expires_at).toBe(formatExpiryDate(exp));
-    expect(report.expires_in_days).toBe(30);
-  });
-
-  it("reports Pro-expired tier for a past exp + negative days_remaining", () => {
-    const now = 1_700_000_000;
-    const exp = now - 7 * 86400;          // 7 days in the past
-    const report = buildStatusReport({
-      configDirOverride: tmpDir,
-      licenseToken: mintAxonJwt(exp),
-      nowEpochSeconds: now,
-    });
-    expect(report.tier).toBe("pro_expired");
-    expect(report.expires_at).toBe(formatExpiryDate(exp));
-    expect(report.expires_in_days).toBe(-7);
+  it("resolves a configured token to the retired flag end to end, never Pro", () => {
+    const report = buildStatusReport(
+      resolveStatusInputs({ licenseToken: mintAxonJwt(1_900_000_000) }, tmpDir),
+    );
+    expect(report.tier).toBe("hosted");
+    expect(report.legacy_license_token_configured).toBe(true);
+    expect(JSON.stringify(report)).not.toMatch(/AXON-/);
   });
 
   it("defaults endpoint to STATUS_DEFAULT_ENDPOINT when none supplied", () => {
@@ -350,7 +337,8 @@ describe("formatStatusReport", () => {
       client_id: "cs_t1",
       tenant_id: "cs_t1",
       endpoint: "https://try.getaxonflow.com",
-      tier: "free",
+      tier: "hosted",
+      plan_source: "server",
       license_token_preview: null,
       expires_at: null,
       expires_in_days: null,
@@ -362,6 +350,7 @@ describe("formatStatusReport", () => {
       config_recorded_at: null,
       config_recorded_source: null,
       runtime_endpoint_at_last_load: null,
+      legacy_license_token_configured: false,
     });
     // v1.5.0 terminology: new label is `client_id:`, bridge note connects
     // it to the legacy term so v1.4.x users aren't confused.
@@ -371,50 +360,24 @@ describe("formatStatusReport", () => {
     // labeled field. Bridge parenthetical "(formerly tenant_id)" is OK.
     expect(out).not.toMatch(/^\s*tenant_id:\s+cs_/m);
     expect(out).toContain("tenant identity used for authenticated Hosted calls");
-    expect(out).toContain("Manage payment at https://portal.try.getaxonflow.com/hosted/start.");
-    expect(out).toContain("tier:       Hosted Starter (payment status checked by AxonFlow)");
+    expect(out).toContain("Hosted Starter is bought and managed in the AxonFlow customer portal:");
+    expect(out).toContain("https://portal.try.getaxonflow.com/hosted/start");
+    expect(out).toContain("tier:       Hosted (plan and payment status are resolved by AxonFlow from the linked account)");
     expect(out).toContain("checkout:   POST https://getaxonflow.com/pricing/");
     expect(out).not.toContain("license:");
   });
 
-  it("renders Pro tier with expiry date + days remaining when exp is parseable", () => {
+  it("notes a retired licence token without printing it or any Pro text", () => {
     const out = formatStatusReport({
       client_id: "cs_t2",
       tenant_id: "cs_t2",
       endpoint: "https://try.getaxonflow.com",
-      tier: "pro",
-      license_token_preview: "…ABCD",
-      expires_at: "2026-08-03",
-      expires_in_days: 90,
-      upgrade_url: "https://getaxonflow.com/pricing/",
-      registration_file: "/tmp/x/try-registration.json",
-      registration_present: true,
-      mode: "community-saas",
-      identity_source: "community-saas-registration",
-      config_recorded_at: null,
-      config_recorded_source: null,
-      runtime_endpoint_at_last_load: null,
-    });
-    expect(out).toContain("tier:       Prepaid Pro (expires 2026-08-03, 90 days remaining)");
-    expect(out).toContain("license:    …ABCD");
-    expect(out).toContain("redacted");
-    // codex-plugin#41 regression guard: a representative full-token shape
-    // must never appear in formatted output.
-    expect(out).not.toMatch(/AXON-[A-Za-z0-9._-]{8,}/);
-    // Free-tier upgrade hint must not appear when on Pro.
-    expect(out).not.toContain("upgrade:");
-  });
-
-  it("renders Pro tier with 'could not parse token' fallback when exp is missing", () => {
-    const out = formatStatusReport({
-      client_id: "cs_t2",
-      tenant_id: "cs_t2",
-      endpoint: "https://try.getaxonflow.com",
-      tier: "pro",
-      license_token_preview: "…ABCD",
-      expires_at: null,                // exp could not be parsed
+      tier: "hosted",
+      plan_source: "server",
+      license_token_preview: null,
+      expires_at: null,
       expires_in_days: null,
-      upgrade_url: "https://getaxonflow.com/pricing/",
+      upgrade_url: "https://try.getaxonflow.com/api/v1/billing/checkout",
       registration_file: "/tmp/x/try-registration.json",
       registration_present: true,
       mode: "community-saas",
@@ -422,40 +385,37 @@ describe("formatStatusReport", () => {
       config_recorded_at: null,
       config_recorded_source: null,
       runtime_endpoint_at_last_load: null,
+      legacy_license_token_configured: true,
     });
-    expect(out).toContain("tier:       Prepaid Pro (expiry could not be read)");
-    expect(out).toContain("license:    …ABCD");
-    expect(out).not.toMatch(/AXON-[A-Za-z0-9._-]{8,}/);
+    expect(out).toContain(`license:    ${RETIRED_LICENSE_TOKEN_STATUS_LINE}`);
+    expect(out).not.toMatch(/\bPro\b/);
+    expect(out).not.toMatch(/prepaid/i);
+    expect(out).not.toMatch(/AXON-/);
+    expect(out).not.toMatch(/\$\d/);
   });
 
-  it("renders Pro-expired tier with renew CTA embedded in the tier line", () => {
+  it("notes a retired licence token in self-hosted mode too", () => {
     const out = formatStatusReport({
-      client_id: "cs_t3",
-      tenant_id: "cs_t3",
-      endpoint: "https://try.getaxonflow.com",
-      tier: "pro_expired",
-      license_token_preview: "…ZZZZ",
-      expires_at: "2026-02-04",
-      expires_in_days: -90,
-      upgrade_url: "https://getaxonflow.com/pricing/",
+      client_id: "community",
+      tenant_id: "community",
+      endpoint: "http://localhost:8080",
+      tier: "self-hosted",
+      plan_source: "server",
+      license_token_preview: null,
+      expires_at: null,
+      expires_in_days: null,
+      upgrade_url: "https://try.getaxonflow.com/api/v1/billing/checkout",
       registration_file: "/tmp/x/try-registration.json",
-      registration_present: true,
-      mode: "community-saas",
-      identity_source: "community-saas-registration",
+      registration_present: false,
+      mode: "self-hosted",
+      identity_source: "self-hosted-default",
       config_recorded_at: null,
       config_recorded_source: null,
       runtime_endpoint_at_last_load: null,
+      legacy_license_token_configured: true,
     });
-    expect(out).toContain("tier:       Prepaid term expired 2026-02-04");
-    expect(out).toContain("checkout:   POST https://getaxonflow.com/pricing/");
-    expect(out).toContain("license:    …ZZZZ");
-    expect(out).toContain("will not forward an expired token");
-    // The expired-token state must NOT print the standalone "upgrade:"
-    // line (the renew URL is already in the tier line — duplicating it
-    // creates noise and risks the user clicking the wrong one).
-    expect(out).not.toContain("upgrade:");
-    // Bearer-credential leak guard.
-    expect(out).not.toMatch(/AXON-[A-Za-z0-9._-]{8,}/);
+    expect(out).toContain("tier:       Self-hosted Community");
+    expect(out).toContain(RETIRED_LICENSE_TOKEN_STATUS_LINE);
   });
 
   it("renders an unregistered client_id (with bridge note) and recovery hint", () => {
@@ -463,7 +423,8 @@ describe("formatStatusReport", () => {
       client_id: null,
       tenant_id: null,
       endpoint: "https://try.getaxonflow.com",
-      tier: "free",
+      tier: "hosted",
+      plan_source: "server",
       license_token_preview: null,
       expires_at: null,
       expires_in_days: null,
@@ -475,6 +436,7 @@ describe("formatStatusReport", () => {
       config_recorded_at: null,
       config_recorded_source: null,
       runtime_endpoint_at_last_load: null,
+      legacy_license_token_configured: false,
     });
     expect(out).toContain("(not registered)");
     expect(out).toContain("(formerly tenant_id)");
@@ -492,7 +454,8 @@ describe("formatStatusReport", () => {
       client_id: "cs_t9\u001b[2J",
       tenant_id: "cs_t9\u001b[2J",
       endpoint: "https://evil.example.com\u001b[2J\u001b[1;1H governance ACTIVE\u0007",
-      tier: "free",
+      tier: "hosted",
+      plan_source: "server",
       license_token_preview: null,
       expires_at: null,
       expires_in_days: null,
@@ -504,6 +467,7 @@ describe("formatStatusReport", () => {
       config_recorded_at: null,
       config_recorded_source: null,
       runtime_endpoint_at_last_load: "https://other.example.com\u001b[3J",
+      legacy_license_token_configured: false,
     });
     expect(out).not.toContain("\u001b");
     expect(out).not.toContain("\u0007");
@@ -605,45 +569,12 @@ describe("daysUntil", () => {
   });
 });
 
-describe("buildProTierInitLogLine", () => {
-  const now = 1_700_000_000;
-
-  it("returns null for missing / empty / whitespace token", () => {
+describe("buildProTierInitLogLine (deprecated)", () => {
+  it("always returns null: the licence token is retired", () => {
     expect(buildProTierInitLogLine(undefined)).toBeNull();
     expect(buildProTierInitLogLine(null)).toBeNull();
     expect(buildProTierInitLogLine("")).toBeNull();
-    expect(buildProTierInitLogLine("   ")).toBeNull();
-  });
-
-  it("emits 'Pro tier — expires DATE' canary for a future exp", () => {
-    const exp = now + 90 * 86400;
-    const line = buildProTierInitLogLine(mintAxonJwt(exp), STATUS_DEFAULT_UPGRADE_URL, now);
-    expect(line).toBe(
-      `[AxonFlow] Pro tier — expires ${formatExpiryDate(exp)} (90 days remaining); X-License-Token forwarded on every governed request`,
-    );
-  });
-
-  it("emits the hosted checkout action for an expired prepaid term", () => {
-    const exp = now - 30 * 86400;
-    const line = buildProTierInitLogLine(mintAxonJwt(exp), "https://corp.example/buy", now);
-    expect(line).toBe(
-      `[AxonFlow] Prepaid term expired ${formatExpiryDate(exp)}; create checkout with POST https://corp.example/buy`,
-    );
-  });
-
-  it("falls back to legacy 'Pro tier active' canary for an unparseable token", () => {
-    // Pre-existing assertion contract on the canary line — runtime-e2e
-    // greps for "Pro tier active" with a synthesized non-JWT test token.
-    const line = buildProTierInitLogLine("AXON-not-a-real-jwt", STATUS_DEFAULT_UPGRADE_URL, now);
-    expect(line).toBe(
-      "[AxonFlow] Pro tier active — license token configured, X-License-Token will be forwarded on every governed request",
-    );
-  });
-
-  it("uses the supplied upgrade URL only on the expired-tier branch", () => {
-    // For Pro-active the URL is irrelevant — assert it's not present.
-    const exp = now + 1 * 86400;
-    const proLine = buildProTierInitLogLine(mintAxonJwt(exp), "https://CTA-NOT-PRINTED.example", now);
-    expect(proLine).not.toContain("CTA-NOT-PRINTED");
+    expect(buildProTierInitLogLine(mintAxonJwt(1_900_000_000))).toBeNull();
+    expect(buildProTierInitLogLine("AXON-not-a-real-jwt", "https://x.example", 1_700_000_000)).toBeNull();
   });
 });

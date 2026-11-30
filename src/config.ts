@@ -32,28 +32,6 @@ export interface AxonFlowPluginConfig {
   clientSecret: string;
 
   /**
-   * Plugin-claim license token (W4 paid Pro v1 tier, ADR-049).
-   *
-   * AXON-prefixed Ed25519-signed JWT issued by axonflow-billing on a
-   * successful Stripe checkout. When present, the plugin forwards it on
-   * every governed HTTP request via the `X-License-Token` header so the
-   * agent's PluginClaimMiddleware can validate it and enrich the request
-   * context with Pro-tier entitlements (retention, quotas, capabilities).
-   *
-   * Resolution order (matches the W4 launch spec):
-   *   1. the `AXONFLOW_LICENSE_TOKEN` environment variable
-   *   2. pluginConfig.licenseToken
-   *   3. unset → free tier (no header sent)
-   *
-   * Empty / whitespace values are treated as unset. The plugin does NOT
-   * validate the token client-side — validation is the agent middleware's
-   * job. A malformed token sent here will be rejected with 401 by the
-   * platform on the first governed request, and the existing onError
-   * fail-closed/open path applies.
-   */
-  licenseToken?: string;
-
-  /**
    * Per-user authorization token forwarded on every governed request via
    * X-User-Token (axonflow-enterprise#2945, epic #2919).
    *
@@ -117,6 +95,14 @@ export interface AxonFlowPluginConfig {
    * surfaces these through the host logger at plugin init.
    */
   userTokenWarnings?: string[];
+
+  /**
+   * True when the retired plugin-claim licence token is still configured
+   * (`AXONFLOW_LICENSE_TOKEN` or `pluginConfig.licenseToken`). The value
+   * itself is never read into the config or sent; index.ts logs once that
+   * it is ignored.
+   */
+  legacyLicenseTokenConfigured?: boolean;
 
   /**
    * Per-user identity forwarded on every request via X-User-Email.
@@ -244,17 +230,18 @@ export function resolveConfig(
   const clientId = target.clientId;
   const clientSecret = mode === "self-hosted" ? rawClientSecret : "";
 
-  // License token resolution — env wins over pluginConfig per ADR-049 + the
-  // W4 spec, matching how every other AxonFlow surface resolves credentials
-  // (env > config > unset). Tolerates "AXON-" prefix or any other shape;
-  // validation lives server-side in the agent's PluginClaimMiddleware.
-  const envToken = typeof process.env["AXONFLOW_LICENSE_TOKEN"] === "string"
-    ? (process.env["AXONFLOW_LICENSE_TOKEN"] as string).trim()
-    : "";
-  const cfgToken = typeof safe["licenseToken"] === "string"
-    ? (safe["licenseToken"] as string).trim()
-    : "";
-  const licenseToken = envToken || cfgToken || undefined;
+  // The plugin-claim licence token is retired. `AXONFLOW_LICENSE_TOKEN` and
+  // `pluginConfig.licenseToken` are deliberately NOT read: the paid Hosted
+  // plan is resolved from the linked account, and no request carries a
+  // licence token. `licenseToken` stays in the manifest's configSchema only
+  // so an existing config that still names it passes OpenClaw's strict
+  // schema validation; legacyLicenseTokenConfigured lets index.ts say once
+  // that the value is ignored.
+  const legacyLicenseTokenConfigured =
+    (typeof process.env["AXONFLOW_LICENSE_TOKEN"] === "string"
+      && (process.env["AXONFLOW_LICENSE_TOKEN"] as string).trim() !== "")
+    || (typeof safe["licenseToken"] === "string"
+      && (safe["licenseToken"] as string).trim() !== "");
 
   // Per-user token resolution (#2945) — pluginConfig > env > 0600 file,
   // with malformed-candidate fall-through. See src/user-token.ts for the
@@ -278,8 +265,8 @@ export function resolveConfig(
     clientId,
     clientSecret,
     mode,
-    licenseToken,
     pepAudience,
+    ...(legacyLicenseTokenConfigured ? { legacyLicenseTokenConfigured: true } : {}),
     userToken: userTokenResolution.token,
     userTokenSource: userTokenResolution.source,
     userTokenWarnings: userTokenResolution.warnings.length > 0

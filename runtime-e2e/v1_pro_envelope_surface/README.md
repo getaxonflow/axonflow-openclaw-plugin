@@ -1,7 +1,7 @@
-# Runtime E2E — V1 Plugin Pro envelope surface (OpenClaw)
+# Runtime E2E — upgrade-envelope surface (OpenClaw)
 
 Verifies that the OpenClaw plugin's compiled `dist/upgrade-prompt.js`
-module surfaces the V1 Plugin Pro structured upgrade envelope and honours
+module surfaces the structured upgrade envelope and honours
 the back-off deadline carried in the response.
 
 ## What this test exercises
@@ -16,7 +16,7 @@ earlier. Per HARD RULE #0
 
 ## Why drive the helper directly
 
-The agent emits the V1 Plugin Pro 429 envelope on
+The agent emits the 429 upgrade envelope on
 `/api/v1/audit/tool-call` (and other apiAuthMiddleware-routed paths).
 The plugin's `mcpCheckInput` / `mcpCheckOutput` calls
 `/api/v1/mcp/check-input` (and `-output`) which authenticates separately
@@ -50,8 +50,8 @@ fires.
    credentials → `apiAuthMiddleware` fires `writeRateLimitError` and
    the response body is the V1 envelope. Capture it.
 4. Assert the wire envelope shape: `limit_type=daily_quota`,
-   `tier=Free`, locked wording phrase `Pro raises this to 2,000/day`,
-   canonical buy URL, three locked response headers
+   `tier=Free`, the 11.6.0 wording phrase `Hosted Starter replaces the daily limit with a monthly allowance`,
+   buy URL `https://getaxonflow.com/pricing/` (the plugin logs its own limit line, never this wording, and `[AxonFlow] Upgrade: <url> (Hosted Starter)`, with no Pro text), three locked response headers
    (`X-Axonflow-Tier-Limit`, `X-Axonflow-Upgrade-URL`, `Retry-After`).
 5. Spawn a Node driver (`driver.cjs`) that requires the compiled
    `dist/upgrade-prompt.js`, reads the captured wire body + headers,
