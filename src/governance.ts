@@ -8,7 +8,7 @@
 import type { MCPCheckInputResponse } from "./axonflow-client.js";
 import type { ClientRef } from "./client-ref.js";
 import type { AxonFlowPluginConfig } from "./config.js";
-import { shouldGovernTool } from "./config.js";
+import { POLICY_CHECK_FAILURE_DEFAULT, shouldGovernTool } from "./config.js";
 import { noteUngovernedFailOpen } from "./fail-open-notice.js";
 import {
   recordToolCallEvaluated,
@@ -113,20 +113,22 @@ const AUTH_ERROR_PATTERN = new RegExp(
  * 2. Only when no status is exposed — thrown errors from third-party fetch
  *    wrappers and legacy code — fall back to regex-matching the message with
  *    word-boundary anchors.
- * 3. Everything else is a network/transient error — fail-open.
+ * 3. Everything else is a network/transient error: the check did not
+ *    happen, and the caller asks for approval (or, for a tool the operator
+ *    listed in `failOpenTools`, lets it run with the warning).
  *
  * WHY THE STATUS SHORT-CIRCUITS BOTH WAYS (#167 R3). `AxonFlowHttpError`
  * carries the platform's own reason in its message. A transient 5xx whose
  * body happens to mention authentication — an ALB answering
  * `502 {"error":"upstream authentication service unavailable"}` is the
  * canonical case — would otherwise fall through to the message regex, be
- * classified as an auth error, skip the fail-open branch, and hard-block
- * every governed tool call under the default `onError: "block"`, telling the
- * operator to fix credentials that are fine. Server-controlled text must not
- * steer the fail-open/fail-closed decision when the status already answers it.
+ * classified as an auth error and hard-block every governed tool call under
+ * the default `onError: "block"`, telling the operator to fix credentials
+ * that are fine. Server-controlled text must not steer that decision when the
+ * status already answers it.
  *
- * Used by the fail-open / fail-closed decision in the before_tool_call
- * hook handler.
+ * Used by the before_tool_call hook handler to choose between the auth path
+ * (`onError`) and the no-decision path (approval, or `failOpenTools`).
  */
 export function isAxonFlowAuthError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -215,7 +217,11 @@ function highRiskApproval(
   };
 }
 
-function highRiskApprovalWithoutDecision(
+/**
+ * The approval request used when there is no policy decision to act on: the
+ * check failed, so a person decides. Denied when nobody answers in time.
+ */
+function approvalWithoutDecision(
   toolName: string,
 ): NonNullable<BeforeToolCallResult["requireApproval"]> {
   return {
@@ -236,6 +242,14 @@ function highRiskApprovalWithoutDecision(
  * 3. If blocked by policy: return { block: true, blockReason }
  * 4. If tool is in highRiskTools AND allowed: return { requireApproval }
  * 5. Otherwise: allow through
+ *
+ * When the check itself fails there is no decision:
+ * - payment required / Hosted allowance reached: block
+ * - any non-auth failure (unreachable, timeout, 5xx, malformed answer):
+ *   requireApproval, unless the operator listed the tool in `failOpenTools`
+ *   (then it runs ungoverned, with the one-time warning). `highRiskTools`
+ *   wins over `failOpenTools`.
+ * - auth failure (401 / 403): `onError` decides, block by default
  */
 export function createBeforeToolCallHandler(
   clientRef: ClientRef,
@@ -297,13 +311,12 @@ export function createBeforeToolCallHandler(
         };
       }
 
-      // Issue #1545 Direction 3: classify the error to decide fail-open vs
-      // fail-closed. Network errors (timeout, DNS failure, connection
-      // refused, 5xx) always fail OPEN regardless of config.onError —
-      // transient infrastructure issues should never block legitimate dev
-      // workflows. Auth errors (401/403) respect config.onError, defaulting
-      // to fail-closed because they indicate a misconfiguration the
-      // operator can and should fix.
+      // Classify the failure. Auth errors (401/403) respect config.onError,
+      // defaulting to block, because they indicate a misconfiguration the
+      // operator can and should fix. Everything else (timeout, DNS failure,
+      // connection refused, 5xx, a malformed or oversize answer) means the
+      // check did not happen, and config.onError has no say in it: the call
+      // needs approval unless the operator named the tool in failOpenTools.
       // The endpoint is read off the CLIENT, not off `config`: in
       // community-saas mode registerAxonFlowGovernance swaps in a client
       // built on the endpoint the register response named, so `config`
@@ -316,17 +329,25 @@ export function createBeforeToolCallHandler(
 
       const isAuthError = isAxonFlowAuthError(err);
       if (!isAuthError) {
-        // #167: the fail-open POLICY above is unchanged; the silence is what
-        // changes. Announce once per process that governed calls are running
-        // without policy evaluation, so a session cannot go ungoverned
-        // without the user being told.
+        // No decision exists. highRiskTools is checked first, so it wins over
+        // failOpenTools.
         if (config.highRiskTools?.includes(event.toolName)) {
           recordToolCallApprovalRequired();
-          return { requireApproval: highRiskApprovalWithoutDecision(event.toolName) };
+          return { requireApproval: approvalWithoutDecision(event.toolName) };
         }
+        const operatorAllowsUngoverned =
+          config.failOpenTools?.includes(event.toolName) === true;
+        if (!operatorAllowsUngoverned && POLICY_CHECK_FAILURE_DEFAULT === "approval") {
+          recordToolCallApprovalRequired();
+          return { requireApproval: approvalWithoutDecision(event.toolName) };
+        }
+        // The operator named this tool in failOpenTools: it runs without a
+        // policy decision. Announce once per process that this is happening
+        // (#167), so a session cannot go ungoverned without the user being
+        // told.
         noteUngovernedFailOpen(failedEndpoint, err);
         recordToolCallAllowed();
-        return undefined; // Fail-open: transient network issue
+        return undefined;
       }
 
       // Auth error — respect config.onError (which defaults to "block").
@@ -341,7 +362,7 @@ export function createBeforeToolCallHandler(
         // unchanged; only the silence is.
         if (config.highRiskTools?.includes(event.toolName)) {
           recordToolCallApprovalRequired();
-          return { requireApproval: highRiskApprovalWithoutDecision(event.toolName) };
+          return { requireApproval: approvalWithoutDecision(event.toolName) };
         }
         if (!carriesOwnAuthNotice(err)) {
           noteUngovernedFailOpen(failedEndpoint, err);

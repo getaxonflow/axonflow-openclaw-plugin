@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-01
+
+### Changed
+
+- **A governed tool whose policy check fails now requires approval instead of running.** When `before_tool_call` cannot get a decision for a non-auth reason (the endpoint is unreachable, the request times out, the answer is 5xx, malformed or too large), the tool call is held for native OpenClaw approval, denied after 60 seconds without an answer. Before, a tool outside `highRiskTools` ran ungoverned with a one-time warning. `onError` still decides auth and configuration errors (401 / 403) only, and `message_sending` is unchanged.
+- **New setting `failOpenTools`** (default `[]`): exact names of tools that may run without a policy decision while the check is failing. This is how to keep the earlier behavior for the tools you choose, for example `failOpenTools: [read_file, list_directory]`. There is no wildcard: `"*"` and patterns are ignored and reported at startup. A tool that is also in `highRiskTools` still requires approval. The first ungoverned call prints the one-time warning, and startup logs which tools the list names.
+- **The request deadline covers the response body.** `requestTimeoutMs` now bounds the whole exchange: the request, the status line and reading the body to the end. Before, the timer stopped when the headers arrived, so a peer that sent headers and then stalled could hold a governance call open. The same applies to the Hosted registration and account-recovery requests and to the platform-version probe.
+- **Response bodies are limited to 4 MiB.** A larger body is refused while it streams and the transfer is cancelled.
+- An error status (for example 401) whose body cannot be read is still reported as that status, with an empty body, no later than the deadline.
+
+### Added
+
+- `fetchBuffered`, `BufferedResponse`, `MAX_RESPONSE_BODY_BYTES` and `AxonFlowResponseTooLargeError` (`src/bounded-fetch.ts`): the one request helper every network call in the plugin now goes through.
+- `POLICY_CHECK_FAILURE_DEFAULT` in `src/config.ts`: the single constant that holds the default described above.
+
+### Validation
+
+- `tests/bounded-fetch.test.ts` runs a real HTTP server on a loopback port: headers followed by a stalled body, an endless stream under and over the size limit, an oversize `Content-Length`, truncated JSON, and an error status with a stalled body. Each case asserts the outcome and that the call ends by the deadline, and that the server sees the connection dropped.
+- `tests/policy-check-failure-wire.test.ts` drives `before_tool_call` through the real client against connection refused, a timeout, invalid JSON and HTTP 500: approval by default under both `onError` values, allowed with the warning for a tool in `failOpenTools`, approval for a high-risk tool that is also in `failOpenTools`.
+- `tests/governance.test.ts` adds the same four failures as a unit matrix, including that a fresh unlinked Hosted install still blocks before any check.
+
 ## [2.11.0] - 2026-12-01
 
 ### Changed

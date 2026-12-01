@@ -17,6 +17,12 @@ import {
   buildPepHandshakes,
   type PepHandshakes,
 } from "./pep-handshake.js";
+import {
+  AxonFlowResponseTooLargeError,
+  BufferedResponse,
+  MAX_RESPONSE_BODY_BYTES,
+  fetchBuffered,
+} from "./bounded-fetch.js";
 import { stripControlCharacters } from "./sanitize-text.js";
 import { VERSION } from "./version.js";
 
@@ -164,48 +170,31 @@ export function redactErrorBody(body: unknown, depth = 0): unknown {
   return out;
 }
 
+export { AxonFlowResponseTooLargeError, BufferedResponse, MAX_RESPONSE_BODY_BYTES };
+
 /**
- * Read a non-2xx response body into the `responseBody` shape
+ * Turn an already-read non-2xx body into the `responseBody` shape
  * `AxonFlowHttpError` carries, tolerating every wire form a deployment can
  * answer with: JSON object, JSON scalar/array, plain text from an ALB /
  * nginx / WAF, or nothing at all.
  *
- * Never throws and never rejects — an unreadable body degrades to `{}`, which
- * renders as the bare status line. Callers must not read the body again.
+ * Synchronous and never throws: the body was read, inside the request
+ * deadline, by `requestBuffered`. An unparseable body degrades to its text,
+ * and an empty one to `{}`, which renders as the bare status line.
  */
-async function readErrorBody(
-  response: Response,
-  timeoutMs: number,
-): Promise<Record<string, unknown>> {
-  if (typeof response.text !== "function") return {};
-  let text: string;
+function readErrorBody(response: BufferedResponse): Record<string, unknown> {
+  let parsed: unknown;
   try {
-    // `fetchWithTimeout` clears its abort timer once the RESPONSE resolves,
-    // so the body read that follows is unbounded. On the governance hot path
-    // a peer that returns 401 headers and then stalls the body would hang
-    // `before_tool_call` forever — wedging every governed tool call in the
-    // session, the exact outcome the fail-open policy exists to prevent.
-    // Bound it independently and abandon the body rather than wait.
-    text = await Promise.race([
-      response.text(),
-      new Promise<string>((resolve) => {
-        setTimeout(() => resolve(""), Math.max(1, timeoutMs)).unref?.();
-      }),
-    ]);
+    parsed = response.parsedJson();
   } catch {
-    return {};
+    const trimmed = response.bodyText.trim();
+    return trimmed === "" ? {} : { error: trimmed };
   }
-  const trimmed = typeof text === "string" ? text.trim() : "";
-  if (trimmed === "") return {};
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Not JSON — fall through and surface the raw text as the reason.
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
   }
-  return { error: trimmed };
+  const trimmed = response.bodyText.trim();
+  return trimmed === "" ? {} : { error: trimmed };
 }
 
 /**
@@ -541,7 +530,7 @@ export class AxonFlowClient {
   // config reload) starts fresh.
   //
   // 2026-05-20 follow-up hardening: 401 detection is centralized in
-  // fetchWithTimeout so EVERY fetch site (~19 endpoints — search, explain,
+  // requestBuffered so EVERY fetch site (~19 endpoints — search, explain,
   // overrides, health, listRecentDecisions, callMCPTool, etc.) flips the
   // flag, not just the four high-volume entry points that short-circuit
   // on the NEXT call. mcpCheckInput / mcpCheckOutput also detect 401
@@ -636,7 +625,7 @@ export class AxonFlowClient {
   private handleEnvelope(
     status: number,
     body: unknown,
-    response: Response,
+    response: BufferedResponse,
   ): V1RateLimitEnvelope | null {
     // Three envelope-bearing paths today: 429 (apiAuthMiddleware
     // daily-quota), 403 (REST graduated cap / paid-plan-only), and HTTP 200
@@ -672,7 +661,7 @@ export class AxonFlowClient {
    * Test-only / introspection helper; production callers do NOT need to
    * branch on this — the four governed/audit entry points consult the
    * private `authFailed` flag directly and short-circuit BEFORE issuing
-   * the network call. Detection is centralized in `fetchWithTimeout` so
+   * the network call. Detection is centralized in `requestBuffered` so
    * EVERY caller (~19 fetch sites) participates in flag-flipping, even
    * if only the four high-volume entry points short-circuit on the next
    * call.
@@ -765,12 +754,12 @@ export class AxonFlowClient {
   private async createHostedCheckout(): Promise<string> {
     if (this.checkoutPromise) return this.checkoutPromise;
     this.checkoutPromise = (async () => {
-      const response = await this.fetchWithTimeout(`${this.endpoint}/api/v1/billing/checkout`, {
+      const response = await this.requestBuffered(`${this.endpoint}/api/v1/billing/checkout`, {
         method: "POST",
         headers: this.baseHeaders(),
         body: "{}",
       });
-      const body = await readErrorBody(response, this.requestTimeoutMs);
+      const body = readErrorBody(response);
       const checkoutUrl = typeof body["checkout_url"] === "string" ? body["checkout_url"] : "";
       if (!response.ok || !checkoutUrl) {
         throw new AxonFlowHttpError(response.status, response.statusText, body, "checkout creation");
@@ -801,38 +790,33 @@ export class AxonFlowClient {
     throw new AxonFlowPaymentRequiredError(checkoutUrl, body, context);
   }
 
-  private async fetchWithTimeout(
+  /**
+   * The one place this client talks to the network.
+   *
+   * It owns the whole exchange: the request, the status hook, reading the
+   * body to the end under a size limit, and handing back a
+   * `BufferedResponse`. The abort deadline is armed before the request and
+   * is cleared only in the `finally` that follows the body read, so
+   * `requestTimeoutMs` bounds the complete operation: a peer that sends
+   * headers and then stalls, or streams without end, is cut off at the
+   * deadline and its body is cancelled. Callers never read a body
+   * themselves.
+   */
+  private async requestBuffered(
     url: string,
     init?: RequestInit,
-  ): Promise<Response> {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.requestTimeoutMs);
-
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        ...init,
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timeoutId);
-    }
-    // Issue #2275 follow-up — centralize 401 detection at the single fetch
-    // chokepoint so the breaker engages regardless of which entry point
-    // is responsible for the network call. Pre-fix, only four of ~19
-    // fetch sites checked status === 401 — bad creds caused 401 storms
-    // on every other endpoint (search, explain, overrides, health,
-    // listRecentDecisions, etc.) just at lower volume than the audit
-    // endpoint. With this centralized hook, every call site benefits.
-    //
-    // Idempotent: markAuthFailed() guards its own warn emit via the
-    // authWarningEmitted flag, so concurrent 401s from sibling methods
-    // all land in the same single warn even though we don't gate
-    // markAuthFailed() itself behind !this.authFailed here.
-    if (response.status === 401) {
-      this.markAuthFailed();
-    }
-    return response;
+  ): Promise<BufferedResponse> {
+    return fetchBuffered(fetch, url, init, {
+      timeoutMs: this.requestTimeoutMs,
+      // Issue #2275 follow-up — centralize 401 detection at the single fetch
+      // chokepoint so the breaker engages regardless of which entry point
+      // is responsible for the network call. It runs on the status line,
+      // before the body is read. Idempotent: markAuthFailed() guards its own
+      // warn emit via the authWarningEmitted flag.
+      onStatus: (status) => {
+        if (status === 401) this.markAuthFailed();
+      },
+    });
   }
 
   async mcpCheckInput(
@@ -857,7 +841,7 @@ export class AxonFlowClient {
       );
     }
     const url = `${this.endpoint}/api/v1/mcp/check-input`;
-    const response = await this.fetchWithTimeout(url, {
+    const response = await this.requestBuffered(url, {
       method: "POST",
       headers: this.baseHeaders(this.pepHandshakes?.request, eventId),
       body: JSON.stringify({
@@ -870,7 +854,7 @@ export class AxonFlowClient {
     // Issue #2275 follow-up — detect 401 BEFORE response.json() so a
     // non-JSON 401 body (text/plain "Unauthorized" from ALB / nginx /
     // WAF / API Gateway infra layers) doesn't throw SyntaxError and
-    // propagate past the breaker. fetchWithTimeout already flipped
+    // propagate past the breaker. requestBuffered already flipped
     // the authFailed flag for any 401; we just need to surface the
     // typed error in the same shape the JSON-body path would have.
     //
@@ -882,16 +866,16 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(
         401,
         response.statusText,
-        await readErrorBody(response, this.requestTimeoutMs),
+        readErrorBody(response),
         "check-input",
       );
     }
 
     if (response.status === 402) {
-      return this.throwHostedPaymentRequired(await readErrorBody(response, this.requestTimeoutMs), "check-input");
+      return this.throwHostedPaymentRequired(readErrorBody(response), "check-input");
     }
     if (response.status === 429) {
-      const body = await readErrorBody(response, this.requestTimeoutMs);
+      const body = readErrorBody(response);
       const tierLimit = response.headers?.get?.("X-Axonflow-Tier-Limit") ?? undefined;
       if (body["error"] === "hosted_monthly_limit_reached" || tierLimit === "monthly_governed_events") {
         throw new AxonFlowHttpError(429, response.statusText, body, "check-input", tierLimit);
@@ -902,7 +886,7 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(429, response.statusText, body, "check-input", tierLimit);
     }
 
-    const data = (await response.json()) as Record<string, unknown>;
+    const data = (response.parsedJson()) as Record<string, unknown>;
 
     // Upgrade-envelope detection runs BEFORE the policy-block
     // branch — an envelope-bearing 403 (graduated cap, paid-plan-only feature)
@@ -932,9 +916,9 @@ export class AxonFlowClient {
     if (!response.ok) {
       // 401 already handled above (pre-json branch). Any other non-2xx
       // status is treated as transient: since #167 the classifier decides
-      // on the numeric status alone, so these ALWAYS fail open in
-      // before_tool_call regardless of config.onError, and emit the
-      // one-shot ungoverned notice. config.onError governs 401/403 only.
+      // on the numeric status alone, so in before_tool_call these take the
+      // no-decision path (approval, or failOpenTools) regardless of
+      // config.onError. config.onError governs 401/403 only.
       throw new AxonFlowHttpError(
         response.status,
         response.statusText,
@@ -977,7 +961,7 @@ export class AxonFlowClient {
       );
     }
     const url = `${this.endpoint}/api/v1/mcp/check-output`;
-    const response = await this.fetchWithTimeout(url, {
+    const response = await this.requestBuffered(url, {
       method: "POST",
       headers: this.baseHeaders(this.pepHandshakes?.response, eventId),
       body: JSON.stringify({
@@ -995,16 +979,16 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(
         401,
         response.statusText,
-        await readErrorBody(response, this.requestTimeoutMs),
+        readErrorBody(response),
         "check-output",
       );
     }
 
     if (response.status === 402) {
-      return this.throwHostedPaymentRequired(await readErrorBody(response, this.requestTimeoutMs), "check-output");
+      return this.throwHostedPaymentRequired(readErrorBody(response), "check-output");
     }
     if (response.status === 429) {
-      const body = await readErrorBody(response, this.requestTimeoutMs);
+      const body = readErrorBody(response);
       const tierLimit = response.headers?.get?.("X-Axonflow-Tier-Limit") ?? undefined;
       if (body["error"] === "hosted_monthly_limit_reached" || tierLimit === "monthly_governed_events") {
         throw new AxonFlowHttpError(429, response.statusText, body, "check-output", tierLimit);
@@ -1015,7 +999,7 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(429, response.statusText, body, "check-output", tierLimit);
     }
 
-    const data = (await response.json()) as Record<string, unknown>;
+    const data = (response.parsedJson()) as Record<string, unknown>;
 
     // Upgrade-envelope detection — see mcpCheckInput for rationale.
     // An output limit cannot authorize unscanned outbound content.
@@ -1040,9 +1024,9 @@ export class AxonFlowClient {
     if (!response.ok) {
       // 401 already handled above (pre-json branch). Any other non-2xx
       // status is treated as transient: since #167 the classifier decides
-      // on the numeric status alone, so these ALWAYS fail open in
-      // before_tool_call regardless of config.onError, and emit the
-      // one-shot ungoverned notice. config.onError governs 401/403 only.
+      // on the numeric status alone, so in before_tool_call these take the
+      // no-decision path (approval, or failOpenTools) regardless of
+      // config.onError. config.onError governs 401/403 only.
       throw new AxonFlowHttpError(
         response.status,
         response.statusText,
@@ -1086,10 +1070,10 @@ export class AxonFlowClient {
     const url = `${this.endpoint}/api/v1/audit/tool-call`;
     try {
       // Issue #2275 follow-up — the centralized 401 detection in
-      // fetchWithTimeout flips the authFailed flag for us; no need for
+      // requestBuffered flips the authFailed flag for us; no need for
       // an explicit per-call response.status check here. Response value
       // is intentionally discarded (fire-and-forget audit semantics).
-      await this.fetchWithTimeout(url, {
+      await this.requestBuffered(url, {
         method: "POST",
         headers: this.baseHeaders(),
         body: JSON.stringify({
@@ -1139,8 +1123,8 @@ export class AxonFlowClient {
     const url = `${this.endpoint}/api/v1/audit/tool-call`;
     try {
       // Issue #2275 follow-up — centralized 401 detection in
-      // fetchWithTimeout handles the breaker flip. See auditToolCall.
-      await this.fetchWithTimeout(url, {
+      // requestBuffered handles the breaker flip. See auditToolCall.
+      await this.requestBuffered(url, {
         method: "POST",
         headers: this.baseHeaders(),
         body: JSON.stringify({
@@ -1181,7 +1165,7 @@ export class AxonFlowClient {
     };
 
     try {
-      const response = await this.fetchWithTimeout(url, {
+      const response = await this.requestBuffered(url, {
         method: "POST",
         headers: this.baseHeaders(),
         body: JSON.stringify(body),
@@ -1189,7 +1173,7 @@ export class AxonFlowClient {
       if (!response.ok) {
         return { entries: [], total: 0, error: `HTTP ${response.status}` };
       }
-      return (await response.json()) as { entries: unknown[]; total: number };
+      return (response.parsedJson()) as { entries: unknown[]; total: number };
     } catch (e) {
       return { entries: [], total: 0, error: e instanceof Error ? e.message : "Unknown error" };
     }
@@ -1197,7 +1181,7 @@ export class AxonFlowClient {
 
   async healthCheck(): Promise<boolean> {
     try {
-      const response = await this.fetchWithTimeout(`${this.endpoint}/health`);
+      const response = await this.requestBuffered(`${this.endpoint}/health`);
       return response.ok;
     } catch {
       return false;
@@ -1227,9 +1211,9 @@ export class AxonFlowClient {
     recommendedPluginVersion: Record<string, string>;
   } | null> {
     try {
-      const response = await this.fetchWithTimeout(`${this.endpoint}/health`);
+      const response = await this.requestBuffered(`${this.endpoint}/health`);
       if (!response.ok) return null;
-      const body = (await response.json()) as Record<string, unknown>;
+      const body = (response.parsedJson()) as Record<string, unknown>;
       const compat = body["plugin_compatibility"] as Record<string, unknown> | undefined;
       if (!compat || typeof compat !== "object") return null;
       const min = compat["min_plugin_version"];
@@ -1264,14 +1248,14 @@ export class AxonFlowClient {
     const url = `${this.endpoint}/api/v1/decisions/${encoded}/explain`;
 
     try {
-      const response = await this.fetchWithTimeout(url, {
+      const response = await this.requestBuffered(url, {
         method: "GET",
         headers: this.baseHeaders(),
       });
       if (!response.ok) {
         return null;
       }
-      return (await response.json()) as DecisionExplanation;
+      return (response.parsedJson()) as DecisionExplanation;
     } catch {
       return null;
     }
@@ -1302,7 +1286,7 @@ export class AxonFlowClient {
     if (opts.toolSignature) body.tool_signature = opts.toolSignature;
     if (opts.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
 
-    const response = await this.fetchWithTimeout(url, {
+    const response = await this.requestBuffered(url, {
       method: "POST",
       headers: this.baseHeaders(),
       body: JSON.stringify(body),
@@ -1311,18 +1295,18 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(
         response.status,
         response.statusText,
-        await readErrorBody(response, this.requestTimeoutMs),
+        readErrorBody(response),
         "create override",
       );
     }
-    return (await response.json()) as CreateOverrideResult;
+    return (response.parsedJson()) as CreateOverrideResult;
   }
 
   /** Revoke a previously-created override. */
   async revokeOverride(overrideId: string): Promise<void> {
     if (!overrideId) throw new Error("overrideId is required");
     const url = `${this.endpoint}/api/v1/overrides/${encodeURIComponent(overrideId)}`;
-    const response = await this.fetchWithTimeout(url, {
+    const response = await this.requestBuffered(url, {
       method: "DELETE",
       headers: this.baseHeaders(),
     });
@@ -1330,7 +1314,7 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(
         response.status,
         response.statusText,
-        await readErrorBody(response, this.requestTimeoutMs),
+        readErrorBody(response),
         "revoke override",
       );
     }
@@ -1347,14 +1331,14 @@ export class AxonFlowClient {
     const qs = params.toString();
     const url = `${this.endpoint}/api/v1/overrides${qs ? "?" + qs : ""}`;
 
-    const response = await this.fetchWithTimeout(url, {
+    const response = await this.requestBuffered(url, {
       method: "GET",
       headers: this.baseHeaders(),
     });
     if (!response.ok) {
       return { overrides: [], count: 0 };
     }
-    return (await response.json()) as {
+    return (response.parsedJson()) as {
       overrides: Array<Record<string, unknown>>;
       count: number;
     };
@@ -1396,7 +1380,7 @@ export class AxonFlowClient {
       ...(options?.requestType && { request_type: options.requestType }),
     };
 
-    const response = await this.fetchWithTimeout(url, {
+    const response = await this.requestBuffered(url, {
       method: "POST",
       headers: this.baseHeaders(),
       body: JSON.stringify(body),
@@ -1405,11 +1389,11 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(
         response.status,
         response.statusText,
-        await readErrorBody(response, this.requestTimeoutMs),
+        readErrorBody(response),
         "audit search",
       );
     }
-    const data = (await response.json()) as {
+    const data = (response.parsedJson()) as {
       entries: unknown[] | null;
       total: number;
     };
@@ -1440,7 +1424,7 @@ export class AxonFlowClient {
     const qs = params.toString();
     const url = `${this.endpoint}/api/v1/overrides${qs ? "?" + qs : ""}`;
 
-    const response = await this.fetchWithTimeout(url, {
+    const response = await this.requestBuffered(url, {
       method: "GET",
       headers: this.baseHeaders(),
     });
@@ -1448,11 +1432,11 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(
         response.status,
         response.statusText,
-        await readErrorBody(response, this.requestTimeoutMs),
+        readErrorBody(response),
         "list overrides",
       );
     }
-    return (await response.json()) as {
+    return (response.parsedJson()) as {
       overrides: Array<Record<string, unknown>>;
       count: number;
     };
@@ -1482,7 +1466,7 @@ export class AxonFlowClient {
     const encoded = encodeURIComponent(decisionId);
     const url = `${this.endpoint}/api/v1/decisions/${encoded}/explain`;
 
-    const response = await this.fetchWithTimeout(url, {
+    const response = await this.requestBuffered(url, {
       method: "GET",
       headers: this.baseHeaders(),
     });
@@ -1493,11 +1477,11 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(
         response.status,
         response.statusText,
-        await readErrorBody(response, this.requestTimeoutMs),
+        readErrorBody(response),
         "explain decision",
       );
     }
-    const explanation = (await response.json()) as DecisionExplanation;
+    const explanation = (response.parsedJson()) as DecisionExplanation;
     return { kind: "ok", explanation };
   }
 
@@ -1540,7 +1524,7 @@ export class AxonFlowClient {
     const qs = params.toString();
     const url = `${this.endpoint}/api/v1/decisions${qs ? "?" + qs : ""}`;
 
-    const response = await this.fetchWithTimeout(url, {
+    const response = await this.requestBuffered(url, {
       method: "GET",
       headers: this.baseHeaders(),
     });
@@ -1550,7 +1534,7 @@ export class AxonFlowClient {
       // throttle file + surfaces the upgrade wording (gated by once-per-day).
       let body: unknown = null;
       try {
-        body = await response.json();
+        body = response.parsedJson();
       } catch {
         body = null;
       }
@@ -1572,11 +1556,11 @@ export class AxonFlowClient {
       throw new AxonFlowHttpError(
         response.status,
         response.statusText,
-        await readErrorBody(response, this.requestTimeoutMs),
+        readErrorBody(response),
         "list recent decisions",
       );
     }
-    const data = (await response.json()) as { decisions?: Array<Record<string, unknown>> };
+    const data = (response.parsedJson()) as { decisions?: Array<Record<string, unknown>> };
     return {
       kind: "ok",
       decisions: Array.isArray(data.decisions) ? data.decisions : [],
@@ -1624,7 +1608,7 @@ export class AxonFlowClient {
 
     const url = `${this.endpoint}/api/v1/mcp-server`;
     // Step 1: initialize the MCP session.
-    const initResp = await this.fetchWithTimeout(url, {
+    const initResp = await this.requestBuffered(url, {
       method: "POST",
       headers: this.baseHeaders(),
       body: JSON.stringify({
@@ -1637,14 +1621,14 @@ export class AxonFlowClient {
         },
       }),
     });
-    const sessionId = initResp.headers.get("mcp-session-id");
+    const sessionId = initResp.headers?.get("mcp-session-id") ?? null;
     if (!sessionId) {
       // initialize didn't return a session — probably an envelope-bearing
       // 4xx (auth path is gated) or a protocol-level error. Detect
       // envelope first so the operator still sees the upgrade prompt.
       let initBody: unknown = null;
       try {
-        initBody = await initResp.json();
+        initBody = initResp.parsedJson();
       } catch {
         /* non-JSON; leave body null */
       }
@@ -1660,7 +1644,7 @@ export class AxonFlowClient {
     }
 
     // Step 2: call the tool.
-    const callResp = await this.fetchWithTimeout(url, {
+    const callResp = await this.requestBuffered(url, {
       method: "POST",
       headers: { ...this.baseHeaders(), "mcp-session-id": sessionId },
       body: JSON.stringify({
@@ -1672,7 +1656,7 @@ export class AxonFlowClient {
     });
     let data: unknown;
     try {
-      data = await callResp.json();
+      data = callResp.parsedJson();
     } catch {
       return {
         kind: "error",

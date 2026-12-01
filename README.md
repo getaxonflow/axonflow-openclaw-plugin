@@ -369,7 +369,7 @@ We recommend the npm-spec form as our primary install path. npm is our source-of
 To pin a specific version (recommended in production / CI):
 
 ```bash
-openclaw plugins install @axonflow/openclaw@2.11.0
+openclaw plugins install @axonflow/openclaw@2.12.0
 ```
 
 The `clawhub:@axonflow/openclaw` form is also supported and pulls from the [ClawHub](https://clawhub.ai/plugins/%40axonflow%2Fopenclaw) mirror, which we publish to alongside [npm](https://www.npmjs.com/package/@axonflow/openclaw) on each release.
@@ -455,33 +455,48 @@ See [Configure](#configure) below for the full pluginConfig schema (`highRiskToo
 | `governedTools` | No | `[]` (all) | Tools to govern. Empty = all tools. |
 | `excludedTools` | No | `[]` | Tools to exclude from governance. Takes precedence over `governedTools`. |
 | `defaultOperation` | No | `"execute"` | Operation type for `check_input` (`"execute"` or `"query"`) |
-| `onError` | No | `"block"` | Governs behavior on **auth/config errors only** (401/403). `"block"` denies the tool call with a message telling the operator to fix configuration; `"allow"` lets the call through ungoverned. Does not apply to network/transient errors — see Fail behavior below. |
+| `onError` | No | `"block"` | Governs behavior on **auth/config errors only** (401/403), and on any failed check in `message_sending`. `"block"` denies the tool call with a message telling the operator to fix configuration; `"allow"` lets the call through ungoverned. It does not decide what a tool call does when the policy check fails for another reason — see `failOpenTools` and Fail behavior below. |
+| `failOpenTools` | No | `[]` | Exact tool names that may run **without a policy decision** while the policy check is failing for a non-auth reason. Empty by default: such a call requires native OpenClaw approval. No wildcard. `highRiskTools` wins. |
 | `requestTimeoutMs` | No | `8000` | Timeout for policy checks, output scans, audit writes, and health checks |
 
 ### Fail behavior
 
-The plugin classifies errors from the AxonFlow client into two buckets and applies different rules per hook.
+The plugin sorts a failed call to AxonFlow into three kinds and applies a rule per hook.
 
-| Hook | Transient network error (timeout, DNS, connection refused, 5xx) | Auth/config error (401 / 403) | Payment required (402) |
-|---|---|---|
-| `before_tool_call` | Tools listed in `highRiskTools` require native OpenClaw approval. Other governed tools proceed regardless of `onError`, with a one-time warning. | Respects `onError`. The default blocks; with `"allow"`, tools in `highRiskTools` still require approval. | **Always blocks** and surfaces the Portal or available Checkout URL. |
-| `message_sending` | Respects `onError`. The default cancels the message. | Same as network error. | **Always cancels**, regardless of `onError`. |
-| `after_tool_call`, `llm_input`, `llm_output` (audit) | Always silently caught. Governance was already enforced on the pre-execution hook. | Always silently caught. |
+| Hook | Policy check failed for a non-auth reason (timeout, DNS, connection refused, 5xx, malformed or oversize answer) | Auth/config error (401 / 403) | Payment required (402) |
+|---|---|---|---|
+| `before_tool_call` | **Requires native OpenClaw approval.** No tool runs on a check that did not happen. `onError` has no say. Only a tool listed in `failOpenTools` runs, ungoverned, with a one-time warning; a tool in `highRiskTools` requires approval even if it is also in `failOpenTools`. | Respects `onError`. The default blocks; with `"allow"`, tools in `highRiskTools` still require approval. | **Always blocks** and surfaces the Portal or available Checkout URL. |
+| `message_sending` | Respects `onError`. The default cancels the message. | Same as the non-auth case. | **Always cancels**, regardless of `onError`. |
+| `after_tool_call`, `llm_input`, `llm_output` (audit) | Always silently caught. Governance was already enforced on the pre-execution hook. | Always silently caught. | Always silently caught. |
 
-The `before_tool_call` network fail-open is not silent. The first time a governed tool call proceeds without approval because the governance check failed for a non-auth reason — the endpoint was unreachable, timed out, or answered 5xx — the plugin emits one warning on the same channel as the auth-failure notice (`console.warn`, so it lands in the OpenClaw plugin log and in the terminal running the session), naming the endpoint, the underlying error, and the fact that the call ran with no policy evaluated. Tools in `highRiskTools` require native approval instead:
+The approval request reads `AxonFlow policy check unavailable; independent approval is required before execution.` It is denied if nobody answers within 60 seconds. A fresh Hosted install that has not been linked yet blocks governed tool calls before any check is made, whatever these settings say.
+
+**`failOpenTools` is the only way a governed tool runs without a decision during an outage.** It takes exact tool names (there is no wildcard; `"*"` and patterns are ignored and reported at startup) and is empty by default:
+
+```yaml
+plugins:
+  @axonflow/openclaw:
+    failOpenTools: [read_file, list_directory]   # these run ungoverned while the check is failing
+    highRiskTools: [exec, web_fetch]             # these always require approval
+```
+
+A call that does run ungoverned is not silent. The first time a governed tool call proceeds without a policy decision, the plugin emits one warning (`console.warn`, so it lands in the OpenClaw plugin log and in the terminal running the session), naming the endpoint, the underlying error, and the fact that the call ran with no policy evaluated:
 
 ```
 [AxonFlow] Governance check against http://localhost:8080 failed (fetch failed). This tool
 call ran UNGOVERNED — no policy was evaluated, nothing was blocked, and no decision was
-recorded. Tool calls continue to run ungoverned until the endpoint answers again; restore
-it to resume enforcement. Shown once per process.
+recorded. Tool calls your configuration lets through (failOpenTools, or onError: allow)
+continue to run ungoverned until the governance check succeeds again; restore the endpoint
+(or fix the credentials it rejected) to resume enforcement. Shown once per process.
 ```
 
-It appears once per process rather than once per tool call, mirroring the auth-failure notice, so a long outage does not flood the transcript.
+It appears once per process rather than once per tool call, mirroring the auth-failure notice, so a long outage does not flood the transcript. At startup the plugin also logs which tools `failOpenTools` names.
 
 Auth errors take the `onError` path above. With the default `onError: "block"`, governed calls are blocked; a 401 also trips the client's one-time authentication warning. With `onError: "allow"`, a 403 on a tool outside `highRiskTools` proceeds ungoverned and emits the one-time warning; a 401 uses the client's authentication warning. Tools in `highRiskTools` require native approval even in this path.
 
-If you need tool-execution itself to fail-closed during an AxonFlow outage (for example on a production infrastructure agent), pair the plugin with an OpenClaw-side health check or a front-door liveness gate — the plugin alone will not achieve that for `before_tool_call`.
+Every request to AxonFlow has one deadline, `requestTimeoutMs`, that covers the whole exchange including reading the response body, and a response body larger than 4 MiB is refused. A peer that sends headers and then stalls counts as a timeout.
+
+Before 2.12.0, a governed tool outside `highRiskTools` ran ungoverned (with the warning) when the policy check failed for a non-auth reason. To keep that for specific tools, list them in `failOpenTools`.
 
 ---
 

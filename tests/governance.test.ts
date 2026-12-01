@@ -6,7 +6,9 @@ import {
 import type { MCPCheckInputResponse } from "../src/axonflow-client.js";
 import { createAfterToolCallHandler } from "../src/audit.js";
 import { resolveConfig, shouldGovernTool } from "../src/config.js";
-import { AxonFlowClient } from "../src/axonflow-client.js";
+import { AxonFlowClient, AxonFlowHttpError } from "../src/axonflow-client.js";
+import type { ClientRef } from "../src/client-ref.js";
+import { resetFailOpenNoticeForTests } from "../src/fail-open-notice.js";
 import type { AxonFlowPluginConfig } from "../src/config.js";
 
 // ---------------------------------------------------------------------------
@@ -474,31 +476,95 @@ describe("createBeforeToolCallHandler", () => {
     );
   });
 
-  it("ALWAYS fails open on network error even when onError=block (#1545)", async () => {
-    // Issue #1545 Direction 3: network errors always fail-open regardless
-    // of config.onError. Only auth errors respect the config.
-    const client = mockClient({});
-    (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(new Error("ECONNREFUSED"));
-    const handler = createBeforeToolCallHandler({ current: client }, baseConfig());
+  // 2.12.0: a failed policy check is not a decision. The four ways a check
+  // can fail without being an auth error, each against the three tool
+  // classes. `onError` is varied to show it has no say here.
+  const NO_DECISION_FAILURES: Array<[string, () => unknown]> = [
+    ["connection refused", () => Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } })],
+    ["timeout", () => Object.assign(new Error("This operation was aborted"), { name: "AbortError" })],
+    ["invalid JSON", () => new SyntaxError("Unexpected token 'u', \"{\"allowed\": tru\" is not valid JSON")],
+    ["HTTP 500", () => new AxonFlowHttpError(500, "Internal Server Error", { error: "boom" }, "check-input")],
+  ];
 
-    const result = await handler({ toolName: "web_fetch", params: {} });
+  describe.each(NO_DECISION_FAILURES)("policy check fails: %s", (_label, makeError) => {
+    it.each(["block", "allow"] as const)(
+      "a governed tool requires approval by default (onError=%s)",
+      async (onError) => {
+        const client = mockClient({});
+        (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(makeError());
+        const handler = createBeforeToolCallHandler({ current: client }, baseConfig({ onError }));
 
-    // Network errors never block — even with the default onError=block.
-    expect(result).toBeUndefined();
+        const result = await handler({ toolName: "web_fetch", params: {} });
+
+        expect(result?.block).toBeUndefined();
+        expect(result?.requireApproval).toMatchObject({
+          timeoutBehavior: "deny",
+          severity: "critical",
+          description: expect.stringContaining("policy check unavailable"),
+        });
+      },
+    );
+
+    it("a tool in failOpenTools is allowed, with the one-time warning", async () => {
+      resetFailOpenNoticeForTests();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const client = mockClient({});
+        (client.mcpCheckInput as jest.Mock).mockRejectedValue(makeError());
+        const handler = createBeforeToolCallHandler(
+          { current: client },
+          baseConfig({ failOpenTools: ["web_fetch"] }),
+        );
+
+        expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+        expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0]?.[0])).toContain("UNGOVERNED");
+      } finally {
+        warn.mockRestore();
+        resetFailOpenNoticeForTests();
+      }
+    });
+
+    it("a high-risk tool requires approval even when it is also in failOpenTools", async () => {
+      const client = mockClient({});
+      (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(makeError());
+      const handler = createBeforeToolCallHandler(
+        { current: client },
+        baseConfig({ highRiskTools: ["web_fetch"], failOpenTools: ["web_fetch"] }),
+      );
+
+      const result = await handler({ toolName: "web_fetch", params: {} });
+      expect(result?.requireApproval?.timeoutBehavior).toBe("deny");
+    });
+
+    it("a fresh unlinked Hosted install still blocks, before any check", async () => {
+      const client = mockClient({});
+      (client.mcpCheckInput as jest.Mock).mockRejectedValue(makeError());
+      const handler = createBeforeToolCallHandler(
+        { current: client, hostedLinkRequired: true } as unknown as ClientRef,
+        baseConfig({ failOpenTools: ["web_fetch"], onError: "allow" }),
+      );
+
+      const result = await handler({ toolName: "web_fetch", params: {} });
+      expect(result?.block).toBe(true);
+      expect(result?.blockReason).toContain("Link this client");
+      expect(client.mcpCheckInput).not.toHaveBeenCalled();
+    });
   });
 
-  it("allows on network error when onError=allow", async () => {
+  it("an excluded tool is not checked and not held", async () => {
     const client = mockClient({});
-    (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(new Error("timeout"));
-    const config = baseConfig({ onError: "allow" as const });
-    const handler = createBeforeToolCallHandler({ current: client }, config);
-
-    const result = await handler({ toolName: "web_fetch", params: {} });
-
-    expect(result).toBeUndefined();
+    (client.mcpCheckInput as jest.Mock).mockRejectedValue(new Error("ECONNREFUSED"));
+    const handler = createBeforeToolCallHandler(
+      { current: client },
+      baseConfig({ excludedTools: ["web_fetch"] }),
+    );
+    expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(client.mcpCheckInput).not.toHaveBeenCalled();
   });
 
-  it("keeps high-risk approval on a network failure despite policy fail-open", async () => {
+  it("keeps high-risk approval on a network failure", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(new Error("ECONNREFUSED"));
     const config = baseConfig({ highRiskTools: ["payments_refund"], onError: "block" });

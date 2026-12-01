@@ -99,14 +99,16 @@ describe("legacy limit envelopes cannot bypass governance", () => {
     }
   }
 
-  it("keeps an ordinary unstructured 429 transient for tool calls", async () => {
+  it("treats an ordinary unstructured 429 as a failed check: approval, not a block and not an allow", async () => {
     const fetchMock = jest.fn().mockResolvedValue(
       new Response(JSON.stringify({ error: "temporary capacity limit" }), { status: 429 }),
     );
     globalThis.fetch = fetchMock as typeof fetch;
     const tool = createBeforeToolCallHandler({ current: new AxonFlowClient(baseConfig) }, baseConfig);
 
-    expect(await tool({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    const result = await tool({ toolName: "web_fetch", params: {} });
+    expect(result?.block).toBeUndefined();
+    expect(result?.requireApproval?.timeoutBehavior).toBe("deny");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

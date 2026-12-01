@@ -197,6 +197,22 @@ export function registerAxonFlowGovernance(api: {
   for (const warning of config.userTokenWarnings ?? []) {
     (api.logger.warn ?? api.logger.error)(warning);
   }
+  // failOpenTools takes exact tool names. Say once which entries were
+  // dropped, so a wildcard is not mistaken for an accepted entry, and say
+  // once which tools the operator has allowed to run ungoverned.
+  if ((config.failOpenToolsIgnored ?? []).length > 0) {
+    (api.logger.warn ?? api.logger.error)(
+      `[AxonFlow] failOpenTools: ignored ${(config.failOpenToolsIgnored ?? []).length} entry(ies) ` +
+        "that are not exact tool names (there is no wildcard). Those tools require approval " +
+        "when the policy check fails.",
+    );
+  }
+  if ((config.failOpenTools ?? []).length > 0) {
+    (api.logger.warn ?? api.logger.error)(
+      `[AxonFlow] failOpenTools is set: ${(config.failOpenTools ?? []).join(", ")} will run ` +
+        "UNGOVERNED while the policy check is failing for a non-auth reason.",
+    );
+  }
   if (config.userToken) {
     const sourceLabel =
       config.userTokenSource === "env"
@@ -311,7 +327,10 @@ export function registerAxonFlowGovernance(api: {
     } else {
       const behavior = clientRef.hostedLinkRequired
         ? "stay blocked until the client is linked"
-        : config.onError === "allow" ? "fail-open (allow through)" : "fail-closed (block)";
+        : "require native approval for governed tool calls until it answers" +
+          ((config.failOpenTools ?? []).length > 0
+            ? ` (except the ${(config.failOpenTools ?? []).length} tool(s) in failOpenTools, which run ungoverned)`
+            : "");
       const msg = `AxonFlow health check failed: ${config.endpoint} is unreachable. Governance hooks will ${behavior}`;
       if (api.logger.warn) {
         api.logger.warn(msg);

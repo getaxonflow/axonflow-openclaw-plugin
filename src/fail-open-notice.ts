@@ -1,12 +1,13 @@
 /**
- * One-shot notice for the network-error fail-open path.
+ * One-shot notice for a governed tool call that ran without a policy decision.
  *
- * `before_tool_call` allows a tool through when the governance check cannot
- * reach the endpoint (timeout, DNS failure, connection refused, 5xx). That
- * policy is deliberate — a transient AxonFlow outage must not wedge every
- * tool in the user's session — and this module does not change it.
+ * Since 2.12.0 that happens only where the operator configured it:
+ * `before_tool_call` lets a tool through on a failed policy check (timeout,
+ * DNS failure, connection refused, 5xx, malformed answer) when the tool is
+ * listed in `failOpenTools`, and on an auth-class error under
+ * `onError: "allow"`. Every other failed check asks for approval.
  *
- * What it changes is the silence. Through v2.8.4 a plugin pointed at an
+ * This module is about the silence. Through v2.8.4 a plugin pointed at an
  * unreachable endpoint went on executing governed tools with no policy
  * evaluation and no signal of any kind, so a session could run entirely
  * ungoverned while the user believed governance was on (#167). A governance
@@ -82,7 +83,8 @@ export function noteUngovernedFailOpen(endpoint: string, err: unknown): boolean 
     console.warn(
       `[AxonFlow] Governance check against ${target} failed (${describeCause(err)}). ` +
         "This tool call ran UNGOVERNED — no policy was evaluated, nothing was blocked, " +
-        "and no decision was recorded. Tool calls continue to run ungoverned until the " +
+        "and no decision was recorded. Tool calls your configuration lets through " +
+        "(failOpenTools, or onError: allow) continue to run ungoverned until the " +
         "governance check succeeds again; restore the endpoint (or fix the credentials " +
         "it rejected) to resume enforcement. " +
         "Shown once per process.",

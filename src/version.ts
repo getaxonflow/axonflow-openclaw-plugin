@@ -12,4 +12,4 @@
  * `X-Axonflow-Client` and to the plugin-version check.
  */
 
-export const VERSION = "2.11.0";
+export const VERSION = "2.12.0";

@@ -51,6 +51,12 @@
       "placeholder": "web_fetch, message",
       "help": "Comma-separated tool names requiring human approval even when policy allows"
     },
+    "failOpenTools": {
+      "label": "Fail-Open Tools",
+      "placeholder": "(empty = none)",
+      "help": "Exact tool names that may run WITHOUT a policy decision while the policy check is failing for a non-auth reason (unreachable, timeout, 5xx, malformed answer). Empty by default: a governed tool whose check fails then requires native OpenClaw approval. No wildcard. A tool that is also in High-Risk Tools still requires approval.",
+      "advanced": true
+    },
     "governedTools": {
       "label": "Governed Tools",
       "placeholder": "(empty = all tools)",
@@ -72,7 +78,7 @@
     "onError": {
       "label": "On Auth/Config Error",
       "placeholder": "block",
-      "help": "What to do when AxonFlow rejects the plugin's credentials (HTTP 401/403). 'block' (default) denies the tool call with a message pointing at the misconfiguration; 'allow' lets it run ungoverned. Does NOT apply to any other failure: a governance check that times out, cannot connect, or comes back 5xx always fails open regardless of this setting, and the plugin emits a one-time session warning saying the call ran ungoverned.",
+      "help": "What to do when AxonFlow rejects the plugin's credentials (HTTP 401/403). 'block' (default) denies the tool call with a message pointing at the misconfiguration; 'allow' lets it run ungoverned. Does NOT apply to any other failure: when a policy check times out, cannot connect, comes back 5xx or is malformed, a governed tool requires native OpenClaw approval whatever this setting says, unless the tool is listed in Fail-Open Tools.",
       "advanced": true
     },
     "requestTimeoutMs": {
@@ -114,6 +120,13 @@
         "default": [
           "web_fetch"
         ]
+      },
+      "failOpenTools": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": []
       },
       "governedTools": {
         "type": "array",

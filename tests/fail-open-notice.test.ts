@@ -1,10 +1,11 @@
 /**
  * #167 defect 2 — a governance plugin that has stopped governing must say so.
  *
- * `before_tool_call` fails OPEN on network errors regardless of
- * `config.onError`. That policy is deliberate and these tests pin that it is
- * UNCHANGED. What they add is the requirement that the fail-open is
- * announced: through v2.8.4 a plugin pointed at a dead endpoint executed
+ * Since 2.12.0 a failed policy check asks for approval, and a tool runs
+ * without a decision only when the operator listed it in `failOpenTools`
+ * (or, for auth errors, set `onError: "allow"`). These tests pin both halves:
+ * the default never lets a call through, and every call that IS let through
+ * is announced. Through v2.8.4 a plugin pointed at a dead endpoint executed
  * governed tool calls with no policy evaluation and no signal at all.
  */
 
@@ -142,8 +143,19 @@ describe("a server-supplied reason must not steer the fail-open decision", () =>
       expect(isAxonFlowAuthError(err)).toBe(false);
 
       const handler = createBeforeToolCallHandler(throwingClientRef(err), baseConfig({ onError: "block" }));
-      // Fail-OPEN, because it is a network-class failure.
-      await expect(handler({ toolName: "bash", params: {} })).resolves.toBeUndefined();
+      // The no-decision path, because it is a network-class failure: approval,
+      // not the auth path's block and its "fix configuration" message.
+      const result = await handler({ toolName: "bash", params: {} });
+      expect(result?.block).toBeUndefined();
+      expect(result?.requireApproval).toBeDefined();
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      // With the tool in failOpenTools the same error lets it run, announced.
+      const optedIn = createBeforeToolCallHandler(
+        throwingClientRef(err),
+        baseConfig({ onError: "block", failOpenTools: ["bash"] }),
+      );
+      await expect(optedIn({ toolName: "bash", params: {} })).resolves.toBeUndefined();
       expect(warnSpy).toHaveBeenCalledTimes(1);
     });
   }
@@ -162,17 +174,33 @@ describe("a server-supplied reason must not steer the fail-open decision", () =>
   });
 });
 
-describe("before_tool_call network fail-open", () => {
-  it("warns once and still allows the tool through (policy unchanged)", async () => {
+describe("before_tool_call when the policy check fails", () => {
+  it.each(["block", "allow"] as const)(
+    "requires approval by default on a network error, with onError=%s, and prints no ungoverned notice",
+    async (onError) => {
+      const handler = createBeforeToolCallHandler(
+        throwingClientRef(new Error("The operation was aborted")),
+        baseConfig({ onError }),
+      );
+      const result = await handler({ toolName: "bash", params: { command: "rm -rf /" } });
+      expect(result?.block).toBeUndefined();
+      expect(result?.requireApproval?.timeoutBehavior).toBe("deny");
+      expect(result?.requireApproval?.description).toContain("policy check unavailable");
+      // Nothing ran ungoverned, so there is nothing to announce.
+      expect(warnSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("warns once and allows a tool the operator listed in failOpenTools", async () => {
     const handler = createBeforeToolCallHandler(
       throwingClientRef(new Error("fetch failed")),
-      baseConfig(),
+      baseConfig({ failOpenTools: ["bash"] }),
     );
 
     const first = await handler({ toolName: "bash", params: { command: "DROP TABLE users;" } });
     const second = await handler({ toolName: "bash", params: { command: "rm -rf /" } });
 
-    // Fail-open POLICY: both calls proceed. No block, no approval gate.
+    // The operator's opt-in: both calls proceed. No block, no approval gate.
     expect(first).toBeUndefined();
     expect(second).toBeUndefined();
     // Notice: announced once for the session, not once per tool call.
@@ -180,14 +208,34 @@ describe("before_tool_call network fail-open", () => {
     expect(String(warnSpy.mock.calls[0]?.[0])).toContain(ENDPOINT);
   });
 
-  it("fails open on a network error even with onError=block", async () => {
+  it("a tool in failOpenTools runs on a network error even with onError=block", async () => {
     const handler = createBeforeToolCallHandler(
       throwingClientRef(new Error("The operation was aborted")),
-      baseConfig({ onError: "block" }),
+      baseConfig({ onError: "block", failOpenTools: ["bash"] }),
     );
     await expect(
       handler({ toolName: "bash", params: {} }),
     ).resolves.toBeUndefined();
+  });
+
+  it("failOpenTools covers only the tools it names", async () => {
+    const handler = createBeforeToolCallHandler(
+      throwingClientRef(new Error("fetch failed")),
+      baseConfig({ failOpenTools: ["bash"] }),
+    );
+    const other = await handler({ toolName: "web_fetch", params: {} });
+    expect(other?.requireApproval).toBeDefined();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it("highRiskTools wins over failOpenTools", async () => {
+    const handler = createBeforeToolCallHandler(
+      throwingClientRef(new Error("fetch failed")),
+      baseConfig({ failOpenTools: ["bash"], highRiskTools: ["bash"] }),
+    );
+    const result = await handler({ toolName: "bash", params: {} });
+    expect(result?.requireApproval).toBeDefined();
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 
   it("does NOT warn on an auth error under onError=block — the call is BLOCKED, not ungoverned", async () => {
@@ -276,7 +324,7 @@ describe("before_tool_call network fail-open", () => {
   it("names the endpoint the runtime actually resolved", async () => {
     const handler = createBeforeToolCallHandler(
       throwingClientRef(new Error("fetch failed")),
-      baseConfig({ endpoint: "https://axonflow.acme.internal" }),
+      baseConfig({ endpoint: "https://axonflow.acme.internal", failOpenTools: ["bash"] }),
     );
     await handler({ toolName: "bash", params: {} });
     expect(String(warnSpy.mock.calls[0]?.[0])).toContain("https://axonflow.acme.internal");
@@ -292,7 +340,7 @@ describe("before_tool_call network fail-open", () => {
       "https://eu.try.getaxonflow.com";
     const handler = createBeforeToolCallHandler(
       ref,
-      baseConfig({ endpoint: "https://try.getaxonflow.com" }),
+      baseConfig({ endpoint: "https://try.getaxonflow.com", failOpenTools: ["bash"] }),
     );
     await handler({ toolName: "bash", params: {} });
     const msg = String(warnSpy.mock.calls[0]?.[0]);
@@ -303,7 +351,7 @@ describe("before_tool_call network fail-open", () => {
   it("falls back to the config endpoint when the client exposes no accessor", async () => {
     const handler = createBeforeToolCallHandler(
       throwingClientRef(new Error("fetch failed")),
-      baseConfig({ endpoint: "https://fallback.example" }),
+      baseConfig({ endpoint: "https://fallback.example", failOpenTools: ["bash"] }),
     );
     await handler({ toolName: "bash", params: {} });
     expect(String(warnSpy.mock.calls[0]?.[0])).toContain("https://fallback.example");
@@ -315,10 +363,10 @@ describe("before_tool_call network fail-open", () => {
     });
     const handler = createBeforeToolCallHandler(
       throwingClientRef(new Error("fetch failed")),
-      baseConfig(),
+      baseConfig({ failOpenTools: ["bash"] }),
     );
-    // Must still fail OPEN — an exception here would convert the fail-open
-    // into a rejected hook, the opposite of the policy.
+    // The opted-in tool must still run: an exception here would convert the
+    // operator's fail-open into a rejected hook.
     await expect(handler({ toolName: "bash", params: {} })).resolves.toBeUndefined();
   });
 });
