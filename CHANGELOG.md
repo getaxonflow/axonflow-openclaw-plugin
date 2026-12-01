@@ -22,6 +22,7 @@
 - `tests/bounded-fetch.test.ts` runs a real HTTP server on a loopback port: headers followed by a stalled body, an endless stream under and over the size limit, an oversize `Content-Length`, truncated JSON, and an error status with a stalled body. Each case asserts the outcome and that the call ends by the deadline, and that the server sees the connection dropped.
 - `tests/policy-check-failure-wire.test.ts` drives `before_tool_call` through the real client against connection refused, a timeout, invalid JSON and HTTP 500: approval by default under both `onError` values, allowed with the warning for a tool in `failOpenTools`, approval for a high-risk tool that is also in `failOpenTools`.
 - `tests/governance.test.ts` adds the same four failures as a unit matrix, including that a fresh unlinked Hosted install still blocks before any check.
+- `scripts/check-request-discipline.mjs` (`npm run check:request-discipline`, part of `npm run scan` and CI) fails the build on a direct `fetch()` call, a response-body read, or a `clearTimeout()` outside a `finally` block anywhere but the bounded helper and its listed exceptions. It ships a self-test that proves both directions.
 
 ## [2.11.0] - 2026-12-01
 

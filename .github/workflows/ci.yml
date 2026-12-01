@@ -45,6 +45,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Request discipline (deadline covers the response body)
+        run: npm run check:request-discipline
+
       - name: Test with coverage
         run: npm run test:coverage
 

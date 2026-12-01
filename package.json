@@ -34,7 +34,8 @@
     "test:link": "npm run build && node tests/e2e/hosted-link-cli-smoke.mjs",
     "test:coverage": "jest --coverage",
     "check:publish-bait": "node scripts/check-publish-bait.mjs",
-    "scan": "npm run build && npm run check:publish-bait && node scripts/scan-tarball.mjs --no-build",
+    "check:request-discipline": "node scripts/check-request-discipline.mjs --self-test && node scripts/check-request-discipline.mjs",
+    "scan": "npm run build && npm run check:publish-bait && npm run check:request-discipline && node scripts/scan-tarball.mjs --no-build",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
