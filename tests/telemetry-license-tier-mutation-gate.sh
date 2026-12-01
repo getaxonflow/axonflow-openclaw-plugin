@@ -93,7 +93,7 @@ expect_mutant() {
 
   if [ "$want" = "killed" ]; then
     if [ "$rc" -ne 0 ]; then
-      pass "[$label] mutant killed ($(printf '%s' "$out" | grep -cE '^\s+✕') test(s) went red)"
+      pass "[$label] mutant killed ($(printf '%s\n' "$out" | grep -E '^\s+● .+ › ' | sort -u | wc -l | tr -d ' ') test(s) went red)"
     else
       fail "[$label] MUTANT SURVIVED — the suite does not actually protect this property"
     fi

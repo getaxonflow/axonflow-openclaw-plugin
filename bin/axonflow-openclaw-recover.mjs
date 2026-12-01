@@ -210,7 +210,7 @@ async function runVerify(token, endpoint, timeoutMs) {
   if (result.ignored_endpoint_host) {
     process.stderr.write(
       `  note:       the answer named another endpoint (${clean(result.ignored_endpoint_host)}), which is not used.\n` +
-      '              An endpoint named by the server is used only over https:// on getaxonflow.com or a subdomain.\n',
+      '              An endpoint named by the server is used only if it is the one queried, or https:// on getaxonflow.com or a subdomain.\n',
     );
   }
   process.stderr.write(`  expires_at: ${clean(result.expires_at)}\n`);

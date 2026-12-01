@@ -17,7 +17,7 @@
 - **The usage heartbeat and its `/health` probe go through the same request helper as every other request.** The `/health` answer is limited to 256 KiB and the heartbeat answer to 64 KiB; before, the probe read a body of any size inside its 2-second deadline. Neither request carries a credential.
 - **Server-supplied text and links are cleaned before they are shown.** A policy block reason, decision ID, policy name and override ID have control characters removed and their length limited. A checkout link is shown only if it is a well-formed `https://` URL with no credentials in it. The configured endpoint is logged as scheme, host and port only.
 - **`axonflow-openclaw-recover` prints no part of the recovered secret.** Before, it printed the first eight characters. The answer's `secret_prefix` is no longer carried on the result, and the command prints a fixed list of fields. A malformed recovery answer is reported by naming the missing fields, and an unexpected status on the request step by its status; the answer is not repeated. A verify error repeats the server's reason with control characters removed, cut at 200 characters.
-- **An endpoint named by the credential file or by a registration or recovery answer is used only if it is `https://` on `getaxonflow.com` or one of its subdomains.** The saved credential is sent to that endpoint, so the hostname is parsed and compared by exact suffix. Any other named endpoint is ignored: requests go to the endpoint already resolved, and the ignored host is logged once. `allowInsecureHttpEndpoint` never applies to a named endpoint. To use your own AxonFlow, set `endpoint` in the plugin config.
+- **An endpoint named by the credential file or by a registration or recovery answer is no longer used unconditionally.** The saved credential is sent to that endpoint, so it is used only if it is the same origin as the endpoint already resolved, or `https://` on `getaxonflow.com` or one of its subdomains, or a loopback URL while the resolved endpoint is itself loopback (which happens only in this package's own tests). The hostname is parsed and compared by exact suffix, and a URL with a user name or password is never used. Any other named endpoint is ignored: requests go to the endpoint already resolved, and the ignored host is logged once. `allowInsecureHttpEndpoint` never applies to a named endpoint. To use your own AxonFlow, set `endpoint` in the plugin config.
 - **A refused transport says why after startup as well.** The approval request for a tool call names the host and the fix, the first refused check logs the reason once per process, and startup no longer reports a refused endpoint as unreachable. Audit records are not written while the transport is refused, so a tool call you approve by hand in that state has no audit record.
 - **`user-token.json` is not read if it is a symbolic link or is owned by another user**, the same rule as the credential file. A credential file that is not used because of its type or owner now says so, and an unusable config directory is no longer reported as a network error.
 - **`ORG_ID` is sent with control characters removed and cut at 128 characters.**
@@ -513,8 +513,8 @@ this the 2.8.4 endpoint fix disappears from the listing.
   2.8.1 and 2.8.2 entries below have been rewritten to describe those
   changes by their security property - least-privilege isolation of the
   credential read - rather than by the review process that prompted them.
-  To be explicit about the
-  actual data flow, which none of these releases changed: the per-user token
+  To be explicit about the actual data flow, which none of these releases
+  changed: the per-user token
   is provisioned by the organization admin, resolved from plugin
   configuration, the `AXONFLOW_USER_TOKEN` variable, or the `0600`
   provisioning file, and is sent solely as the authentication header on
@@ -1489,7 +1489,7 @@ No code changes.
 ### Fixed
 
 - **Reinstall after uninstall now works.** `configSchema` previously declared `endpoint`, `clientId`, and `clientSecret` as required with no defaults. After an uninstall+reinstall cycle OpenClaw wrote an empty config block and rejected it with a missing-property error. Schema now provides defaults that match the runtime behavior already documented in the README (community endpoint and credentials, `highRiskTools` of `web_fetch`, `defaultOperation` of `execute`, `onError` of `block`, `requestTimeoutMs` of 8000). User-provided values still take precedence over schema defaults.
-- **Eliminated false-positive static analysis warning** that appeared on every install. Telemetry env-var resolution moved to a dedicated `telemetry-config.ts` module; the network-sending `telemetry.ts` no longer reads environment variables directly. Behavior unchanged: opt-out-respecting telemetry continues to honor `AXONFLOW_TELEMETRY=off`.
+- **The module that sends telemetry no longer reads environment variables.** Telemetry env-var resolution moved to a dedicated `telemetry-config.ts` module, so `telemetry.ts`, which makes the network request, reads no environment. Before, the registry's static check reported the combination of an environment read and a network send in one file as a warning on every install. Behavior unchanged: opt-out-respecting telemetry continues to honor `AXONFLOW_TELEMETRY=off`.
 
 ### Documentation
 

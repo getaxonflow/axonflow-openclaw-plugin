@@ -350,7 +350,7 @@ export function registerAxonFlowGovernance(api: {
       if (result.ignoredEndpointHost !== undefined) {
         (api.logger.warn ?? api.logger.error)(
           `[AxonFlow] The saved Hosted credential names an endpoint that is not used: ${textForDisplay(result.ignoredEndpointHost, 200)}. ` +
-            "An endpoint named by the credential file or by a registration answer is used only over https:// on getaxonflow.com or one of its subdomains. " +
+            "An endpoint named by the credential file or by a registration answer is used only if it is the endpoint already configured, or https:// on getaxonflow.com or one of its subdomains. " +
             `Requests go to ${endpointForDisplay(result.endpoint)}. To use your own AxonFlow, set the endpoint in the plugin config.`,
         );
       }

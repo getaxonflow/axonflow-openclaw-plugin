@@ -142,6 +142,7 @@ done
 
 echo "--- D: exec in highRiskTools and in failOpenTools ---"
 leg d "{\"endpoint\":\"$DEAD\",$BASE,\"highRiskTools\":[\"exec\"],\"failOpenTools\":[\"exec\"]}"
+if dispatched d; then ok "exec was dispatched"; else bad "exec was never dispatched"; fi
 if denied d; then ok "the exec result is OpenClaw's approval denial (highRiskTools wins)"; else bad "the exec result is not the approval denial"; fi
 if not_copied d; then ok "the copy did NOT happen"; else bad "a high-risk tool ran without a policy decision"; fi
 
