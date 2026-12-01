@@ -35,19 +35,37 @@ import { stripControlCharacters } from "./sanitize-text.js";
 /** Process-lifetime latch. Reset only by {@link resetFailOpenNoticeForTests}. */
 let noticeEmitted = false;
 
+/** Error names this plugin's own request helper throws; their messages are fixed text. */
+const OWN_ERROR_NAMES = new Set([
+  "AxonFlowRedirectRefusedError",
+  "AxonFlowResponseTooLargeError",
+  "AxonFlowMalformedResponseError",
+]);
+
 /**
- * Truncate a thrown error's description to a bounded, single-line form.
- * Network errors are short ("fetch failed", "The operation was aborted"),
- * but a 5xx body or a proxy error can be arbitrarily long, and this string
- * lands in the user's terminal.
+ * Describe why the check failed WITHOUT repeating anything the peer wrote.
+ *
+ * This string lands in the operator's terminal. An HTTP error is described by
+ * its status alone; the plugin's own typed errors by their fixed message; a
+ * timeout as a timeout; and anything else (a network failure from the
+ * runtime) by its error name and, when present, its system error code. A
+ * response body, a `Location` value or a platform-supplied reason never
+ * appears here.
  */
-function describeCause(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err ?? "");
-  // This lands in the operator's terminal via console.warn and the cause can
-  // carry a remote error body, so control characters go before anything else.
-  const collapsed = stripControlCharacters(raw).replace(/\s+/g, " ").trim();
-  if (collapsed === "") return "no error detail available";
-  return collapsed.length > 200 ? collapsed.slice(0, 200) + "…" : collapsed;
+export function describeFailure(err: unknown): string {
+  if (!err || typeof err !== "object") return "no error detail available";
+  const e = err as { name?: unknown; status?: unknown; message?: unknown; cause?: { code?: unknown }; code?: unknown };
+  const name = typeof e.name === "string" ? e.name : "Error";
+  if (name === "AxonFlowHttpError" || name === "AxonFlowPaymentRequiredError") {
+    return typeof e.status === "number" ? `HTTP ${e.status}` : "HTTP error";
+  }
+  if (OWN_ERROR_NAMES.has(name) && typeof e.message === "string") {
+    return stripControlCharacters(e.message).replace(/\s+/g, " ").trim();
+  }
+  if (name === "AbortError" || name === "TimeoutError") return "request timed out";
+  const code = typeof e.cause?.code === "string" ? e.cause.code : typeof e.code === "string" ? e.code : "";
+  const safeName = /^[A-Za-z]{1,40}$/.test(name) ? name : "Error";
+  return /^[A-Z0-9_]{1,40}$/.test(code) ? `${safeName} ${code}` : `${safeName}: request failed`;
 }
 
 /**
@@ -72,7 +90,7 @@ export function noteUngovernedFailOpen(endpoint: string, err: unknown): boolean 
   // so a hostile registrar could clear the screen and replace this warning
   // with a fabricated "governance active" line - the one surface whose entire
   // job is to say governance is OFF. Strip control characters first, same as
-  // `describeCause` does for the error.
+  // `describeFailure` does for the error.
   const cleaned = stripControlCharacters(endpoint ?? "").trim();
   const target = cleaned !== "" ? cleaned : "(no endpoint configured)";
   // The caller is inside the catch block whose entire job is to let the tool
@@ -81,7 +99,7 @@ export function noteUngovernedFailOpen(endpoint: string, err: unknown): boolean 
   // that would convert the fail-open into a hard failure.
   try {
     console.warn(
-      `[AxonFlow] Governance check against ${target} failed (${describeCause(err)}). ` +
+      `[AxonFlow] Governance check against ${target} failed (${describeFailure(err)}). ` +
         "This tool call ran UNGOVERNED — no policy was evaluated, nothing was blocked, " +
         "and no decision was recorded. Tool calls your configuration lets through " +
         "(failOpenTools, or onError: allow) continue to run ungoverned until the " +

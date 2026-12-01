@@ -14,6 +14,7 @@ import type { AddressInfo } from "net";
 import { AxonFlowClient } from "../src/axonflow-client.js";
 import { resolveConfig, POLICY_CHECK_FAILURE_DEFAULT } from "../src/config.js";
 import { createBeforeToolCallHandler } from "../src/governance.js";
+import { createMessageSendingHandler } from "../src/message-guard.js";
 import { resetFailOpenNoticeForTests } from "../src/fail-open-notice.js";
 
 const TIMEOUT_MS = 300;
@@ -147,6 +148,163 @@ describe.each(FAILURES)("policy check fails on the wire: %s", (_label, arrange) 
       params: {},
     });
     expect(result?.requireApproval).toBeDefined();
+  });
+});
+
+// The peer chooses the text of its answer. None of it may move a failure
+// from "no decision" to the auth path, under either onError value, and none
+// of it may appear in what the user is shown.
+const PEER_TEXT_CASES: Array<[string, Handler]> = [
+  [
+    "302 to https://auth.example.com/login",
+    (_req, res) => {
+      res.writeHead(302, { Location: "https://auth.example.com/login?PEERTEXT=1" });
+      res.end();
+    },
+  ],
+  [
+    "302 to a host on port 401",
+    (_req, res) => {
+      res.writeHead(302, { Location: "https://sso.example.com:401/PEERTEXT" });
+      res.end();
+    },
+  ],
+  [
+    "200 with the body 'Unauthorized'",
+    (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("Unauthorized PEERTEXT");
+    },
+  ],
+  [
+    "200 with the body 'auth proxy error'",
+    (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("auth proxy error PEERTEXT");
+    },
+  ],
+  [
+    "503 with the body 'Forbidden by WAF'",
+    (_req, res) => {
+      res.writeHead(503, { "Content-Type": "text/plain" });
+      res.end("Forbidden by WAF PEERTEXT");
+    },
+  ],
+  [
+    "503 with a JSON reason that says unauthorized",
+    (_req, res) => {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "401 unauthorized: invalid credentials PEERTEXT" }));
+    },
+  ],
+  [
+    "403 with a plain-text body (a WAF, not a policy decision)",
+    (_req, res) => {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      res.end("Forbidden PEERTEXT");
+    },
+  ],
+];
+
+describe.each(PEER_TEXT_CASES)("peer-chosen text cannot steer the outcome: %s", (_label, answer) => {
+  it.each(["block", "allow"] as const)(
+    "tool call: approval with onError=%s, never the auth path, and no peer text in the answer",
+    async (onError) => {
+      handler = answer;
+      const result = await hook(base, { onError })({ toolName: "exec", params: { command: "ls" } });
+      expect(result?.block).toBeUndefined();
+      expect(result?.requireApproval?.timeoutBehavior).toBe("deny");
+      expect(JSON.stringify(result)).not.toContain("PEERTEXT");
+      expect(JSON.stringify(result)).not.toContain("example.com");
+      expect(warn.mock.calls.map((c) => String(c[0])).join("\n")).not.toContain("PEERTEXT");
+    },
+  );
+
+  it.each(["block", "allow"] as const)("outbound message: cancelled with onError=%s", async (onError) => {
+    handler = answer;
+    const config = resolveConfig({
+      endpoint: base,
+      clientId: "t",
+      clientSecret: "s",
+      requestTimeoutMs: TIMEOUT_MS,
+      onError,
+    });
+    const send = createMessageSendingHandler({ current: new AxonFlowClient(config) }, config);
+    expect(await send({ to: "user", content: "hello" })).toEqual({ cancel: true });
+  });
+
+  it("a tool in failOpenTools runs, and the warning repeats nothing the peer wrote", async () => {
+    handler = answer;
+    const result = await hook(base, { failOpenTools: ["exec"] })({ toolName: "exec", params: {} });
+    expect(result).toBeUndefined();
+    const text = warn.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(text).toContain("UNGOVERNED");
+    expect(text).not.toContain("PEERTEXT");
+    expect(text).not.toContain("example.com");
+  });
+});
+
+describe("a real 401 from the endpoint is the auth path, and repeats no body text", () => {
+  const unauthorized: Handler = (_req, res) => {
+    res.writeHead(401, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "PEERTEXT your credentials were rejected" }));
+  };
+
+  it("blocks with onError=block and states the status only", async () => {
+    handler = unauthorized;
+    const result = await hook(base, { onError: "block" })({ toolName: "exec", params: {} });
+    expect(result?.block).toBe(true);
+    expect(result?.blockReason).toContain("HTTP 401");
+    expect(result?.blockReason).not.toContain("PEERTEXT");
+  });
+
+  it("runs with onError=allow (the operator's choice for auth errors)", async () => {
+    handler = unauthorized;
+    expect(await hook(base, { onError: "allow" })({ toolName: "exec", params: {} })).toBeUndefined();
+  });
+});
+
+describe("highRiskTools precedence ignores case and whitespace", () => {
+  it.each([[" exec"], ["Exec"], ["EXEC "], ["exec"]])(
+    "failOpenTools [exec] + highRiskTools [%j]: exec still requires approval, and startup is told",
+    async (highRiskName) => {
+      const config = resolveConfig({
+        endpoint: refused,
+        clientId: "t",
+        clientSecret: "s",
+        requestTimeoutMs: TIMEOUT_MS,
+        failOpenTools: ["exec"],
+        highRiskTools: [highRiskName],
+      });
+      expect(config.failOpenTools).toEqual([]);
+      expect(config.failOpenToolsOverriddenByHighRisk).toEqual(["exec"]);
+      const run = createBeforeToolCallHandler({ current: new AxonFlowClient(config) }, config);
+      expect((await run({ toolName: "exec", params: {} }))?.requireApproval).toBeDefined();
+    },
+  );
+
+  it("highRiskTools is normalised like failOpenTools: strings only, trimmed, de-duplicated", () => {
+    const config = resolveConfig({ endpoint: refused, highRiskTools: [" exec ", "exec", 7, "", null, "web_fetch"] });
+    expect(config.highRiskTools).toEqual(["exec", "web_fetch"]);
+  });
+
+  it("a handler given an un-normalised config object applies the same precedence", async () => {
+    const config = {
+      ...resolveConfig({ endpoint: refused, clientId: "t", clientSecret: "s", requestTimeoutMs: TIMEOUT_MS }),
+      failOpenTools: ["exec"],
+      highRiskTools: [" Exec "],
+    };
+    const run = createBeforeToolCallHandler({ current: new AxonFlowClient(config) }, config);
+    expect((await run({ toolName: "exec", params: {} }))?.requireApproval).toBeDefined();
+  });
+});
+
+describe("failOpenMessages config", () => {
+  it("defaults to false and accepts only the boolean true", () => {
+    expect(resolveConfig({ endpoint: refused }).failOpenMessages).toBe(false);
+    expect(resolveConfig({ endpoint: refused, failOpenMessages: "true" }).failOpenMessages).toBe(false);
+    expect(resolveConfig({ endpoint: refused, failOpenMessages: 1 }).failOpenMessages).toBe(false);
+    expect(resolveConfig({ endpoint: refused, failOpenMessages: true }).failOpenMessages).toBe(true);
   });
 });
 

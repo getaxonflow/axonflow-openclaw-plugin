@@ -60,12 +60,15 @@ describe("noteUngovernedFailOpen", () => {
     expect(warnSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("names the endpoint, the cause, and that the call was ungoverned", () => {
-    noteUngovernedFailOpen(ENDPOINT, new Error("connect ECONNREFUSED 127.0.0.1:8080"));
+  it("names the endpoint, the kind of failure, and that the call was ungoverned", () => {
+    noteUngovernedFailOpen(
+      ENDPOINT,
+      Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }),
+    );
     const msg = String(warnSpy.mock.calls[0]?.[0]);
     expect(msg).toContain("[AxonFlow]");
     expect(msg).toContain(ENDPOINT);
-    expect(msg).toContain("connect ECONNREFUSED 127.0.0.1:8080");
+    expect(msg).toContain("TypeError ECONNREFUSED");
     expect(msg).toContain("UNGOVERNED");
     expect(msg).toContain("no policy was evaluated");
   });
@@ -74,25 +77,41 @@ describe("noteUngovernedFailOpen", () => {
     noteUngovernedFailOpen("   ", "some string failure");
     const msg = String(warnSpy.mock.calls[0]?.[0]);
     expect(msg).toContain("(no endpoint configured)");
-    expect(msg).toContain("some string failure");
+    expect(msg).toContain("no error detail available");
   });
 
-  it("bounds a pathologically long cause so it cannot flood the transcript", () => {
-    noteUngovernedFailOpen(ENDPOINT, new Error("x".repeat(5000)));
+  it("describes an HTTP error by its status alone: the platform's reason is not repeated", () => {
+    noteUngovernedFailOpen(
+      ENDPOINT,
+      new AxonFlowHttpError(403, "Forbidden", { error: "PEER-CHOSEN-TEXT\u001b[2J governance ACTIVE" }, "check-input"),
+    );
     const msg = String(warnSpy.mock.calls[0]?.[0]);
+    expect(msg).toContain("failed (HTTP 403)");
+    expect(msg).not.toContain("PEER-CHOSEN-TEXT");
+    expect(msg).not.toContain("governance ACTIVE");
+  });
+
+  it("never repeats an untyped error's message, however long or multi-line", () => {
+    noteUngovernedFailOpen(ENDPOINT, new Error("PEER-CHOSEN line one\nline two " + "x".repeat(5000)));
+    const msg = String(warnSpy.mock.calls[0]?.[0]);
+    expect(msg).not.toContain("PEER-CHOSEN");
+    expect(msg).toContain("Error: request failed");
     expect(msg.length).toBeLessThan(700);
-    expect(msg).toContain("…");
+    expect(msg).not.toContain("\n");
   });
 
-  it("collapses newlines so the notice stays one line", () => {
-    noteUngovernedFailOpen(ENDPOINT, new Error("line one\nline two\n\tline three"));
+  it("describes a timeout as a timeout", () => {
+    noteUngovernedFailOpen(ENDPOINT, Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+    expect(String(warnSpy.mock.calls[0]?.[0])).toContain("failed (request timed out)");
+  });
+
+  it("an error name or code that is not a plain identifier is not repeated either", () => {
+    noteUngovernedFailOpen(
+      ENDPOINT,
+      Object.assign(new Error("x"), { name: "Evil\u001b[2J Name", cause: { code: "bad code\nwith text" } }),
+    );
     const msg = String(warnSpy.mock.calls[0]?.[0]);
-    expect(msg).toContain("line one line two line three");
-  });
-
-  it("says something useful when the cause carries no detail", () => {
-    noteUngovernedFailOpen(ENDPOINT, new Error(""));
-    expect(String(warnSpy.mock.calls[0]?.[0])).toContain("no error detail available");
+    expect(msg).toContain("failed (Error: request failed)");
   });
 
   it("strips control characters from the ENDPOINT, not only the cause (#171)", () => {
@@ -167,9 +186,8 @@ describe("a server-supplied reason must not steer the fail-open decision", () =>
     expect(isAxonFlowAuthError(new AxonFlowHttpError(429, "Too Many Requests", {}, "x"))).toBe(false);
   });
 
-  it("still falls back to the message when NO status is exposed", () => {
-    // Third-party fetch wrappers and legacy code paths throw plain Errors.
-    expect(isAxonFlowAuthError(new Error("HTTP 401 Unauthorized: invalid credentials"))).toBe(true);
+  it("never reads the message: an untyped error is not an auth error whatever it says", () => {
+    expect(isAxonFlowAuthError(new Error("HTTP 401 Unauthorized: invalid credentials"))).toBe(false);
     expect(isAxonFlowAuthError(new Error("connect ECONNREFUSED 127.0.0.1:8080"))).toBe(false);
   });
 });
@@ -278,16 +296,15 @@ describe("before_tool_call when the policy check fails", () => {
     expect(msg).toContain(ENDPOINT);
   });
 
-  it("WARNS on a message-classified auth error under onError=allow — markAuthFailed never saw it (#170)", async () => {
-    // No .status on the error: the classifier matched the message. The
-    // client's 401 breaker keys on response.status, so it never fired.
+  it("an untyped error with an auth-shaped message is NOT an auth error: approval under onError=allow, nothing ungoverned", async () => {
+    // No typed status: the message says 403, and the message is never read.
     const handler = createBeforeToolCallHandler(
       throwingClientRef(new Error("HTTP 403 Forbidden")),
       baseConfig({ onError: "allow" }),
     );
-    await expect(handler({ toolName: "bash", params: {} })).resolves.toBeUndefined();
-    expect(warnSpy).toHaveBeenCalledTimes(1);
-    expect(String(warnSpy.mock.calls[0]?.[0])).toContain("UNGOVERNED");
+    const result = await handler({ toolName: "bash", params: {} });
+    expect(result?.requireApproval).toBeDefined();
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 
   it("stays QUIET on a status-401 under onError=allow — the client's own auth notice covers it (401 semantics unchanged)", async () => {

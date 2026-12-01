@@ -592,7 +592,7 @@ describe("createBeforeToolCallHandler", () => {
   it("blocks payment-required responses even when onError=allow", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
-      Object.assign(new Error("Hosted governance requires an active paid plan"), { status: 402 }),
+      new AxonFlowHttpError(402, "Payment Required", { error: "payment_required" }, "check-input"),
     );
     const config = baseConfig({ onError: "allow" as const });
     const handler = createBeforeToolCallHandler({ current: client }, config);
@@ -609,10 +609,7 @@ describe("createBeforeToolCallHandler", () => {
   it("blocks hosted monthly-limit responses even when onError=allow", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
-      Object.assign(new Error("Monthly hosted governance allowance reached"), {
-        status: 429,
-        responseBody: { error: "hosted_monthly_limit_reached" },
-      }),
+      new AxonFlowHttpError(429, "Too Many Requests", { error: "hosted_monthly_limit_reached" }, "check-input"),
     );
     const config = baseConfig({ onError: "allow" as const });
     const handler = createBeforeToolCallHandler({ current: client }, config);
@@ -620,26 +617,28 @@ describe("createBeforeToolCallHandler", () => {
     const result = await handler({ toolName: "payments_refund", params: {}, toolCallId: "call-limit" });
 
     expect(result?.block).toBe(true);
-    expect(result?.blockReason).toContain("Monthly hosted governance allowance reached");
+    expect(result?.blockReason).toContain("HTTP 429");
   });
 
   it("blocks on AUTH error when onError=block (default) — operator fixable (#1545)", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
-      new Error("HTTP 401 Unauthorized: invalid credentials"),
+      new AxonFlowHttpError(401, "Unauthorized", { error: "SECRET-BODY-TEXT invalid credentials" }, "check-input"),
     );
     const handler = createBeforeToolCallHandler({ current: client }, baseConfig());
 
     const result = await handler({ toolName: "web_fetch", params: {} });
 
     expect(result?.block).toBe(true);
-    expect(result?.blockReason).toContain("auth");
+    expect(result?.blockReason).toContain("auth error (HTTP 401)");
+    // The reason states the status only; nothing from the response is repeated.
+    expect(result?.blockReason).not.toContain("SECRET-BODY-TEXT");
   });
 
   it("allows on AUTH error when onError=allow (operator explicit opt-in)", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
-      new Error("HTTP 403 Forbidden"),
+      new AxonFlowHttpError(403, "Forbidden", {}, "check-input"),
     );
     const config = baseConfig({ onError: "allow" as const });
     const handler = createBeforeToolCallHandler({ current: client }, config);
@@ -656,40 +655,45 @@ describe("createBeforeToolCallHandler", () => {
 import { isAxonFlowAuthError } from "../src/governance.js";
 
 describe("isAxonFlowAuthError", () => {
-  it("classifies HTTP 401 by status", () => {
-    expect(isAxonFlowAuthError({ status: 401 })).toBe(true);
+  it("is true for a typed HTTP 401 and 403 from the endpoint", () => {
+    expect(isAxonFlowAuthError(new AxonFlowHttpError(401, "Unauthorized", {}, "check-input"))).toBe(true);
+    expect(isAxonFlowAuthError(new AxonFlowHttpError(403, "Forbidden", {}, "check-input"))).toBe(true);
   });
-  it("classifies HTTP 403 by statusCode", () => {
-    expect(isAxonFlowAuthError({ statusCode: 403 })).toBe(true);
+
+  it("is false for every other typed status", () => {
+    for (const status of [400, 402, 404, 408, 429, 500, 502, 503]) {
+      expect(isAxonFlowAuthError(new AxonFlowHttpError(status, "x", {}, "check-input"))).toBe(false);
+    }
   });
-  it("classifies 401 in message", () => {
-    expect(isAxonFlowAuthError(new Error("HTTP 401 Unauthorized"))).toBe(true);
+
+  // The message is never consulted: text is something a peer can choose.
+  it.each([
+    "HTTP 401 Unauthorized",
+    "unauthorized",
+    "forbidden",
+    "invalid credentials",
+    "invalid token",
+    "authentication required",
+    "ECONNREFUSED",
+    "request timeout",
+    "getaddrinfo ENOTFOUND auth.example.com",
+    "HTTP 500 Internal Server Error",
+  ])("is false for an untyped Error whatever its message says: %s", (message) => {
+    expect(isAxonFlowAuthError(new Error(message))).toBe(false);
   });
-  it("classifies unauthorized in message", () => {
-    expect(isAxonFlowAuthError(new Error("unauthorized"))).toBe(true);
+
+  it("is false for a typed 5xx whose platform reason talks about authentication", () => {
+    const err = new AxonFlowHttpError(503, "Service Unavailable", { error: "Forbidden by WAF: unauthorized" }, "check-input");
+    expect(isAxonFlowAuthError(err)).toBe(false);
   });
-  it("classifies forbidden in message", () => {
-    expect(isAxonFlowAuthError(new Error("forbidden"))).toBe(true);
+
+  it("is false for a look-alike object that merely carries a status field", () => {
+    expect(isAxonFlowAuthError({ status: 401 })).toBe(false);
+    expect(isAxonFlowAuthError({ statusCode: 403 })).toBe(false);
+    expect(isAxonFlowAuthError(Object.assign(new Error("x"), { status: 401 }))).toBe(false);
   });
-  it("classifies credentials in message", () => {
-    expect(isAxonFlowAuthError(new Error("invalid credentials"))).toBe(true);
-  });
-  it("classifies invalid token", () => {
-    expect(isAxonFlowAuthError(new Error("invalid token"))).toBe(true);
-  });
-  it("does NOT classify ECONNREFUSED", () => {
-    expect(isAxonFlowAuthError(new Error("ECONNREFUSED"))).toBe(false);
-  });
-  it("does NOT classify timeout", () => {
-    expect(isAxonFlowAuthError(new Error("request timeout"))).toBe(false);
-  });
-  it("does NOT classify DNS failure", () => {
-    expect(isAxonFlowAuthError(new Error("getaddrinfo ENOTFOUND"))).toBe(false);
-  });
-  it("does NOT classify 500 errors", () => {
-    expect(isAxonFlowAuthError(new Error("HTTP 500 Internal Server Error"))).toBe(false);
-  });
-  it("does NOT classify null/undefined", () => {
+
+  it("is false for null/undefined", () => {
     expect(isAxonFlowAuthError(null)).toBe(false);
     expect(isAxonFlowAuthError(undefined)).toBe(false);
   });

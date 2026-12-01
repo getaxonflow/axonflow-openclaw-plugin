@@ -453,23 +453,34 @@ See [Configure](#configure) below for the full pluginConfig schema (`highRiskToo
 | `userToken` | No | `process.env.AXONFLOW_USER_TOKEN`, else `~/.config/axonflow/user-token.json` (mode `0600`) | Per-user authorization token, sent as `X-User-Token` on every governed request. Yields a **validated** `{identity, role}` on the platform's fleet plane — role-scoped reads return this developer's own rows (a token-less caller gets zero rows on those read tools against current platforms), and audit attribution keys on the token's canonical email rather than the forgeable `userEmail` label on the header-consuming planes (MCP tools + audit/decisions/overrides REST; the `check-input`/`check-output` hook plane keeps client-scoped attribution on current platforms). Minted by an org admin via the platform's user-token mint API. This config value wins over the env var, which wins over the provisioning file; a malformed candidate at any source is dropped with a warning (never sent) and resolution falls through to the next source. Unset: header omitted, wire behavior unchanged. |
 | `highRiskTools` | No | `["web_fetch"]` | Tools that require human approval even when policy allows |
 | `governedTools` | No | `[]` (all) | Tools to govern. Empty = all tools. |
-| `excludedTools` | No | `[]` | Tools to exclude from governance. Takes precedence over `governedTools`. |
+| `excludedTools` | No | `[]` | Tools to exclude from governance. Takes precedence over every other list, including `highRiskTools`: an excluded tool is never checked and never held for approval. |
 | `defaultOperation` | No | `"execute"` | Operation type for `check_input` (`"execute"` or `"query"`) |
-| `onError` | No | `"block"` | Governs behavior on **auth/config errors only** (401/403), and on any failed check in `message_sending`. `"block"` denies the tool call with a message telling the operator to fix configuration; `"allow"` lets the call through ungoverned. It does not decide what a tool call does when the policy check fails for another reason — see `failOpenTools` and Fail behavior below. |
-| `failOpenTools` | No | `[]` | Exact tool names that may run **without a policy decision** while the policy check is failing for a non-auth reason. Empty by default: such a call requires native OpenClaw approval. No wildcard. `highRiskTools` wins. |
+| `onError` | No | `"block"` | Governs behavior on **auth/config errors only** (the endpoint answers 401 or 403). `"block"` denies the tool call with a message telling the operator to fix configuration and cancels the outbound message; `"allow"` lets them through ungoverned. It does not decide what happens when the policy check fails for another reason — see `failOpenTools`, `failOpenMessages` and Fail behavior below. |
+| `failOpenTools` | No | `[]` | Exact tool names that may run **without a policy decision** while the policy check is failing for a non-auth reason. Empty by default: such a call requires native OpenClaw approval. No wildcard. `highRiskTools` wins, compared ignoring case and whitespace. |
+| `failOpenMessages` | No | `false` | Let an outbound message go out **unscanned** while its policy check is failing for a non-auth reason. Off by default: the message is cancelled. |
 | `requestTimeoutMs` | No | `8000` | Timeout for policy checks, output scans, audit writes, and health checks |
 
 ### Fail behavior
 
-The plugin sorts a failed call to AxonFlow into three kinds and applies a rule per hook.
+The plugin sorts a failed call to AxonFlow into three kinds and applies a rule per hook. The kind is decided by the HTTP status the endpoint really answered, never by the text of an error.
 
-| Hook | Policy check failed for a non-auth reason (timeout, DNS, connection refused, 5xx, redirect, malformed or oversize answer) | Auth/config error (401 / 403) | Payment required (402) |
+| Hook | No decision: the check failed for a non-auth reason | Auth/config error: the endpoint answered 401 or 403 with a JSON body that is not a policy decision | Payment required (402) |
 |---|---|---|---|
 | `before_tool_call` | **Requires native OpenClaw approval.** No tool runs on a check that did not happen. `onError` has no say. Only a tool listed in `failOpenTools` runs, ungoverned, with a one-time warning; a tool in `highRiskTools` requires approval even if it is also in `failOpenTools`. | Respects `onError`. The default blocks; with `"allow"`, tools in `highRiskTools` still require approval. | **Always blocks** and surfaces the Portal or available Checkout URL. |
-| `message_sending` | Respects `onError`. The default cancels the message. | Same as the non-auth case. | **Always cancels**, regardless of `onError`. |
+| `message_sending` | **Cancels the message.** `onError` has no say. Only `failOpenMessages: true` lets it out, unscanned, with a one-time warning. | Respects `onError`. The default cancels the message. | **Always cancels**, regardless of `onError`. |
 | `after_tool_call`, `llm_input`, `llm_output` (audit) | Always silently caught. Governance was already enforced on the pre-execution hook. | Always silently caught. | Always silently caught. |
 
-The approval request reads `AxonFlow policy check unavailable; independent approval is required before execution.` It is denied if nobody answers within 60 seconds. A fresh Hosted install that has not been linked yet blocks governed tool calls before any check is made, whatever these settings say.
+What counts as "no decision":
+
+- the endpoint is unreachable (DNS failure, connection refused), or the request times out, including a response that sends headers and then stalls;
+- the endpoint answers with a redirect (redirects are never followed);
+- the endpoint answers 5xx, or any other status that is not a decision;
+- the endpoint answers **429** without the recognised limit envelope, for example a plain per-minute rate limit (before 2.12.0 a governed tool ran ungoverned in this case);
+- the answer is not valid JSON, is truncated, or is larger than 4 MiB. This includes a **403 or 200 whose body is an HTML or plain-text page** from a proxy, a WAF or a load balancer: a page is not a policy decision and is not an auth answer from AxonFlow.
+
+A 403 with a JSON body that carries a policy decision is a policy block, not an error. A Hosted allowance or plan limit (402, or 429 with the limit envelope) always blocks.
+
+The approval request reads `AxonFlow policy check unavailable; independent approval is required before execution.` It is denied if nobody answers within 60 seconds, and a host with no approval route denies it at once. A fresh Hosted install that has not been linked yet blocks governed tool calls and outbound messages before any check is made, whatever these settings say.
 
 **`failOpenTools` is the only way a governed tool runs without a decision during an outage.** It takes exact tool names (there is no wildcard; `"*"` and patterns are ignored and reported at startup) and is empty by default:
 
@@ -480,23 +491,30 @@ plugins:
     highRiskTools: [exec, web_fetch]             # these always require approval
 ```
 
-A call that does run ungoverned is not silent. The first time a governed tool call proceeds without a policy decision, the plugin emits one warning (`console.warn`, so it lands in the OpenClaw plugin log and in the terminal running the session), naming the endpoint, the underlying error, and the fact that the call ran with no policy evaluated:
+How the tool lists combine:
+
+- `excludedTools` wins over everything: an excluded tool is not governed at all. It is never checked and never held, even if it is also in `highRiskTools`.
+- `highRiskTools` wins over `failOpenTools`. The two are compared ignoring case and surrounding whitespace, so `Exec` or `" exec"` in `highRiskTools` keeps `exec` out of `failOpenTools`. Startup logs every entry dropped this way.
+- Tool names are otherwise exact, in every list.
+
+A call that does run ungoverned is not silent. The first time a governed tool call or an outbound message proceeds without a policy decision, the plugin emits one warning (`console.warn`, so it lands in the OpenClaw plugin log and in the terminal running the session), naming the endpoint, the kind of failure, and the fact that nothing was evaluated:
 
 ```
-[AxonFlow] Governance check against http://localhost:8080 failed (fetch failed). This tool
-call ran UNGOVERNED — no policy was evaluated, nothing was blocked, and no decision was
-recorded. Tool calls your configuration lets through (failOpenTools, or onError: allow)
-continue to run ungoverned until the governance check succeeds again; restore the endpoint
-(or fix the credentials it rejected) to resume enforcement. Shown once per process.
+[AxonFlow] Governance check against http://localhost:8080 failed (TypeError ECONNREFUSED).
+This tool call ran UNGOVERNED — no policy was evaluated, nothing was blocked, and no
+decision was recorded. Tool calls your configuration lets through (failOpenTools, or
+onError: allow) continue to run ungoverned until the governance check succeeds again;
+restore the endpoint (or fix the credentials it rejected) to resume enforcement. Shown
+once per process.
 ```
 
-It appears once per process rather than once per tool call, mirroring the auth-failure notice, so a long outage does not flood the transcript. At startup the plugin also logs which tools `failOpenTools` names.
+The failure is described by its kind: an HTTP status, a timeout, a redirect, or the runtime's error code. Text from the response (a body, a `Location` header) is never repeated, in this warning or in a block reason. The warning appears once per process rather than once per call, so a long outage does not flood the transcript. At startup the plugin also logs which tools `failOpenTools` names and whether `failOpenMessages` is on.
 
-Auth errors take the `onError` path above. With the default `onError: "block"`, governed calls are blocked; a 401 also trips the client's one-time authentication warning. With `onError: "allow"`, a 403 on a tool outside `highRiskTools` proceeds ungoverned and emits the one-time warning; a 401 uses the client's authentication warning. Tools in `highRiskTools` require native approval even in this path.
+Auth errors take the `onError` path above. With the default `onError: "block"`, governed calls are blocked with `AxonFlow auth error (HTTP 401)` and outbound messages are cancelled; a 401 also trips the client's one-time authentication warning. With `onError: "allow"`, a tool outside `highRiskTools` proceeds ungoverned and the one-time warning is emitted (for a 401 the client's authentication warning covers it). Tools in `highRiskTools` require native approval even in this path.
 
-Every request to AxonFlow has one deadline, `requestTimeoutMs`, that covers the whole exchange including reading the response body, and a response body larger than 4 MiB is refused. A peer that sends headers and then stalls counts as a timeout. Redirects are never followed: a redirect from the endpoint counts as a failed check, and neither the request nor its headers go to the location it names, so configure the endpoint with its final URL.
+Every request to AxonFlow, including the ones the `axonflow-openclaw-link`, `axonflow-openclaw-recover` and `axonflow-openclaw-status` commands make, has one deadline that covers the whole exchange including reading the response body, and a response body larger than 4 MiB is refused. Redirects are never followed: neither the request nor its headers and body go to the location a redirect names, so configure the endpoint with its final URL.
 
-Before 2.12.0, a governed tool outside `highRiskTools` ran ungoverned (with the warning) when the policy check failed for a non-auth reason. To keep that for specific tools, list them in `failOpenTools`.
+Before 2.12.0, a governed tool outside `highRiskTools` ran ungoverned (with the warning) when the policy check failed for a non-auth reason, and `onError: "allow"` let an outbound message through on any failure. To keep the earlier behavior, list the tools in `failOpenTools` and set `failOpenMessages: true`.
 
 ---
 

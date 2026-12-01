@@ -5,7 +5,7 @@
  * Can block the call, require human approval, or allow through.
  */
 
-import type { MCPCheckInputResponse } from "./axonflow-client.js";
+import { AxonFlowHttpError, type MCPCheckInputResponse } from "./axonflow-client.js";
 import type { ClientRef } from "./client-ref.js";
 import type { AxonFlowPluginConfig } from "./config.js";
 import { POLICY_CHECK_FAILURE_DEFAULT, shouldGovernTool } from "./config.js";
@@ -69,104 +69,32 @@ export function formatRicherContext(check: MCPCheckInputResponse): string {
 }
 
 /**
- * Regex used by the auth-error classifier for message-based matching.
+ * Is this an authentication / authorization answer from the AxonFlow endpoint?
  *
- * v1.2.1 change: word-boundary anchors (`\b`) instead of raw substring
- * matches. The previous version's `.includes("auth")` accidentally matched
- * "author", "authority", "authoritative", etc. It also had a special-case
- * exclusion for "auth server" to work around that. With word boundaries,
- * the false positives go away and the special-case exclusion is no longer
- * needed.
+ * True only for an `AxonFlowHttpError` whose HTTP status is 401 or 403: an
+ * error this client built from a real response status. Nothing else counts.
+ * In particular the error's MESSAGE is never consulted. Messages can carry
+ * text the peer chose (a platform reason, a hostname), and a decision between
+ * "ask the operator's `onError` setting" and "there is no decision" must not
+ * be steerable by what a peer writes. A redirect, a timeout, an oversize or
+ * malformed body, a connection failure and every non-401/403 status are all
+ * "no decision", whatever their text says.
  *
- * The pattern matches any of:
- *   \b401\b             — HTTP 401 as a standalone token
- *   \b403\b             — HTTP 403 as a standalone token
- *   \bunauthorized\b
- *   \bforbidden\b
- *   \bcredentials?\b
- *   \bauth(?:entication|orization)?\b  — "auth", "authentication", "authorization" but NOT "author" / "authoritative"
- *   \b(?:invalid|expired)[ _-]?token\b — "invalid token" / "expired token" / "invalid_token" / "expired-token"
- *   \btoken[ _-]?invalid\b             — "token invalid" / "token_invalid"
- */
-const AUTH_ERROR_PATTERN = new RegExp(
-  [
-    "\\b401\\b",
-    "\\b403\\b",
-    "\\bunauthorized\\b",
-    "\\bforbidden\\b",
-    "\\bcredentials?\\b",
-    "\\bauth(?:entication|orization)?\\b",
-    "\\b(?:invalid|expired)[ _-]?token\\b",
-    "\\btoken[ _-]?invalid\\b",
-  ].join("|"),
-  "i",
-);
-
-/**
- * Classify an error thrown by the AxonFlow client as an auth/config error
- * vs a transient network / server-side error.
- *
- * Decision order:
- * 1. If the error exposes a numeric `.status` / `.statusCode`, that status is
- *    AUTHORITATIVE: 401/403 is an auth error, anything else is not, and the
- *    message is never consulted.
- * 2. Only when no status is exposed — thrown errors from third-party fetch
- *    wrappers and legacy code — fall back to regex-matching the message with
- *    word-boundary anchors.
- * 3. Everything else is a network/transient error: the check did not
- *    happen, and the caller asks for approval (or, for a tool the operator
- *    listed in `failOpenTools`, lets it run with the warning).
- *
- * WHY THE STATUS SHORT-CIRCUITS BOTH WAYS (#167 R3). `AxonFlowHttpError`
- * carries the platform's own reason in its message. A transient 5xx whose
- * body happens to mention authentication — an ALB answering
- * `502 {"error":"upstream authentication service unavailable"}` is the
- * canonical case — would otherwise fall through to the message regex, be
- * classified as an auth error and hard-block every governed tool call under
- * the default `onError: "block"`, telling the operator to fix credentials
- * that are fine. Server-controlled text must not steer that decision when the
- * status already answers it.
- *
- * Used by the before_tool_call hook handler to choose between the auth path
- * (`onError`) and the no-decision path (approval, or `failOpenTools`).
+ * Used by the before_tool_call and message_sending handlers to choose between
+ * the auth path (`onError`) and the no-decision path.
  */
 export function isAxonFlowAuthError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-
-  // Preferred path: typed error with an HTTP status. Decisive in BOTH
-  // directions — a non-auth status ends the classification here.
-  const maybeStatus =
-    (err as { status?: number; statusCode?: number }).status ??
-    (err as { status?: number; statusCode?: number }).statusCode;
-  if (typeof maybeStatus === "number" && Number.isFinite(maybeStatus)) {
-    return maybeStatus === 401 || maybeStatus === 403;
-  }
-
-  // Fallback: message-based pattern match with word boundaries.
-  const message =
-    err instanceof Error ? err.message : String(err);
-  return AUTH_ERROR_PATTERN.test(message);
+  return err instanceof AxonFlowHttpError && (err.status === 401 || err.status === 403);
 }
 
 export function isAxonFlowPaymentRequired(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const status = (err as { status?: number; statusCode?: number }).status ??
-    (err as { status?: number; statusCode?: number }).statusCode;
-  return status === 402;
+  return err instanceof AxonFlowHttpError && err.status === 402;
 }
 
 export function isAxonFlowHostedLimitReached(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const candidate = err as {
-    status?: number;
-    statusCode?: number;
-    responseBody?: Record<string, unknown>;
-    tierLimit?: string;
-  };
-  const status = candidate.status ?? candidate.statusCode;
-  return status === 429 &&
-    (candidate.responseBody?.["error"] === "hosted_monthly_limit_reached" ||
-      candidate.tierLimit === "monthly_governed_events");
+  return err instanceof AxonFlowHttpError && err.status === 429 &&
+    (err.responseBody?.["error"] === "hosted_monthly_limit_reached" ||
+      err.tierLimit === "monthly_governed_events");
 }
 
 /**
@@ -186,11 +114,7 @@ export function isAxonFlowHostedLimitReached(err: unknown): boolean {
  * (client notice only, no second warning) unchanged.
  */
 export function carriesOwnAuthNotice(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const maybeStatus =
-    (err as { status?: number; statusCode?: number }).status ??
-    (err as { status?: number; statusCode?: number }).statusCode;
-  return maybeStatus === 401;
+  return err instanceof AxonFlowHttpError && err.status === 401;
 }
 
 function highRiskApproval(
@@ -305,6 +229,8 @@ export function createBeforeToolCallHandler(
         recordToolCallBlocked();
         return {
           block: true,
+          // A recognised, structured platform answer (status 429 with the
+          // hosted-limit code): its sanitised reason is the decision text.
           blockReason: err instanceof Error
             ? err.message
             : "AxonFlow Hosted Starter monthly allowance reached.",
@@ -335,8 +261,14 @@ export function createBeforeToolCallHandler(
           recordToolCallApprovalRequired();
           return { requireApproval: approvalWithoutDecision(event.toolName) };
         }
+        // resolveConfig already removes highRiskTools names from
+        // failOpenTools ignoring case; the same comparison is repeated here
+        // so a config object built any other way gets the same precedence.
+        const toolFolded = event.toolName.trim().toLowerCase();
+        const highRiskIgnoringCase =
+          config.highRiskTools?.some((name) => name.trim().toLowerCase() === toolFolded) === true;
         const operatorAllowsUngoverned =
-          config.failOpenTools?.includes(event.toolName) === true;
+          !highRiskIgnoringCase && config.failOpenTools?.includes(event.toolName) === true;
         if (!operatorAllowsUngoverned && POLICY_CHECK_FAILURE_DEFAULT === "approval") {
           recordToolCallApprovalRequired();
           return { requireApproval: approvalWithoutDecision(event.toolName) };
@@ -373,7 +305,8 @@ export function createBeforeToolCallHandler(
       recordToolCallBlocked();
       return {
         block: true,
-        blockReason: `AxonFlow auth error: ${err instanceof Error ? err.message : "unknown error"}. Fix configuration to restore tool access.`,
+        // The status is the whole message: no text from the response is repeated.
+        blockReason: `AxonFlow auth error (HTTP ${(err as AxonFlowHttpError).status}): the endpoint rejected this client's credentials. Fix configuration to restore tool access.`,
       };
     }
 

@@ -14,6 +14,7 @@
 import * as http from "http";
 import type { AddressInfo } from "net";
 import {
+  AxonFlowMalformedResponseError,
   AxonFlowRedirectRefusedError,
   AxonFlowResponseTooLargeError,
   MAX_RESPONSE_BODY_BYTES,
@@ -152,7 +153,16 @@ describe("fetchBuffered: the deadline covers the body", () => {
     const out = await timed(() => get());
     expect(out.error).toBeUndefined();
     expect(out.ms).toBeLessThan(TIMEOUT_MS);
-    expect(() => out.value?.parsedJson()).toThrow(SyntaxError);
+    let thrown: unknown;
+    try {
+      out.value?.parsedJson();
+    } catch (err) {
+      thrown = err;
+    }
+    // A typed error that carries the real status and none of the body.
+    expect(thrown).toBeInstanceOf(AxonFlowMalformedResponseError);
+    expect((thrown as AxonFlowMalformedResponseError).status).toBe(200);
+    expect((thrown as Error).message).not.toContain("allowed");
   });
 
   it("an error status whose body stalls is still that status, with an empty body, at the deadline", async () => {
@@ -241,7 +251,10 @@ describe("fetchBuffered: a redirect is refused, never followed", () => {
         ),
       );
       expect(out.error).toBeInstanceOf(AxonFlowRedirectRefusedError);
-      expect((out.error as Error).message).toContain(otherBase);
+      expect((out.error as AxonFlowRedirectRefusedError).status).toBe(status);
+      // The Location value is the peer's text: it is not in the message.
+      expect((out.error as Error).message).not.toContain(otherBase);
+      expect((out.error as Error).message).not.toContain("127.0.0.1");
       expect((out.error as Error).message).not.toContain("synth-tok-user");
       expect(out.ms).toBeLessThan(TIMEOUT_MS);
       // Give a followed redirect time to arrive, then prove none did.
@@ -327,7 +340,7 @@ describe("AxonFlowClient: no call outlives requestTimeoutMs", () => {
       res.end('{"allowed": tr');
     };
     const out = await timed(() => client().mcpCheckInput("openclaw.exec", "{}"));
-    expect(out.error).toBeInstanceOf(SyntaxError);
+    expect(out.error).toBeInstanceOf(AxonFlowMalformedResponseError);
     expect(out.ms).toBeLessThan(TIMEOUT_MS);
   });
 

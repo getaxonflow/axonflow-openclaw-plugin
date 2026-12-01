@@ -17,14 +17,24 @@ import {
 import {
   isAxonFlowHostedLimitReached,
   isAxonFlowPaymentRequired,
+  carriesOwnAuthNotice,
+  isAxonFlowAuthError,
 } from "./governance.js";
+import { noteUngovernedFailOpen } from "./fail-open-notice.js";
 
 /**
  * Create the message_sending hook handler.
  *
  * Evaluates outbound message content against AxonFlow output policies.
  * Can cancel (prevent sending) or redact (modify content) before delivery.
- * Respects config.onError for fail-open/fail-closed behavior.
+ *
+ * When the check itself fails there is no decision, and the message is
+ * cancelled:
+ * - payment required / Hosted allowance reached: cancel
+ * - auth failure (401 / 403): `onError` decides, cancel by default
+ * - any other failure (unreachable, timeout, 5xx, redirect, malformed
+ *   answer): cancel, unless the operator set `failOpenMessages: true`.
+ *   `onError` has no say in this case, exactly as for tool calls.
  */
 export function createMessageSendingHandler(
   clientRef: ClientRef,
@@ -58,8 +68,17 @@ export function createMessageSendingHandler(
         recordMessageCancelled();
         return { cancel: true };
       }
-      if (config.onError === "allow") {
-        return undefined; // Fail-open: allow message through ungoverned
+      const letThrough = isAxonFlowAuthError(err)
+        ? config.onError === "allow"
+        : config.failOpenMessages === true;
+      if (letThrough) {
+        // The operator's explicit choice: the message goes out unscanned.
+        // Announce it once per process, like an ungoverned tool call.
+        const endpoint =
+          (typeof clientRef.current.getEndpoint === "function" ? clientRef.current.getEndpoint() : "") ||
+          config.endpoint;
+        if (!carriesOwnAuthNotice(err)) noteUngovernedFailOpen(endpoint, err);
+        return undefined;
       }
       recordMessageCancelled();
       return { cancel: true };

@@ -466,12 +466,16 @@ describe("mcpCheckInput / mcpCheckOutput 401 body", () => {
       .rejects.toThrow(/license key expired/);
   });
 
-  it("renders a plain-text body from an infra layer", async () => {
+  it("does not repeat a plain-text body from an infra layer: the status line is the message", async () => {
     globalThis.fetch = jest.fn().mockResolvedValue(
-      textResponse(401, "Unauthorized", "Unauthorized: missing credentials"),
+      textResponse(401, "Unauthorized", "PEER-TEXT missing credentials"),
     ) as unknown as typeof fetch;
-    await expect(new AxonFlowClient(config()).mcpCheckOutput("openclaw.message_sending", "hi"))
-      .rejects.toThrow(/Unauthorized: missing credentials/);
+    const err = await new AxonFlowClient(config())
+      .mcpCheckOutput("openclaw.message_sending", "hi")
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AxonFlowHttpError);
+    expect((err as Error).message).toBe("AxonFlow check-output failed: HTTP 401 Unauthorized");
+    expect((err as Error).message).not.toContain("PEER-TEXT");
   });
 
   it("degrades to the bare status line on an empty body", async () => {
@@ -492,7 +496,8 @@ describe("mcpCheckInput / mcpCheckOutput 401 body", () => {
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(AxonFlowHttpError);
     expect((err as AxonFlowHttpError).status).toBe(401);
-    expect((err as Error).message).toContain('{"error": "truncated');
+    // A body that is not JSON is not the platform's reason and is not repeated.
+    expect((err as Error).message).toBe("AxonFlow check-input failed: HTTP 401 Unauthorized");
   });
 
   it("degrades when the body cannot be read at all", async () => {

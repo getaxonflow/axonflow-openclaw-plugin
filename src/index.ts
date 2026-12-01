@@ -207,6 +207,19 @@ export function registerAxonFlowGovernance(api: {
         "when the policy check fails.",
     );
   }
+  if ((config.failOpenToolsOverriddenByHighRisk ?? []).length > 0) {
+    (api.logger.warn ?? api.logger.error)(
+      `[AxonFlow] failOpenTools: ${(config.failOpenToolsOverriddenByHighRisk ?? []).length} entry(ies) also name a ` +
+        "tool in highRiskTools (compared ignoring case and whitespace). highRiskTools wins: those tools " +
+        "require approval when the policy check fails.",
+    );
+  }
+  if (config.failOpenMessages === true) {
+    (api.logger.warn ?? api.logger.error)(
+      "[AxonFlow] failOpenMessages is set: outbound messages go out UNSCANNED while the policy check " +
+        "is failing for a non-auth reason.",
+    );
+  }
   if ((config.failOpenTools ?? []).length > 0) {
     (api.logger.warn ?? api.logger.error)(
       `[AxonFlow] failOpenTools is set: ${(config.failOpenTools ?? []).join(", ")} will run ` +

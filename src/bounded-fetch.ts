@@ -36,18 +36,32 @@ export class AxonFlowResponseTooLargeError extends Error {
  * plugin talks to.
  */
 export class AxonFlowRedirectRefusedError extends Error {
-  constructor(status: number, location: string | null) {
-    let target = "another location";
-    try {
-      if (location) target = new URL(location).origin;
-    } catch {
-      // A relative or malformed Location: say nothing more specific.
-    }
+  readonly status: number;
+  // The Location value is deliberately not part of the message: it is text
+  // the peer chose, and nothing the peer writes belongs in what this plugin
+  // prints or decides on.
+  constructor(status: number) {
     super(
-      `AxonFlow endpoint answered with a redirect (HTTP ${status || "3xx"}) to ${target}; ` +
+      `AxonFlow endpoint answered with a redirect (HTTP ${status || "3xx"}); ` +
         "redirects are not followed. Configure the endpoint with its final URL.",
     );
     this.name = "AxonFlowRedirectRefusedError";
+    this.status = status;
+  }
+}
+
+/**
+ * Thrown by `BufferedResponse.parsedJson()` when the body is not JSON. It
+ * carries the response's real HTTP status and none of the body: a parser's
+ * own error message quotes the text it choked on, which is text the peer
+ * chose.
+ */
+export class AxonFlowMalformedResponseError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`AxonFlow answered HTTP ${status} with a body that is not valid JSON`);
+    this.name = "AxonFlowMalformedResponseError";
+    this.status = status;
   }
 }
 
@@ -73,15 +87,19 @@ export class BufferedResponse {
   }
 
   /**
-   * The body parsed as JSON. Throws (SyntaxError) when the body is not JSON,
-   * including a body the peer truncated.
+   * The body parsed as JSON. Throws `AxonFlowMalformedResponseError` when the
+   * body is not JSON, including a body the peer truncated.
    */
   parsedJson(): unknown {
     if (this.preParsed) {
-      if ("error" in this.preParsed) throw this.preParsed.error;
+      if ("error" in this.preParsed) throw new AxonFlowMalformedResponseError(this.status);
       return this.preParsed.value;
     }
-    return JSON.parse(this.bodyText);
+    try {
+      return JSON.parse(this.bodyText);
+    } catch {
+      throw new AxonFlowMalformedResponseError(this.status);
+    }
   }
 }
 
@@ -226,9 +244,8 @@ export async function fetchBuffered(
       signal: controller.signal,
     });
     if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
-      const location = response.headers?.get?.("location") ?? null;
       void response.body?.cancel?.().catch(() => undefined);
-      throw new AxonFlowRedirectRefusedError(response.status, location);
+      throw new AxonFlowRedirectRefusedError(response.status);
     }
     options.onStatus?.(response.status);
     let body: Awaited<ReturnType<typeof readBoundedBody>>;

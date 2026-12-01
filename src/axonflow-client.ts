@@ -18,6 +18,7 @@ import {
   type PepHandshakes,
 } from "./pep-handshake.js";
 import {
+  AxonFlowMalformedResponseError,
   AxonFlowRedirectRefusedError,
   AxonFlowResponseTooLargeError,
   BufferedResponse,
@@ -172,6 +173,7 @@ export function redactErrorBody(body: unknown, depth = 0): unknown {
 }
 
 export {
+  AxonFlowMalformedResponseError,
   AxonFlowRedirectRefusedError,
   AxonFlowResponseTooLargeError,
   BufferedResponse,
@@ -180,27 +182,28 @@ export {
 
 /**
  * Turn an already-read non-2xx body into the `responseBody` shape
- * `AxonFlowHttpError` carries, tolerating every wire form a deployment can
- * answer with: JSON object, JSON scalar/array, plain text from an ALB /
- * nginx / WAF, or nothing at all.
+ * `AxonFlowHttpError` carries. Only a JSON object is used: that is the form
+ * the platform answers in, and its reason fields are what
+ * `describeErrorBody` renders. Anything else (plain text or HTML from an
+ * ALB / nginx / WAF, a JSON scalar or array, nothing at all) becomes `{}`,
+ * which renders as the bare status line.
  *
  * Synchronous and never throws: the body was read, inside the request
- * deadline, by `requestBuffered`. An unparseable body degrades to its text,
- * and an empty one to `{}`, which renders as the bare status line.
+ * deadline, by `requestBuffered`.
  */
 function readErrorBody(response: BufferedResponse): Record<string, unknown> {
   let parsed: unknown;
   try {
     parsed = response.parsedJson();
   } catch {
-    const trimmed = response.bodyText.trim();
-    return trimmed === "" ? {} : { error: trimmed };
+    // Not JSON: an error page from a proxy, a WAF or a load balancer. Its
+    // text is not the platform's reason and is not repeated anywhere.
+    return {};
   }
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     return parsed as Record<string, unknown>;
   }
-  const trimmed = response.bodyText.trim();
-  return trimmed === "" ? {} : { error: trimmed };
+  return {};
 }
 
 /**
