@@ -21,6 +21,7 @@ import {
   isAxonFlowAuthError,
 } from "./governance.js";
 import { noteUngovernedFailOpen } from "./fail-open-notice.js";
+import { AxonFlowInsecureTransportError } from "./transport.js";
 
 /**
  * Create the message_sending hook handler.
@@ -68,9 +69,14 @@ export function createMessageSendingHandler(
         recordMessageCancelled();
         return { cancel: true };
       }
-      const letThrough = isAxonFlowAuthError(err)
-        ? config.onError === "allow"
-        : config.failOpenMessages === true;
+      // A request the transport rule refused is never a reason to send a
+      // message unscanned: neither onError nor failOpenMessages applies.
+      const letThrough =
+        err instanceof AxonFlowInsecureTransportError
+          ? false
+          : isAxonFlowAuthError(err)
+            ? config.onError === "allow"
+            : config.failOpenMessages === true;
       if (letThrough) {
         // The operator's explicit choice: the message goes out unscanned.
         // Announce it once per process, like an ungoverned tool call.

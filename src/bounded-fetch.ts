@@ -12,6 +12,8 @@
  * wait on the network.
  */
 
+import { assertTransportAllowed } from "./transport.js";
+
 /**
  * Largest response body the client will read, in bytes. A governance answer
  * is a few kilobytes; the list and search endpoints are paged. Anything
@@ -209,6 +211,11 @@ export interface FetchBufferedOptions {
   maxBodyBytes?: number;
   /** Called with the status as soon as the headers arrive, before the body is read. */
   onStatus?: (status: number) => void;
+  /**
+   * Allow plain http:// to a host that is not this machine. Set only from the
+   * plugin config key `allowInsecureHttpEndpoint`. See transport.ts.
+   */
+  allowInsecureHttp?: boolean;
 }
 
 /**
@@ -219,6 +226,9 @@ export interface FetchBufferedOptions {
  * - A peer that sends headers and then stalls, or streams without end, is
  *   cut off at the deadline and the body is cancelled.
  * - A body larger than the limit is refused while it streams.
+ * - The URL must pass the transport rule (transport.ts): https, or http to
+ *   this machine, and no credentials in the URL. Otherwise the call rejects
+ *   with `AxonFlowInsecureTransportError` and no request is made.
  * - A redirect is refused, not followed (`AxonFlowRedirectRefusedError`):
  *   the request, its headers and its body never go to a second origin.
  * - A 2xx answer whose body cannot be read to the end rejects. For an error
@@ -231,6 +241,9 @@ export async function fetchBuffered(
   init: RequestInit | undefined,
   options: FetchBufferedOptions,
 ): Promise<BufferedResponse> {
+  // The transport rule runs before anything else: a refused URL never
+  // reaches `fetch`, so no connection is opened and nothing is sent.
+  assertTransportAllowed(url, { allowInsecureHttp: options.allowInsecureHttp });
   const limitBytes = options.maxBodyBytes ?? MAX_RESPONSE_BODY_BYTES;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs);

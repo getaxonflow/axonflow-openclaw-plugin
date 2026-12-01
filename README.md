@@ -105,6 +105,9 @@ The plugin recognizes the following environment variables. All are optional with
 | `AXONFLOW_PEP_AUDIENCE` | The audience your AxonFlow decision proofs are bound to. Set it and this plugin declares what it can enforce on every governed call (ADR-065 PEP capability handshake, sent as `X-Axonflow-PEP-Handshake`): a platform running v10.4.0 or later then **refuses** to hand this plugin a mandatory obligation it has declared it cannot discharge, rather than assuming it will. The plugin presents **two** declarations under separate names, because its request and response paths discharge different obligations. A malformed value throws at construction rather than silently disabling the handshake. Unset (default): no header is sent and requests are byte-identical to v2.8.x. |
 | `AXONFLOW_RECOVERY_TIMEOUT_MS` | Per-HTTP-request timeout in milliseconds for the bundled `axonflow-openclaw-recover` CLI's calls to `/api/v1/recover` and `/api/v1/recover/verify`. Default `10000` (10s). Increase for high-latency networks; decrease for fail-fast CI environments. |
 | `AXONFLOW_UPGRADE_URL` | Overrides the authenticated hosted checkout endpoint surfaced by `axonflow-openclaw-status`. Defaults to `https://try.getaxonflow.com/api/v1/billing/checkout`. |
+| `AXONFLOW_CHECKPOINT_URL` | Sends the 7-day usage heartbeat to this URL instead of `https://checkpoint.getaxonflow.com/v1/ping`, for a checkpoint you run yourself. It must be `https://` (or `http://` to this machine); any other URL is refused and no heartbeat is sent. The heartbeat carries no credential. |
+| `ORG_ID` | If set, its value is sent as `org_id` in the usage heartbeat in place of the Hosted tenant ID. It is read for nothing else. Leave it unset unless you want heartbeats from several machines grouped under a label you choose. |
+| `AXONFLOW_HARNESS`, `AXONFLOW_HARNESS_REGISTER_URL`, `AXONFLOW_HARNESS_AGENT_ENDPOINT` | Used by this package's own tests to point the registration bootstrap at a server on this machine. Honoured only when `AXONFLOW_HARNESS=1`, and only for loopback URLs (`localhost`, `127.0.0.0/8`, `[::1]`); any other value is ignored. Do not set them in normal use. |
 | `AXONFLOW_TRY=1` | Forces the v1 telemetry `deployment_mode` classifier to report `community_saas` even when the configured endpoint is a custom hostname proxying `try.getaxonflow.com`. No effect outside the heartbeat payload. |
 
 This table is the published declaration for user-facing environment variables. The [`manifest-envvars-coverage`](.github/workflows/manifest-envvars-coverage.yml) gate keeps it aligned with shipped code. The code-plugin manifest intentionally omits unsupported top-level `envVars` and `runtimeBehavior` fields.
@@ -458,7 +461,8 @@ See [Configure](#configure) below for the full pluginConfig schema (`highRiskToo
 | `onError` | No | `"block"` | Governs behavior on **auth/config errors only** (the endpoint answers 401). `"block"` denies the tool call with a message telling the operator to fix configuration and cancels the outbound message; `"allow"` lets them through ungoverned. It does not decide what happens when the policy check fails for another reason — see `failOpenTools`, `failOpenMessages` and Fail behavior below. |
 | `failOpenTools` | No | `[]` | Exact tool names that may run **without a policy decision** while the policy check is failing for a non-auth reason. Empty by default: such a call requires native OpenClaw approval. No wildcard. `highRiskTools` wins, compared ignoring case and whitespace. |
 | `failOpenMessages` | No | `false` | Let an outbound message go out **unscanned** while its policy check is failing for a non-auth reason. Off by default: the message is cancelled. |
-| `requestTimeoutMs` | No | `8000` | Timeout for policy checks, output scans, audit writes, and health checks |
+| `allowInsecureHttpEndpoint` | No | `false` | Allow plain `http://` to an endpoint that is not this machine. Off by default: the plugin sends requests over `https://`, or over `http://` to `localhost`, `127.0.0.0/8` and `[::1]` only, and refuses any other `http://` endpoint before a request is made. Turn it on only for a host on a private network you control that cannot serve TLS; credentials and governance data are then sent unencrypted, and the plugin logs one warning at startup naming the host. See [Security model](#security-model). |
+| `requestTimeoutMs` | No | `8000` | Timeout for policy checks, output scans, audit writes, and health checks. It covers the whole exchange, including reading the response body. |
 
 ### Fail behavior
 
@@ -649,7 +653,7 @@ The licence tier sent is whatever the platform reported about itself, relayed ve
 
 Two further values are relayed on the same terms, from the same response: the platform's **edition** and the deployment mode the **platform reports about itself**. The second is deliberately separate from the `deployment_mode` above, which is this plugin's own classification of the endpoint it was pointed at — they answer different questions and routinely differ, so neither is written over the other. Both are omitted entirely whenever the platform does not report them — whether the member is missing or present as `null`, both of which mean not-learned — which is the case for every platform released before they existed. Any relayed value longer than 64 bytes is dropped whole rather than truncated, since a truncated value would be something the platform never said.
 
-The heartbeat refuses HTTP redirects on both legs. A redirected `/health` teaches the plugin nothing rather than reading values from a host you did not configure, and a redirected checkpoint POST is not treated as a delivery — `fetch` would otherwise re-issue it as a bodyless GET whose success advanced the 7-day stamp on a ping that was never received, silencing this machine for a week.
+Both heartbeat requests go through the same request helper as every other request the plugin makes: the transport rule applies, one deadline covers the request and its response body, the `/health` answer is limited to 256 KiB and the checkpoint answer to 64 KiB, and neither request carries a credential; the plugin sets no header on them beyond `Content-Type`. The heartbeat refuses HTTP redirects on both legs. A redirected `/health` teaches the plugin nothing rather than reading values from a host you did not configure, and a redirected checkpoint POST is not treated as a delivery — `fetch` would otherwise re-issue it as a bodyless GET whose success advanced the 7-day stamp on a ping that was never received, silencing this machine for a week.
 
 Opt out: set `AXONFLOW_TELEMETRY=off` in the environment OpenClaw runs in.
 
@@ -669,6 +673,28 @@ Opt out: set `AXONFLOW_TELEMETRY=off` in the environment OpenClaw runs in.
 | Version compatibility check | On plugin init | Plugin version | Fire-and-forget |
 | Hosted account linking | When you run the [installed plugin's link command](#link-your-hosted-account) | Locally generated client secret to Portal device start, then an approval code to enter in the Portal | Don't run the CLI; use an explicit self-hosted endpoint for Community Edition instead |
 | Credential recovery | Only when you run `axonflow-openclaw-recover` | The email address you pass on the command line, then the magic-link token you paste back | Don't run the CLI — it never fires from the plugin runtime |
+
+---
+
+## Security model
+
+This section states what the plugin does on the network and on disk, in plain terms. Each statement is enforced in code and covered by a test; `npm run check:request-discipline` fails the build if a request is added that goes around the one request helper.
+
+**What is sent, and where.** The plugin talks to two hosts: the AxonFlow endpoint you configure (Hosted: `try.getaxonflow.com`), and `checkpoint.getaxonflow.com` for the usage heartbeat. The [network calls table](#network-calls-this-plugin-makes) lists every request and its content. Tool names and arguments, outbound message bodies, and audit excerpts go to the AxonFlow endpoint only. The heartbeat carries no credential, no tool data and no message content. LLM provider keys are never read or sent.
+
+**Transport.** Every request is sent over `https://`. Plain `http://` is accepted only to this machine: `localhost`, `127.0.0.0/8` and `[::1]`. Any other `http://` endpoint is refused before a request is built, so no connection is opened and no credential or data is sent. A name that only starts like a loopback name (`localhost.example.com`, `127.0.0.1.example.com`) is not loopback. A URL that contains a user name or password is always refused; credentials belong in `clientId` and `clientSecret`. If your AxonFlow runs on a private network without TLS, set `allowInsecureHttpEndpoint: true`: the plugin then sends over `http://` to that host and logs one warning at startup naming it. The opt-in covers the configured AxonFlow endpoint only. The heartbeat URL and the `axonflow-openclaw-link` and `axonflow-openclaw-recover` commands have no opt-in.
+
+**Redirects.** A redirect is never followed. The request, its headers and its body are not re-sent to the location a redirect names.
+
+**Limits on what is read.** One deadline (`requestTimeoutMs`, default 8 seconds) covers each request and its whole response body. A response body is read as a stream and refused past 4 MiB (256 KiB for the `/health` probe, 64 KiB for the heartbeat answer); the transfer is cancelled. No request is made by any other route: the package imports no HTTP, socket or child-process module and runs no shell command.
+
+**When a policy check fails.** A tool call that could not be checked (endpoint unreachable, timeout, HTTP 5xx, redirect, malformed or oversize answer, a refused transport, parameters that cannot be serialised) requires native OpenClaw approval and is denied if nobody answers. An outbound message that could not be checked is cancelled. A tool runs without a decision only if you named it in `failOpenTools`, and a message only if you set `failOpenMessages`; neither applies to a refused transport. `onError: "allow"` applies only to an HTTP 401 from the endpoint. Each of these settings is off by default and is logged when it takes effect.
+
+**What is shown and logged.** A credential is never written to a log line, an error message, a block reason or the heartbeat: not the client secret, the per-user token, the recovery token or the device code. Text and URLs taken from a server answer are shown only after control characters are removed and the length is limited, and a checkout link is shown only if it is a well-formed `https://` URL with no credentials in it. The configured endpoint is logged as scheme, host and port only.
+
+**Files.** The plugin writes only inside its own config directory and cache directory (`AXONFLOW_CONFIG_DIR`, `AXONFLOW_CACHE_DIR`, or the OS defaults). The credential file is created with mode `0600` in a directory with mode `0700`, through an exclusively created temporary file. A credential file is not used if it is a symbolic link, is not owned by the current user, or has any other mode.
+
+**Code.** The package has no install scripts, no bundled binary, no minified or generated code beyond the TypeScript compiler's output, and no `eval` or dynamic code loading.
 
 ---
 

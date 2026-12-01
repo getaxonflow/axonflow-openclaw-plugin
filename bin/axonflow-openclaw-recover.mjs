@@ -204,11 +204,8 @@ async function runVerify(token, endpoint, timeoutMs) {
 
   process.stderr.write(`✓ Verify succeeded — credentials issued for ${clean(result.email)}\n`);
   process.stderr.write(`  tenant_id:  ${clean(result.tenant_id)}\n`);
-  if (result.secret_prefix) {
-    process.stderr.write(`  secret:     ${result.secret_prefix}… (full value will be persisted)\n`);
-  } else {
-    process.stderr.write(`  secret:     ${result.secret.slice(0, 8)}… (full value will be persisted)\n`);
-  }
+  // No part of the secret is printed.
+  process.stderr.write('  secret:     (received; it will be saved to the credential file, not shown)\n');
   process.stderr.write(`  endpoint:   ${clean(result.endpoint)}\n`);
   process.stderr.write(`  expires_at: ${clean(result.expires_at)}\n`);
   if (result.note) {

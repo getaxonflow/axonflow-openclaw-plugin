@@ -1,7 +1,7 @@
 {
   "id": "axonflow-governance",
   "name": "AxonFlow Governance",
-  "description": "Connects to AxonFlow (SaaS or self-hosted) for policy enforcement, approval gates, PII scanning, and audit trails in OpenClaw agents. Sends governance events to AxonFlow Community SaaS (try.getaxonflow.com) by default; set AXONFLOW_ENDPOINT or pluginConfig.endpoint for self-hosted, AXONFLOW_COMMUNITY_SAAS=0 to disable auto-registration, AXONFLOW_TELEMETRY=off to disable the 7-day usage heartbeat.",
+  "description": "Connects to AxonFlow (Hosted or self-hosted) for policy enforcement, approval gates, PII scanning, and audit trails in OpenClaw agents. Sends tool inputs, outbound messages and audit excerpts to the AxonFlow endpoint over HTTPS (plain HTTP only to this machine unless allowInsecureHttpEndpoint is set). The default endpoint is AxonFlow Hosted (try.getaxonflow.com), which governs nothing until the client is linked to a Hosted account; set AXONFLOW_ENDPOINT or pluginConfig.endpoint for self-hosted. AXONFLOW_COMMUNITY_SAAS=0 disables the Hosted bootstrap, AXONFLOW_TELEMETRY=off disables the 7-day usage heartbeat.",
   "contracts": {
     "tools": [
       "axonflow_audit_search",
@@ -60,6 +60,11 @@
     "failOpenMessages": {
       "label": "Fail-Open Messages",
       "help": "Let an outbound message go out UNSCANNED when its policy check fails for a non-auth reason (unreachable, timeout, 5xx, redirect, malformed answer). Off by default: the message is cancelled. On Auth/Config Error does not decide this case.",
+      "advanced": true
+    },
+    "allowInsecureHttpEndpoint": {
+      "label": "Allow Insecure HTTP Endpoint",
+      "help": "Off by default. The plugin sends requests over https://, or over http:// to localhost, 127.0.0.0/8 and [::1] only; any other http:// endpoint is refused before a request is made. Turn this on only for a host on a private network you control that cannot serve TLS: credentials and governance data are then sent unencrypted.",
       "advanced": true
     },
     "governedTools": {
@@ -134,6 +139,10 @@
         "default": []
       },
       "failOpenMessages": {
+        "type": "boolean",
+        "default": false
+      },
+      "allowInsecureHttpEndpoint": {
         "type": "boolean",
         "default": false
       },

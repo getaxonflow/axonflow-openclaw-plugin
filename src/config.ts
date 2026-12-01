@@ -170,6 +170,16 @@ export interface AxonFlowPluginConfig {
   failOpenMessages?: boolean;
 
   /**
+   * Allow plain http:// to an AxonFlow endpoint that is not this machine.
+   * Default false: the plugin sends requests over https://, or over http://
+   * to localhost, 127.0.0.0/8 and [::1] only, and refuses any other http://
+   * endpoint before a request is built (see transport.ts). Set this to true
+   * only for a host on a private network you control that cannot serve TLS:
+   * credentials and governance data then travel unencrypted.
+   */
+  allowInsecureHttpEndpoint?: boolean;
+
+  /**
    * Tools to govern. If empty, ALL tools are governed.
    * Use this to selectively enable governance on specific tools.
    */
@@ -377,6 +387,7 @@ export function resolveConfig(
     ...(failOpen.ignored.length > 0 ? { failOpenToolsIgnored: failOpen.ignored } : {}),
     ...(failOpen.overridden.length > 0 ? { failOpenToolsOverriddenByHighRisk: failOpen.overridden } : {}),
     failOpenMessages: safe["failOpenMessages"] === true,
+    allowInsecureHttpEndpoint: safe["allowInsecureHttpEndpoint"] === true,
     governedTools: Array.isArray(safe["governedTools"])
       ? (safe["governedTools"] as string[])
       : [],

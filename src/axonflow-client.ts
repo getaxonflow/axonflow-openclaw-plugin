@@ -26,6 +26,7 @@ import {
   fetchBuffered,
 } from "./bounded-fetch.js";
 import { stripControlCharacters } from "./sanitize-text.js";
+import { endpointForDisplay, safeHttpsUrlForDisplay } from "./transport.js";
 import { VERSION } from "./version.js";
 
 /**
@@ -503,6 +504,8 @@ export class AxonFlowClient {
   private readonly endpoint: string;
   private readonly authHeader: string;
   private readonly requestTimeoutMs: number;
+  /** From `allowInsecureHttpEndpoint`; see transport.ts. */
+  private readonly allowInsecureHttp: boolean;
   private readonly userEmail: string | undefined;
   private readonly userToken: string | undefined;
   private readonly clientHeader: string;
@@ -557,6 +560,7 @@ export class AxonFlowClient {
     while (ep.endsWith("/")) ep = ep.slice(0, -1);
     this.endpoint = ep;
     this.requestTimeoutMs = config.requestTimeoutMs ?? 8000;
+    this.allowInsecureHttp = config.allowInsecureHttpEndpoint === true;
     const credentials = Buffer.from(
       `${config.clientId}:${config.clientSecret}`,
     ).toString("base64");
@@ -789,9 +793,10 @@ export class AxonFlowClient {
     }
     if (!this.paymentPromptEmitted) {
       this.paymentPromptEmitted = true;
-      const message = checkoutUrl.startsWith("http")
-        ? `[AxonFlow] Hosted governance needs an active plan. Complete checkout: ${checkoutUrl}`
-        : `[AxonFlow] Hosted governance needs an active plan. Run checkout against ${this.endpoint}/api/v1/billing/checkout.`;
+      const shownCheckoutUrl = safeHttpsUrlForDisplay(checkoutUrl);
+      const message = shownCheckoutUrl !== null
+        ? `[AxonFlow] Hosted governance needs an active plan. Complete checkout: ${shownCheckoutUrl}`
+        : `[AxonFlow] Hosted governance needs an active plan. Run checkout against ${endpointForDisplay(this.endpoint)}/api/v1/billing/checkout.`;
       const logger = this.upgradePromptLogger ?? noopUpgradePromptLogger;
       if (logger.warn) logger.warn(message);
       else logger.info?.(message);
@@ -817,6 +822,7 @@ export class AxonFlowClient {
   ): Promise<BufferedResponse> {
     return fetchBuffered(fetch, url, init, {
       timeoutMs: this.requestTimeoutMs,
+      allowInsecureHttp: this.allowInsecureHttp,
       // Issue #2275 follow-up — centralize 401 detection at the single fetch
       // chokepoint so the breaker engages regardless of which entry point
       // is responsible for the network call. It runs on the status line,

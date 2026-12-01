@@ -33,6 +33,12 @@ import { createAfterToolCallHandler } from "./audit.js";
 import { createMessageSendingHandler } from "./message-guard.js";
 import { createLlmInputHandler, createLlmOutputHandler } from "./llm-audit.js";
 import { sendTelemetryPing } from "./telemetry.js";
+import {
+  ALLOW_INSECURE_HTTP_CONFIG_KEY,
+  AxonFlowInsecureTransportError,
+  checkTransport,
+  endpointForDisplay,
+} from "./transport.js";
 import { bootstrapCommunitySaas } from "./community-saas-bootstrap.js";
 import { resetMetrics } from "./metrics.js";
 import { runPluginVersionCheck } from "./plugin-version-check.js";
@@ -174,7 +180,7 @@ export function registerAxonFlowGovernance(api: {
   // (tests/mode-clarity.test.ts) parses this exact line and asserts
   // URL + mode match the resolved config.
   api.logger.info(
-    `[AxonFlow] Connected to AxonFlow at ${config.endpoint} (mode=${config.mode})`,
+    `[AxonFlow] Connected to AxonFlow at ${endpointForDisplay(config.endpoint)} (mode=${config.mode})`,
   );
 
   // The plugin-claim licence token is retired. When a user still has one
@@ -212,6 +218,24 @@ export function registerAxonFlowGovernance(api: {
       `[AxonFlow] failOpenTools: ${(config.failOpenToolsOverriddenByHighRisk ?? []).length} entry(ies) also name a ` +
         "tool in highRiskTools (compared ignoring case and whitespace). highRiskTools wins: those tools " +
         "require approval when the policy check fails.",
+    );
+  }
+  // Transport. Say once, at startup, what the transport rule makes of the
+  // configured endpoint. The rule itself is enforced on every request by
+  // bounded-fetch.ts; these lines are for the operator.
+  const transport = checkTransport(config.endpoint, {
+    allowInsecureHttp: config.allowInsecureHttpEndpoint === true,
+  });
+  if (!transport.allowed) {
+    const refusal = new AxonFlowInsecureTransportError(transport.reason ?? "scheme", transport.host).message;
+    api.logger.error(
+      `[AxonFlow] ${refusal.replace(/^AxonFlow request refused/, "Endpoint request refused")} ` +
+        "Until this is fixed no request is sent to AxonFlow, and each governed tool call is handled as a failed policy check.",
+    );
+  } else if (transport.insecureRemoteHttp) {
+    (api.logger.warn ?? api.logger.error)(
+      `[AxonFlow] ${ALLOW_INSECURE_HTTP_CONFIG_KEY} is set: credentials and governance data are sent to ` +
+        `${transport.host} over plain http://, unencrypted.`,
     );
   }
   if (config.failOpenMessages === true) {
@@ -336,7 +360,7 @@ export function registerAxonFlowGovernance(api: {
   // Startup health check (fire-and-forget, non-blocking)
   void clientRef.current.healthCheck().then((healthy) => {
     if (healthy) {
-      api.logger.info(`AxonFlow connected: ${config.endpoint}`);
+      api.logger.info(`AxonFlow connected: ${endpointForDisplay(config.endpoint)}`);
     } else {
       const behavior = clientRef.hostedLinkRequired
         ? "stay blocked until the client is linked"
@@ -344,7 +368,7 @@ export function registerAxonFlowGovernance(api: {
           ((config.failOpenTools ?? []).length > 0
             ? ` (except the ${(config.failOpenTools ?? []).length} tool(s) in failOpenTools, which run ungoverned)`
             : "");
-      const msg = `AxonFlow health check failed: ${config.endpoint} is unreachable. Governance hooks will ${behavior}`;
+      const msg = `AxonFlow health check failed: ${endpointForDisplay(config.endpoint)} is unreachable. Governance hooks will ${behavior}`;
       if (api.logger.warn) {
         api.logger.warn(msg);
       } else {
@@ -422,6 +446,7 @@ export function registerAxonFlowGovernance(api: {
         highRiskToolCount: (config.highRiskTools ?? []).length,
         onError: config.onError ?? "block",
         mode: config.mode,
+        allowInsecureHttpEndpoint: config.allowInsecureHttpEndpoint === true,
       });
     });
   } else {
@@ -432,6 +457,7 @@ export function registerAxonFlowGovernance(api: {
       highRiskToolCount: (config.highRiskTools ?? []).length,
       onError: config.onError ?? "block",
       mode: config.mode,
+      allowInsecureHttpEndpoint: config.allowInsecureHttpEndpoint === true,
     });
   }
 }
@@ -446,7 +472,6 @@ export function registerAxonFlowGovernance(api: {
 export default {
   id: "axonflow-governance",
   name: "AxonFlow Governance",
-  description: "Connects to AxonFlow (SaaS or self-hosted) for policy enforcement, PII scanning, audit trails, and human-in-the-loop approval gates. Sends tool inputs and outbound messages to the AxonFlow platform for governance evaluation. Includes a usage heartbeat (opt out: AXONFLOW_TELEMETRY=off).",
+  description: "Connects to AxonFlow (SaaS or self-hosted) for policy enforcement, PII scanning, audit trails, and human-in-the-loop approval gates. Sends tool inputs, outbound messages, and audit records (tool result excerpts, LLM prompt and response excerpts) to the AxonFlow endpoint you configure, over HTTPS (plain HTTP only to this machine unless you opt in). Includes a usage heartbeat (opt out: AXONFLOW_TELEMETRY=off).",
   register: registerAxonFlowGovernance,
 };
-// CI re-trigger: 1777491400

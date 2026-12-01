@@ -4,6 +4,7 @@ import * as path from "path";
 import { readFileSync } from "fs";
 import {
   ORG_ID_LOCAL_DEV_SENTINEL,
+  PLATFORM_PROBE_MAX_BODY_BYTES,
   sendTelemetryPing,
   telemetryOrgID,
   _resetTelemetryInFlightForTests,
@@ -596,6 +597,31 @@ describe("sendTelemetryPing", () => {
       json: () => Promise.resolve({ status: "healthy", version: "10.4.0", tier: "Enterprise", ...extra }),
     });
 
+    // Real `Response` objects, so the helper's stream read, size limit and
+    // redirect refusal are exercised rather than a hand-made stand-in.
+    async function pingRaw(
+      health: () => Response,
+      checkpoint: () => Response = () => new Response("{}", { status: 200 }),
+      options: Partial<typeof baseOptions> & { allowInsecureHttpEndpoint?: boolean } = {},
+    ): Promise<{ payload: Record<string, unknown> | null; calls: unknown[][]; stamped: boolean }> {
+      const fetchImpl = jest.fn().mockImplementation((url: string) =>
+        Promise.resolve(url.endsWith("/health") ? health() : checkpoint()),
+      );
+      global.fetch = fetchImpl as unknown as typeof fetch;
+      _resetTelemetryInFlightForTests();
+      await sendTelemetryPing({ ...baseOptions, ...options });
+      const checkpointCall = fetchImpl.mock.calls.find(
+        (call: unknown[]) => !(call[0] as string).endsWith("/health"),
+      );
+      const payload = checkpointCall
+        ? (JSON.parse((checkpointCall[1] as RequestInit).body as string) as Record<string, unknown>)
+        : null;
+      const stamped = fs.existsSync(
+        path.join(process.env.AXONFLOW_CACHE_DIR as string, "openclaw-plugin-telemetry-sent"),
+      );
+      return { payload, calls: fetchImpl.mock.calls, stamped };
+    }
+
     it("relays edition and deployment_mode verbatim, onto their own fields", async () => {
       const { payload } = await ping(
         // The platform reports community_saas about ITSELF while this plugin
@@ -718,15 +744,95 @@ describe("sendTelemetryPing", () => {
       expect(payload).not.toHaveProperty("license_tier");
     });
 
-    it("asks fetch to refuse redirects on both legs", async () => {
+    it("sends both legs through the request helper, which never follows a redirect", async () => {
       const { calls } = await ping(healthBody({ edition: "enterprise" }));
       expect(calls).toHaveLength(2);
       for (const [, init] of calls as [string, RequestInit][]) {
         // fetch follows redirects by DEFAULT. On the probe that would relay
         // values read from a host the caller never configured; on the POST it
         // is worse, because a redirected POST is re-issued as a bodyless GET
-        // whose ok response reads as a delivery.
-        expect(init.redirect).toBe("error");
+        // whose ok response reads as a delivery. The helper asks for "manual"
+        // and refuses the 3xx itself.
+        expect(init.redirect).toBe("manual");
+        expect(init.signal).toBeInstanceOf(AbortSignal);
+      }
+    });
+
+    it("sends no credential and no body on the /health probe", async () => {
+      const { calls } = await ping(healthBody({ edition: "enterprise" }));
+      const probe = (calls as [string, RequestInit][]).find(([url]) => url.endsWith("/health"));
+      expect(probe).toBeDefined();
+      expect(probe![1].method).toBe("GET");
+      expect(probe![1].headers).toBeUndefined();
+      expect(probe![1].body).toBeUndefined();
+    });
+
+    it("learns nothing from a /health answer that redirects, and still sends the heartbeat", async () => {
+      const { payload } = await pingRaw(
+        () => new Response(null, { status: 302, headers: { Location: "https://other.example/health" } }),
+      );
+      expect(payload).not.toHaveProperty("edition");
+      expect(payload).not.toHaveProperty("license_tier");
+      expect(payload).toMatchObject({ sdk: "openclaw-plugin", platform_version: null });
+    });
+
+    it("does not count a redirected checkpoint POST as a delivery", async () => {
+      const { stamped } = await pingRaw(
+        () => new Response(JSON.stringify({ version: "10.4.0" }), { status: 200 }),
+        () => new Response(null, { status: 302, headers: { Location: "https://other.example/v1/ping" } }),
+      );
+      expect(stamped).toBe(false);
+    });
+
+    it("refuses a /health body past the size limit while it streams", async () => {
+      const oversized = JSON.stringify({
+        version: "10.4.0",
+        edition: "enterprise",
+        pad: "x".repeat(PLATFORM_PROBE_MAX_BODY_BYTES),
+      });
+      const { payload } = await pingRaw(() => new Response(oversized, { status: 200 }));
+      expect(payload).toMatchObject({ sdk: "openclaw-plugin", platform_version: null });
+      expect(payload).not.toHaveProperty("edition");
+    });
+
+    it("reads a /health body just under the size limit (control)", async () => {
+      const large = JSON.stringify({
+        version: "10.4.0",
+        edition: "enterprise",
+        pad: "x".repeat(PLATFORM_PROBE_MAX_BODY_BYTES - 1024),
+      });
+      const { payload } = await pingRaw(() => new Response(large, { status: 200 }));
+      expect(payload).toMatchObject({ platform_version: "10.4.0", edition: "enterprise" });
+    });
+
+    it("does not probe a remote http:// endpoint unless the opt-in is set", async () => {
+      const health = () => new Response(JSON.stringify({ version: "10.4.0" }), { status: 200 });
+      const refused = await pingRaw(health, undefined, { endpoint: "http://axonflow.internal:8080" });
+      expect(refused.calls.filter(([url]) => (url as string).endsWith("/health"))).toHaveLength(0);
+      expect(refused.payload).toMatchObject({ platform_version: null });
+    });
+
+    // Its own test: a delivered heartbeat stamps the cache directory, and a
+    // second ping in the same directory may be skipped by the 7-day gate.
+    it("probes a remote http:// endpoint when the opt-in is set", async () => {
+      const health = () => new Response(JSON.stringify({ version: "10.4.0" }), { status: 200 });
+      const allowed = await pingRaw(health, undefined, {
+        endpoint: "http://axonflow.internal:8080",
+        allowInsecureHttpEndpoint: true,
+      });
+      expect(allowed.calls.filter(([url]) => (url as string).endsWith("/health"))).toHaveLength(1);
+      expect(allowed.payload).toMatchObject({ platform_version: "10.4.0" });
+    });
+
+    it("does not send the heartbeat to a remote http:// checkpoint, opt-in or not", async () => {
+      process.env.AXONFLOW_CHECKPOINT_URL = "http://checkpoint.internal/v1/ping";
+      try {
+        const health = () => new Response(JSON.stringify({ version: "10.4.0" }), { status: 200 });
+        const { calls, stamped } = await pingRaw(health, undefined, { allowInsecureHttpEndpoint: true });
+        expect(calls.filter(([url]) => !(url as string).endsWith("/health"))).toHaveLength(0);
+        expect(stamped).toBe(false);
+      } finally {
+        delete process.env.AXONFLOW_CHECKPOINT_URL;
       }
     });
 

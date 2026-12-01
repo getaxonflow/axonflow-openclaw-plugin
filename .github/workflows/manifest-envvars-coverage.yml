@@ -9,9 +9,10 @@ name: manifest-envvars-coverage
 #   1. AXONFLOW_* references in src/, bin/  (shipped runtime code)
 #   2. README.md "## Environment variables" table  (user-facing prose)
 #
-# Internal-only vars (HARNESS_*, LOGS, OPENAPI_SPECS_DIR, CHECKPOINT_URL,
-# CLIENT_ID, CLIENT_SECRET) are excluded — these are SDK-side or test-only
-# and don't belong in the plugin manifest.
+# Vars the plugin does not read (LOGS, OPENAPI_SPECS_DIR, CLIENT_ID,
+# CLIENT_SECRET: SDK-side names that appear only in prose) are excluded.
+# Every variable the shipped code reads is in the table, including the
+# test-harness variables and the heartbeat URL override.
 #
 # Per `feedback_plugin_manifest_envvars_hygiene.md`.
 
@@ -46,7 +47,7 @@ jobs:
           # 1) AXONFLOW_* refs in shipped code (src/ + bin/), excluding internals
           grep -rhoE 'AXONFLOW_[A-Z_]+' src/ bin/ \
             | sort -u \
-            | grep -vE '^AXONFLOW_HARNESS|^AXONFLOW_LOGS|^AXONFLOW_OPENAPI|^AXONFLOW_CHECKPOINT_URL|^AXONFLOW_CLIENT_(ID|SECRET)$' \
+            | grep -vE '^AXONFLOW_LOGS|^AXONFLOW_OPENAPI|^AXONFLOW_CLIENT_(ID|SECRET)$' \
             > /tmp/code-refs.txt
           echo "Code references (src/ + bin/):"
           cat /tmp/code-refs.txt

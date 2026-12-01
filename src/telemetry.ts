@@ -16,9 +16,11 @@
  * in telemetry-context.ts; org_id resolution in telemetry-org-id.ts.
  */
 
+import { randomUUID } from "node:crypto";
 import { axonflowCacheDir } from "./cache-dir.js";
 import { ORG_ID_LOCAL_DEV_SENTINEL, telemetryOrgID } from "./telemetry-org-id.js";
 import { loadTelemetryConfig } from "./telemetry-config.js";
+import { fetchBuffered } from "./bounded-fetch.js";
 import {
   captureRuntimeInfo,
   ensureCacheDir,
@@ -29,6 +31,16 @@ import {
 } from "./telemetry-context.js";
 
 const TELEMETRY_TIMEOUT_MS = 3000;
+const PLATFORM_PROBE_TIMEOUT_MS = 2000;
+/**
+ * Largest /health body the probe will read. A real /health is about 6 KB and
+ * grows with the platform's capability list; 256 KiB leaves it forty times
+ * that. A larger body is refused while it streams and the probe contributes
+ * no field.
+ */
+export const PLATFORM_PROBE_MAX_BODY_BYTES = 256 * 1024;
+/** Largest heartbeat answer the plugin will read. The checkpoint answers with a few bytes. */
+export const HEARTBEAT_MAX_BODY_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface TelemetryPayload {
@@ -181,18 +193,9 @@ export function classifyEndpointType(endpoint: string): string {
 let inFlight: Promise<void> | null = null;
 
 function generateInstanceId(): string {
-  try {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-      return crypto.randomUUID();
-    }
-  } catch {
-    // Fall through to fallback
-  }
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === "x" ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
+  // A random identifier for this installation, from the platform's
+  // cryptographic generator. It is not derived from the machine or the user.
+  return randomUUID();
 }
 
 /**
@@ -281,35 +284,34 @@ function relayedValue(body: Record<string, unknown>, key: string): string | null
  * existed; a second round trip would make it a new data collection rather
  * than a new field on an existing one.
  */
-async function detectPlatformInfo(endpoint: string): Promise<PlatformInfo> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 2000);
+async function detectPlatformInfo(
+  endpoint: string,
+  allowInsecureHttp: boolean,
+): Promise<PlatformInfo> {
   try {
-    const resp = await fetch(`${endpoint}/health`, {
-      method: "GET",
-      signal: controller.signal,
-      // `fetch` FOLLOWS redirects by default. Without this a /health that
-      // redirects would have the plugin relay values read from whatever host
-      // the configured endpoint pointed at - breaking the disclosure that they
-      // are what YOUR platform reported, with the endpoint's operator choosing
-      // who supplies them. "error" makes a redirect throw into the catch below,
-      // which is the same fail-open path as any other probe failure.
-      redirect: "error",
-    });
-    // The deadline stays armed until the body below has been read: the timer
-    // is cleared only in the `finally`, so a /health that sends headers and
-    // then stalls is cut off at the same 2 seconds.
+    // The plugin's one request helper (bounded-fetch.ts): the transport rule
+    // is applied before the request, the 2-second deadline covers the body,
+    // the body is refused past PLATFORM_PROBE_MAX_BODY_BYTES while it
+    // streams, and a redirect is refused. Without the last, a /health that
+    // redirects would have the plugin relay values read from whatever host
+    // the configured endpoint pointed at - breaking the disclosure that they
+    // are what YOUR platform reported. Every one of those failures rejects
+    // into the catch below, which is the same fail-open path as any other
+    // probe failure. The request carries no header and no body.
+    const resp = await fetchBuffered(
+      fetch,
+      `${endpoint}/health`,
+      { method: "GET" },
+      {
+        timeoutMs: PLATFORM_PROBE_TIMEOUT_MS,
+        maxBodyBytes: PLATFORM_PROBE_MAX_BODY_BYTES,
+        allowInsecureHttp,
+      },
+    );
     // A non-2xx body is not an answer: it contributes neither field rather
     // than having its error body parsed for one.
     if (!resp.ok) return NO_PLATFORM_INFO;
-    // No byte cap on the body, deliberately (the 2-second deadline above is
-    // what bounds the read): a real /health is ~6 KB and is
-    // dominated by a `capabilities` map that grows every release, so any cap
-    // we picked would eventually start silently dropping BOTH fields with no
-    // diagnostic. The endpoint is the user's own configured agent, and the
-    // only part that reaches the wire is the tier string, which IS
-    // length-capped below.
-    const body = (await resp.json()) as Record<string, unknown> | null;
+    const body = resp.parsedJson() as Record<string, unknown> | null;
     // Defence in depth, and deliberately NOT load-bearing: `typeof null ===
     // "object"` and an array is an object too, but indexing any of these for
     // `.version` / `.tier` already yields undefined (or, for null, throws into
@@ -333,8 +335,6 @@ async function detectPlatformInfo(endpoint: string): Promise<PlatformInfo> {
     return { version, licenseTier, edition, platformDeploymentMode };
   } catch {
     return NO_PLATFORM_INFO;
-  } finally {
-    clearTimeout(timeoutId);
   }
 }
 
@@ -346,6 +346,8 @@ interface SendOptions {
   onError: string;
   /** "community-saas" | "self-hosted" — set by the caller after resolveConfig. */
   mode: string;
+  /** From the plugin config key `allowInsecureHttpEndpoint`. Applies to the /health probe only. */
+  allowInsecureHttpEndpoint?: boolean;
   now?: () => Date;
 }
 
@@ -404,7 +406,10 @@ async function sendInner(options: SendOptions): Promise<void> {
   const probeEndpoint = resolveProbeEndpoint(options.endpoint);
   let platformInfo: PlatformInfo = NO_PLATFORM_INFO;
   try {
-    platformInfo = await detectPlatformInfo(probeEndpoint);
+    platformInfo = await detectPlatformInfo(
+      probeEndpoint,
+      options.allowInsecureHttpEndpoint === true,
+    );
   } catch {
     platformInfo = NO_PLATFORM_INFO;
   }
@@ -450,29 +455,28 @@ async function sendInner(options: SendOptions): Promise<void> {
       : {}),
   };
 
-  // 5. Fire the heartbeat.
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), TELEMETRY_TIMEOUT_MS);
+  // 5. Fire the heartbeat, through the same request helper: transport rule,
+  // one deadline for the request and its body, a body size limit, and no
+  // redirect. A redirected POST is NOT a delivery: following one would
+  // re-issue it as a bodyless GET, an `ok` answer would come back for a ping
+  // the receiver never saw, and the 7-day stamp would advance - taking this
+  // machine dark for a week (sdk-rust#89). The helper rejects instead, and
+  // the stamp stays put. The checkpoint URL has no insecure-HTTP opt-in.
   let delivered = false;
   try {
-    const resp = await fetch(config.checkpointUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-      // A redirected POST is NOT a delivery, and following one is worse than
-      // failing: `fetch` re-issues a redirected POST as a bodyless GET, so a
-      // checkpoint URL answering 302 would return an `ok` response carrying
-      // nothing, `delivered` would be true, and the 7-day stamp would advance
-      // on a ping the receiver never saw - taking this machine dark for a
-      // week (sdk-rust#89). "error" throws instead, and the stamp stays put.
-      redirect: "error",
-    });
+    const resp = await fetchBuffered(
+      fetch,
+      config.checkpointUrl,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      { timeoutMs: TELEMETRY_TIMEOUT_MS, maxBodyBytes: HEARTBEAT_MAX_BODY_BYTES },
+    );
     delivered = resp.ok;
   } catch {
     delivered = false;
-  } finally {
-    clearTimeout(timeoutId);
   }
 
   // 6. Stamp-on-delivery. The atomic write lives in telemetry-context.ts.

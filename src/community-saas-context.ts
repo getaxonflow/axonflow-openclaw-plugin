@@ -11,6 +11,8 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { isLoopbackHostname } from "./transport.js";
+import { randomBytes } from "node:crypto";
 
 const DISCLOSURE_STAMP_NAME = "openclaw-plugin-community-saas-disclosure-shown";
 
@@ -27,9 +29,23 @@ export interface HarnessInputs {
 
 export function resolveHarnessInputs(): HarnessInputs {
   const harnessOn = process.env["AXONFLOW_HARNESS"] === "1";
-  const harnessRegisterUrl = harnessOn ? (process.env["AXONFLOW_HARNESS_REGISTER_URL"] ?? "") : "";
-  const harnessAgentEndpoint = harnessOn ? (process.env["AXONFLOW_HARNESS_AGENT_ENDPOINT"] ?? "") : "";
+  // The harness variables exist for this package's own tests, which run
+  // against a server on this machine. A value that names any other host is
+  // ignored, so they cannot be used to send a credential elsewhere.
+  const harnessRegisterUrl = harnessOn ? loopbackUrlOrEmpty(process.env["AXONFLOW_HARNESS_REGISTER_URL"]) : "";
+  const harnessAgentEndpoint = harnessOn ? loopbackUrlOrEmpty(process.env["AXONFLOW_HARNESS_AGENT_ENDPOINT"]) : "";
   return { harnessOn, harnessRegisterUrl, harnessAgentEndpoint };
+}
+
+function loopbackUrlOrEmpty(value: string | undefined): string {
+  if (!value) return "";
+  try {
+    const parsed = new URL(value);
+    const schemeOk = parsed.protocol === "http:" || parsed.protocol === "https:";
+    return schemeOk && isLoopbackHostname(parsed.hostname) ? value : "";
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -57,7 +73,12 @@ export function ensureSecureDir(dir: string): boolean {
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") {
-      try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
+      try { fs.chmodSync(dir, 0o700); } catch { /* checked below */ }
+      // Verified, not assumed: the directory must end up owner-only and
+      // owned by this user, or it is not used for a credential.
+      const stat = fs.statSync(dir);
+      if (!stat.isDirectory() || (stat.mode & 0o077) !== 0) return false;
+      if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return false;
     }
     return true;
   } catch {
@@ -88,8 +109,17 @@ export function readRegistrationIfFreshAndSafe(
 ): PersistedRegistration | null {
   let stat: fs.Stats;
   try {
-    stat = fs.statSync(file);
+    // lstat: a symbolic link is never followed to a credential.
+    stat = fs.lstatSync(file);
   } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+  if (
+    process.platform !== "win32" &&
+    typeof process.getuid === "function" &&
+    stat.uid !== process.getuid()
+  ) {
     return null;
   }
   if (process.platform !== "win32") {
@@ -147,10 +177,17 @@ export function isWithinBackoff(backoffFile: string, now: () => Date): boolean {
  */
 export function writeFileAtomicallyWithMode(file: string, content: string, mode: number): void {
   const dir = path.dirname(file);
-  const tmp = path.join(dir, `${path.basename(file)}.tmp.${process.pid}`);
-  fs.writeFileSync(tmp, content, { mode });
-  try { fs.chmodSync(tmp, mode); } catch { /* best effort */ }
-  fs.renameSync(tmp, file);
+  // An unpredictable name, created exclusively ("wx"): the write fails rather
+  // than follow a symlink or reuse a file someone else put there.
+  const tmp = path.join(dir, `${path.basename(file)}.tmp.${process.pid}.${randomBytes(8).toString("hex")}`);
+  try {
+    fs.writeFileSync(tmp, content, { mode, flag: "wx" });
+    try { fs.chmodSync(tmp, mode); } catch { /* best effort */ }
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* never created, or already moved */ }
+    throw err;
+  }
 }
 
 export function unlinkIfExists(file: string): void {

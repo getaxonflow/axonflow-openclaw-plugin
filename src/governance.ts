@@ -10,6 +10,8 @@ import type { ClientRef } from "./client-ref.js";
 import type { AxonFlowPluginConfig } from "./config.js";
 import { POLICY_CHECK_FAILURE_DEFAULT, shouldGovernTool } from "./config.js";
 import { noteUngovernedFailOpen } from "./fail-open-notice.js";
+import { AxonFlowInsecureTransportError, safeHttpsUrlForDisplay } from "./transport.js";
+import { textForDisplay } from "./sanitize-text.js";
 import {
   recordToolCallEvaluated,
   recordToolCallBlocked,
@@ -50,17 +52,28 @@ export function deriveConnectorType(toolName: string): string {
  * in both — so users see the same decision identifier + unblock path
  * regardless of whether they hit a deny or a highRiskTools approval gate.
  */
+/** Longest platform block reason shown to the user and the model, in characters. */
+const MAX_BLOCK_REASON_LENGTH = 1000;
+/** Longest identifier or name from a platform answer shown in a decision line. */
+const MAX_CONTEXT_FIELD_LENGTH = 200;
+
 export function formatRicherContext(check: MCPCheckInputResponse): string {
   const parts: string[] = [];
-  if (check.decision_id) parts.push(`decision: ${check.decision_id}`);
-  if (check.risk_level) parts.push(`risk: ${check.risk_level}`);
+  // Identifiers and names from the platform's answer: control characters
+  // removed and each one limited in length before it is shown.
+  const decisionId = textForDisplay(check.decision_id, MAX_CONTEXT_FIELD_LENGTH);
+  const riskLevel = textForDisplay(check.risk_level, MAX_CONTEXT_FIELD_LENGTH);
+  if (decisionId) parts.push(`decision: ${decisionId}`);
+  if (riskLevel) parts.push(`risk: ${riskLevel}`);
   if (check.policy_matches && check.policy_matches.length > 0) {
     const first = check.policy_matches[0];
-    if (first?.policy_name) parts.push(`policy: ${first.policy_name}`);
+    const policyName = textForDisplay(first?.policy_name, MAX_CONTEXT_FIELD_LENGTH);
+    if (policyName) parts.push(`policy: ${policyName}`);
   }
   if (check.override_available === true) {
-    if (check.override_existing_id) {
-      parts.push(`active override: ${check.override_existing_id}`);
+    const overrideId = textForDisplay(check.override_existing_id, MAX_CONTEXT_FIELD_LENGTH);
+    if (overrideId) {
+      parts.push(`active override: ${overrideId}`);
     } else {
       parts.push("override available via explain_decision MCP tool");
     }
@@ -201,7 +214,17 @@ export function createBeforeToolCallHandler(
     }
 
     const connectorType = deriveConnectorType(event.toolName);
-    const statement = JSON.stringify(event.params);
+    // Parameters that cannot be serialised (a BigInt, a circular structure)
+    // cannot be checked. That is a failed check, never an unhandled throw:
+    // the call requires approval.
+    let statement: string;
+    try {
+      statement = JSON.stringify(event.params);
+    } catch {
+      recordGovernanceError();
+      recordToolCallApprovalRequired();
+      return { requireApproval: approvalWithoutDecision(event.toolName) };
+    }
 
     let check;
     try {
@@ -218,10 +241,11 @@ export function createBeforeToolCallHandler(
 
       if (isAxonFlowPaymentRequired(err)) {
         recordToolCallBlocked();
-        const checkoutUrl = (err as { checkoutUrl?: unknown }).checkoutUrl;
+        // Shown only if it is a well-formed https URL with no credentials in it.
+        const checkoutUrl = safeHttpsUrlForDisplay((err as { checkoutUrl?: unknown }).checkoutUrl);
         return {
           block: true,
-          blockReason: typeof checkoutUrl === "string" && checkoutUrl.startsWith("https://")
+          blockReason: checkoutUrl !== null
             ? `AxonFlow Hosted governance needs an active plan. Complete checkout: ${checkoutUrl}`
             : "AxonFlow Hosted governance needs an active paid plan. Open the Hosted Portal to complete checkout.",
         };
@@ -269,8 +293,15 @@ export function createBeforeToolCallHandler(
         const toolFolded = event.toolName.trim().toLowerCase();
         const highRiskIgnoringCase =
           config.highRiskTools?.some((name) => name.trim().toLowerCase() === toolFolded) === true;
+        // A request the transport rule refused (plain http:// to a remote
+        // host, credentials in the URL) is a configuration fault, not an
+        // outage: failOpenTools does not apply to it, so no tool runs
+        // ungoverned because of it.
+        const transportRefused = err instanceof AxonFlowInsecureTransportError;
         const operatorAllowsUngoverned =
-          !highRiskIgnoringCase && config.failOpenTools?.includes(event.toolName) === true;
+          !transportRefused &&
+          !highRiskIgnoringCase &&
+          config.failOpenTools?.includes(event.toolName) === true;
         if (!operatorAllowsUngoverned && POLICY_CHECK_FAILURE_DEFAULT === "approval") {
           recordToolCallApprovalRequired();
           return { requireApproval: approvalWithoutDecision(event.toolName) };
@@ -314,7 +345,10 @@ export function createBeforeToolCallHandler(
 
     if (!check.allowed) {
       recordToolCallBlocked();
-      const baseReason = check.block_reason ?? "Blocked by AxonFlow policy";
+      // The platform's reason is shown to the user and fed back to the model:
+      // control characters are removed and the length is limited.
+      const baseReason =
+        textForDisplay(check.block_reason, MAX_BLOCK_REASON_LENGTH) || "Blocked by AxonFlow policy";
       return {
         block: true,
         blockReason: baseReason + formatRicherContext(check),

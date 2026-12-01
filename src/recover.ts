@@ -271,9 +271,19 @@ export async function verifyRecovery(
     typeof responseEndpoint !== "string" || responseEndpoint.length === 0 ||
     typeof email !== "string" || email.length === 0
   ) {
+    // Name the missing fields; never repeat the body, which may hold the
+    // credential this call was issuing.
+    const missing = [
+      ["tenant_id", tenantId],
+      ["secret", secret],
+      ["expires_at", expiresAt],
+      ["endpoint", responseEndpoint],
+      ["email", email],
+    ]
+      .filter(([, value]) => typeof value !== "string" || value.length === 0)
+      .map(([name]) => name as string);
     throw new Error(
-      `Recovery verify returned a malformed body — missing one or more required fields ` +
-      `(tenant_id, secret, expires_at, endpoint, email). Body: ${JSON.stringify(body).slice(0, 200)}`,
+      `Recovery verify returned a malformed body: missing or empty required field(s): ${missing.join(", ")}.`,
     );
   }
 
