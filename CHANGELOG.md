@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-01
+
+### Changed
+
+- **A governed tool whose policy check fails now requires approval instead of running.** When `before_tool_call` cannot get a decision for a non-auth reason, the tool call is held for native OpenClaw approval, denied after 60 seconds without an answer and denied at once on a host with no approval route. Before, a tool outside `highRiskTools` ran ungoverned with a one-time warning. "No decision" covers: the endpoint is unreachable or times out; it answers with a redirect; it answers 5xx; it answers **429 without the recognised limit envelope** (a plain per-minute rate limit); the answer is not valid JSON, is truncated or is larger than 4 MiB, which includes a 200 or 403 whose body is an HTML or plain-text page from a proxy or a WAF.
+- **An outbound message whose policy check fails for a non-auth reason is cancelled.** Before, `onError: "allow"` let a message out on any failure. `onError` now decides auth and configuration errors (a 401) only, for messages as for tool calls.
+- **`onError` applies only to a real 401 from the endpoint.** Whether a failure is an auth error is decided by the HTTP status the endpoint answered, never by the text of an error. A 403 does not reach `onError`: with a JSON body it is a policy block, and with any other body it is a failed check. Before, an error without a status was classified by matching words such as "auth" or "401" in its message.
+- **New setting `failOpenTools`** (default `[]`): exact names of tools that may run without a policy decision while the check is failing. This is how to keep the earlier behavior for the tools you choose, for example `failOpenTools: [read_file, list_directory]`. There is no wildcard: `"*"` and patterns are ignored and reported at startup. The first ungoverned call prints the one-time warning, and startup logs which tools the list names.
+- **New setting `failOpenMessages`** (default `false`): set it to `true` to keep the earlier behavior for outbound messages during an outage.
+- **`highRiskTools` wins over `failOpenTools`, ignoring case and surrounding whitespace.** `highRiskTools` entries are now trimmed and non-strings dropped, like `failOpenTools`. A `failOpenTools` entry that names a `highRiskTools` tool under any capitalisation is dropped and reported at startup. `excludedTools` still wins over every list: an excluded tool is not governed.
+- **The request deadline covers the response body.** `requestTimeoutMs` now bounds the whole exchange: the request, the status line and reading the body to the end. Before, the timer stopped when the headers arrived, so a peer that sent headers and then stalled could hold a governance call open. The same applies to the Hosted registration, account-recovery and device-link requests and to the platform-version probe.
+- **Response bodies are limited to 4 MiB.** A larger body is refused while it streams and the transfer is cancelled.
+- **Redirects are never followed**, by the plugin or by the `axonflow-openclaw-link` and `axonflow-openclaw-recover` commands. A redirect is refused: the request, its headers (including the per-user token) and its body (for the link command, the client secret) are not re-sent to the location it names. For a policy check this is a failed check, so the tool call requires approval. If your endpoint redirects, for example from `http://` to `https://`, configure the final URL.
+- **Text from a failed response is no longer repeated.** A block reason for an auth error states the HTTP status only. The one-time ungoverned warning names the kind of failure (a status, a timeout, a redirect, the runtime's error code). A response body that is not a JSON object, and a `Location` header, never appear in a message. A JSON error body's reason is still rendered where the platform's reason is the point: the override and explain tools, and the Hosted allowance message.
+- An error status (for example 401) whose body cannot be read is still reported as that status, with an empty body, no later than the deadline.
+- `package.json` declares `engines.node >=20`, the versions the suite runs on.
+
+### Added
+
+- `fetchBuffered`, `BufferedResponse`, `MAX_RESPONSE_BODY_BYTES`, `AxonFlowResponseTooLargeError`, `AxonFlowRedirectRefusedError` and `AxonFlowMalformedResponseError` (`src/bounded-fetch.ts`): the request helper. Every request the package makes goes through it, except the two telemetry requests, which carry no credential, refuse redirects themselves and keep their own short deadline.
+- `POLICY_CHECK_FAILURE_DEFAULT` in `src/config.ts`: the single constant that holds the tool-call default described above.
+
+### Validation
+
+- `tests/bounded-fetch.test.ts` runs real HTTP servers on loopback ports: headers followed by a stalled body, an endless stream under and over the size limit, an oversize `Content-Length`, truncated JSON, and an error status with a stalled body. Each case asserts the outcome, that the call ends by the deadline, and that the server sees the connection dropped. A second server proves that a 301, 302, 303, 307 or 308 to another origin delivers nothing there.
+- `tests/policy-check-failure-wire.test.ts` drives `before_tool_call` and `message_sending` through the real client against connection refused, a timeout, invalid JSON, a redirect and HTTP 500, and against answers whose text imitates an auth error (a redirect to a host named `auth`, a redirect to port 401, a 200 or 503 with the body `Unauthorized` or `Forbidden by WAF`, a plain-text 403): approval and cancellation under both `onError` values, with nothing from the response in the result or the warning.
+- `tests/governance.test.ts` and `tests/message-guard.test.ts` add the same failures as unit matrices, including that a fresh unlinked Hosted install still blocks before any check.
+- `tests/e2e/cli-redirect-two-server.mjs` runs the shipped commands unmodified against two real HTTPS servers: a redirect from the portal or the agent delivers nothing to the second origin, the link command saves no credential, and the status command makes no request.
+- `scripts/check-request-discipline.mjs` (`npm run check:request-discipline`, part of `npm run scan` and CI) scans `src/`, `bin/` and the built `dist/`. It fails on a reference to `fetch` (a call, an alias, `.call`/`.apply`), any use of the global object (`globalThis.fetch`, a destructured or aliased global), a response-body read, a `clearTimeout()` outside a `finally` block, a request that could follow a redirect, an import of a network module (`http`, `https`, `net`, `tls`, `child_process`, `undici` and the like) or a dynamic import whose argument is not one string literal, outside the helper and an exact per-file allowance. It is a tripwire for ordinary code, not a proof. It ships a self-test that proves both directions.
+
 ## [2.11.0] - 2026-12-01
 
 ### Changed

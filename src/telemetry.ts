@@ -296,11 +296,14 @@ async function detectPlatformInfo(endpoint: string): Promise<PlatformInfo> {
       // which is the same fail-open path as any other probe failure.
       redirect: "error",
     });
-    clearTimeout(timeoutId);
+    // The deadline stays armed until the body below has been read: the timer
+    // is cleared only in the `finally`, so a /health that sends headers and
+    // then stalls is cut off at the same 2 seconds.
     // A non-2xx body is not an answer: it contributes neither field rather
     // than having its error body parsed for one.
     if (!resp.ok) return NO_PLATFORM_INFO;
-    // No size cap on the body, deliberately: a real /health is ~6 KB and is
+    // No byte cap on the body, deliberately (the 2-second deadline above is
+    // what bounds the read): a real /health is ~6 KB and is
     // dominated by a `capabilities` map that grows every release, so any cap
     // we picked would eventually start silently dropping BOTH fields with no
     // diagnostic. The endpoint is the user's own configured agent, and the
@@ -329,8 +332,9 @@ async function detectPlatformInfo(endpoint: string): Promise<PlatformInfo> {
     const platformDeploymentMode = relayedValue(body, "deployment_mode");
     return { version, licenseTier, edition, platformDeploymentMode };
   } catch {
-    clearTimeout(timeoutId);
     return NO_PLATFORM_INFO;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 

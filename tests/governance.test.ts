@@ -6,7 +6,9 @@ import {
 import type { MCPCheckInputResponse } from "../src/axonflow-client.js";
 import { createAfterToolCallHandler } from "../src/audit.js";
 import { resolveConfig, shouldGovernTool } from "../src/config.js";
-import { AxonFlowClient } from "../src/axonflow-client.js";
+import { AxonFlowClient, AxonFlowHttpError } from "../src/axonflow-client.js";
+import type { ClientRef } from "../src/client-ref.js";
+import { resetFailOpenNoticeForTests } from "../src/fail-open-notice.js";
 import type { AxonFlowPluginConfig } from "../src/config.js";
 
 // ---------------------------------------------------------------------------
@@ -474,31 +476,95 @@ describe("createBeforeToolCallHandler", () => {
     );
   });
 
-  it("ALWAYS fails open on network error even when onError=block (#1545)", async () => {
-    // Issue #1545 Direction 3: network errors always fail-open regardless
-    // of config.onError. Only auth errors respect the config.
-    const client = mockClient({});
-    (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(new Error("ECONNREFUSED"));
-    const handler = createBeforeToolCallHandler({ current: client }, baseConfig());
+  // 2.12.0: a failed policy check is not a decision. The four ways a check
+  // can fail without being an auth error, each against the three tool
+  // classes. `onError` is varied to show it has no say here.
+  const NO_DECISION_FAILURES: Array<[string, () => unknown]> = [
+    ["connection refused", () => Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } })],
+    ["timeout", () => Object.assign(new Error("This operation was aborted"), { name: "AbortError" })],
+    ["invalid JSON", () => new SyntaxError("Unexpected token 'u', \"{\"allowed\": tru\" is not valid JSON")],
+    ["HTTP 500", () => new AxonFlowHttpError(500, "Internal Server Error", { error: "boom" }, "check-input")],
+  ];
 
-    const result = await handler({ toolName: "web_fetch", params: {} });
+  describe.each(NO_DECISION_FAILURES)("policy check fails: %s", (_label, makeError) => {
+    it.each(["block", "allow"] as const)(
+      "a governed tool requires approval by default (onError=%s)",
+      async (onError) => {
+        const client = mockClient({});
+        (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(makeError());
+        const handler = createBeforeToolCallHandler({ current: client }, baseConfig({ onError }));
 
-    // Network errors never block — even with the default onError=block.
-    expect(result).toBeUndefined();
+        const result = await handler({ toolName: "web_fetch", params: {} });
+
+        expect(result?.block).toBeUndefined();
+        expect(result?.requireApproval).toMatchObject({
+          timeoutBehavior: "deny",
+          severity: "critical",
+          description: expect.stringContaining("policy check unavailable"),
+        });
+      },
+    );
+
+    it("a tool in failOpenTools is allowed, with the one-time warning", async () => {
+      resetFailOpenNoticeForTests();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const client = mockClient({});
+        (client.mcpCheckInput as jest.Mock).mockRejectedValue(makeError());
+        const handler = createBeforeToolCallHandler(
+          { current: client },
+          baseConfig({ failOpenTools: ["web_fetch"] }),
+        );
+
+        expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+        expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0]?.[0])).toContain("UNGOVERNED");
+      } finally {
+        warn.mockRestore();
+        resetFailOpenNoticeForTests();
+      }
+    });
+
+    it("a high-risk tool requires approval even when it is also in failOpenTools", async () => {
+      const client = mockClient({});
+      (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(makeError());
+      const handler = createBeforeToolCallHandler(
+        { current: client },
+        baseConfig({ highRiskTools: ["web_fetch"], failOpenTools: ["web_fetch"] }),
+      );
+
+      const result = await handler({ toolName: "web_fetch", params: {} });
+      expect(result?.requireApproval?.timeoutBehavior).toBe("deny");
+    });
+
+    it("a fresh unlinked Hosted install still blocks, before any check", async () => {
+      const client = mockClient({});
+      (client.mcpCheckInput as jest.Mock).mockRejectedValue(makeError());
+      const handler = createBeforeToolCallHandler(
+        { current: client, hostedLinkRequired: true } as unknown as ClientRef,
+        baseConfig({ failOpenTools: ["web_fetch"], onError: "allow" }),
+      );
+
+      const result = await handler({ toolName: "web_fetch", params: {} });
+      expect(result?.block).toBe(true);
+      expect(result?.blockReason).toContain("Link this client");
+      expect(client.mcpCheckInput).not.toHaveBeenCalled();
+    });
   });
 
-  it("allows on network error when onError=allow", async () => {
+  it("an excluded tool is not checked and not held", async () => {
     const client = mockClient({});
-    (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(new Error("timeout"));
-    const config = baseConfig({ onError: "allow" as const });
-    const handler = createBeforeToolCallHandler({ current: client }, config);
-
-    const result = await handler({ toolName: "web_fetch", params: {} });
-
-    expect(result).toBeUndefined();
+    (client.mcpCheckInput as jest.Mock).mockRejectedValue(new Error("ECONNREFUSED"));
+    const handler = createBeforeToolCallHandler(
+      { current: client },
+      baseConfig({ excludedTools: ["web_fetch"] }),
+    );
+    expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(client.mcpCheckInput).not.toHaveBeenCalled();
   });
 
-  it("keeps high-risk approval on a network failure despite policy fail-open", async () => {
+  it("keeps high-risk approval on a network failure", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(new Error("ECONNREFUSED"));
     const config = baseConfig({ highRiskTools: ["payments_refund"], onError: "block" });
@@ -526,7 +592,7 @@ describe("createBeforeToolCallHandler", () => {
   it("blocks payment-required responses even when onError=allow", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
-      Object.assign(new Error("Hosted governance requires an active paid plan"), { status: 402 }),
+      new AxonFlowHttpError(402, "Payment Required", { error: "payment_required" }, "check-input"),
     );
     const config = baseConfig({ onError: "allow" as const });
     const handler = createBeforeToolCallHandler({ current: client }, config);
@@ -543,10 +609,7 @@ describe("createBeforeToolCallHandler", () => {
   it("blocks hosted monthly-limit responses even when onError=allow", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
-      Object.assign(new Error("Monthly hosted governance allowance reached"), {
-        status: 429,
-        responseBody: { error: "hosted_monthly_limit_reached" },
-      }),
+      new AxonFlowHttpError(429, "Too Many Requests", { error: "hosted_monthly_limit_reached" }, "check-input"),
     );
     const config = baseConfig({ onError: "allow" as const });
     const handler = createBeforeToolCallHandler({ current: client }, config);
@@ -554,26 +617,28 @@ describe("createBeforeToolCallHandler", () => {
     const result = await handler({ toolName: "payments_refund", params: {}, toolCallId: "call-limit" });
 
     expect(result?.block).toBe(true);
-    expect(result?.blockReason).toContain("Monthly hosted governance allowance reached");
+    expect(result?.blockReason).toContain("HTTP 429");
   });
 
   it("blocks on AUTH error when onError=block (default) — operator fixable (#1545)", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
-      new Error("HTTP 401 Unauthorized: invalid credentials"),
+      new AxonFlowHttpError(401, "Unauthorized", { error: "SECRET-BODY-TEXT invalid credentials" }, "check-input"),
     );
     const handler = createBeforeToolCallHandler({ current: client }, baseConfig());
 
     const result = await handler({ toolName: "web_fetch", params: {} });
 
     expect(result?.block).toBe(true);
-    expect(result?.blockReason).toContain("auth");
+    expect(result?.blockReason).toContain("auth error (HTTP 401)");
+    // The reason states the status only; nothing from the response is repeated.
+    expect(result?.blockReason).not.toContain("SECRET-BODY-TEXT");
   });
 
   it("allows on AUTH error when onError=allow (operator explicit opt-in)", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
-      new Error("HTTP 403 Forbidden"),
+      new AxonFlowHttpError(403, "Forbidden", {}, "check-input"),
     );
     const config = baseConfig({ onError: "allow" as const });
     const handler = createBeforeToolCallHandler({ current: client }, config);
@@ -590,40 +655,45 @@ describe("createBeforeToolCallHandler", () => {
 import { isAxonFlowAuthError } from "../src/governance.js";
 
 describe("isAxonFlowAuthError", () => {
-  it("classifies HTTP 401 by status", () => {
-    expect(isAxonFlowAuthError({ status: 401 })).toBe(true);
+  it("is true for a typed HTTP 401 and 403 from the endpoint", () => {
+    expect(isAxonFlowAuthError(new AxonFlowHttpError(401, "Unauthorized", {}, "check-input"))).toBe(true);
+    expect(isAxonFlowAuthError(new AxonFlowHttpError(403, "Forbidden", {}, "check-input"))).toBe(true);
   });
-  it("classifies HTTP 403 by statusCode", () => {
-    expect(isAxonFlowAuthError({ statusCode: 403 })).toBe(true);
+
+  it("is false for every other typed status", () => {
+    for (const status of [400, 402, 404, 408, 429, 500, 502, 503]) {
+      expect(isAxonFlowAuthError(new AxonFlowHttpError(status, "x", {}, "check-input"))).toBe(false);
+    }
   });
-  it("classifies 401 in message", () => {
-    expect(isAxonFlowAuthError(new Error("HTTP 401 Unauthorized"))).toBe(true);
+
+  // The message is never consulted: text is something a peer can choose.
+  it.each([
+    "HTTP 401 Unauthorized",
+    "unauthorized",
+    "forbidden",
+    "invalid credentials",
+    "invalid token",
+    "authentication required",
+    "ECONNREFUSED",
+    "request timeout",
+    "getaddrinfo ENOTFOUND auth.example.com",
+    "HTTP 500 Internal Server Error",
+  ])("is false for an untyped Error whatever its message says: %s", (message) => {
+    expect(isAxonFlowAuthError(new Error(message))).toBe(false);
   });
-  it("classifies unauthorized in message", () => {
-    expect(isAxonFlowAuthError(new Error("unauthorized"))).toBe(true);
+
+  it("is false for a typed 5xx whose platform reason talks about authentication", () => {
+    const err = new AxonFlowHttpError(503, "Service Unavailable", { error: "Forbidden by WAF: unauthorized" }, "check-input");
+    expect(isAxonFlowAuthError(err)).toBe(false);
   });
-  it("classifies forbidden in message", () => {
-    expect(isAxonFlowAuthError(new Error("forbidden"))).toBe(true);
+
+  it("is false for a look-alike object that merely carries a status field", () => {
+    expect(isAxonFlowAuthError({ status: 401 })).toBe(false);
+    expect(isAxonFlowAuthError({ statusCode: 403 })).toBe(false);
+    expect(isAxonFlowAuthError(Object.assign(new Error("x"), { status: 401 }))).toBe(false);
   });
-  it("classifies credentials in message", () => {
-    expect(isAxonFlowAuthError(new Error("invalid credentials"))).toBe(true);
-  });
-  it("classifies invalid token", () => {
-    expect(isAxonFlowAuthError(new Error("invalid token"))).toBe(true);
-  });
-  it("does NOT classify ECONNREFUSED", () => {
-    expect(isAxonFlowAuthError(new Error("ECONNREFUSED"))).toBe(false);
-  });
-  it("does NOT classify timeout", () => {
-    expect(isAxonFlowAuthError(new Error("request timeout"))).toBe(false);
-  });
-  it("does NOT classify DNS failure", () => {
-    expect(isAxonFlowAuthError(new Error("getaddrinfo ENOTFOUND"))).toBe(false);
-  });
-  it("does NOT classify 500 errors", () => {
-    expect(isAxonFlowAuthError(new Error("HTTP 500 Internal Server Error"))).toBe(false);
-  });
-  it("does NOT classify null/undefined", () => {
+
+  it("is false for null/undefined", () => {
     expect(isAxonFlowAuthError(null)).toBe(false);
     expect(isAxonFlowAuthError(undefined)).toBe(false);
   });

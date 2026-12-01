@@ -1,5 +1,12 @@
 import { createMessageSendingHandler } from "../src/message-guard.js";
-import type { AxonFlowClient } from "../src/axonflow-client.js";
+import {
+  AxonFlowHttpError,
+  AxonFlowMalformedResponseError,
+  AxonFlowRedirectRefusedError,
+  AxonFlowResponseTooLargeError,
+  type AxonFlowClient,
+} from "../src/axonflow-client.js";
+import { resetFailOpenNoticeForTests } from "../src/fail-open-notice.js";
 import type { AxonFlowPluginConfig } from "../src/config.js";
 
 function mockClient(overrides: {
@@ -96,21 +103,83 @@ describe("createMessageSendingHandler", () => {
     expect(result).toEqual({ cancel: true });
   });
 
-  it("allows message on network error when onError=allow", async () => {
-    const client = mockClient();
-    (client.mcpCheckOutput as jest.Mock).mockRejectedValueOnce(new Error("timeout"));
-    const config = { ...baseConfig, onError: "allow" as const };
-    const handler = createMessageSendingHandler({ current: client }, config);
-    const result = await handler({ to: "user", content: "Hello" });
-    expect(result).toBeUndefined();
+  // 2.12.0: a failed check is not a decision. onError decides auth errors
+  // only; every other failure cancels the message unless failOpenMessages.
+  const NON_AUTH_FAILURES: Array<[string, () => unknown]> = [
+    ["connection refused", () => Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } })],
+    ["timeout", () => Object.assign(new Error("This operation was aborted"), { name: "AbortError" })],
+    ["HTTP 500", () => new AxonFlowHttpError(500, "Internal Server Error", { error: "unauthorized" }, "check-output")],
+    ["a redirect", () => new AxonFlowRedirectRefusedError(307)],
+    ["an oversize body", () => new AxonFlowResponseTooLargeError(1024)],
+    ["a body that is not JSON", () => new AxonFlowMalformedResponseError(200)],
+    ["an untyped error whose message says 401 Unauthorized", () => new Error("HTTP 401 Unauthorized")],
+  ];
+
+  describe.each(NON_AUTH_FAILURES)("check fails: %s", (_label, makeError) => {
+    it.each(["block", "allow"] as const)("cancels the message with onError=%s", async (onError) => {
+      const client = mockClient();
+      (client.mcpCheckOutput as jest.Mock).mockRejectedValueOnce(makeError());
+      const handler = createMessageSendingHandler({ current: client }, { ...baseConfig, onError });
+      expect(await handler({ to: "user", content: "Hello" })).toEqual({ cancel: true });
+    });
+
+    it("lets the message through only with failOpenMessages: true, and says so once", async () => {
+      resetFailOpenNoticeForTests();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const client = mockClient();
+        (client.mcpCheckOutput as jest.Mock).mockRejectedValue(makeError());
+        const handler = createMessageSendingHandler(
+          { current: client },
+          { ...baseConfig, onError: "block", failOpenMessages: true },
+        );
+        expect(await handler({ to: "user", content: "Hello" })).toBeUndefined();
+        expect(await handler({ to: "user", content: "Hello again" })).toBeUndefined();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0]?.[0])).toContain("UNGOVERNED");
+      } finally {
+        warn.mockRestore();
+        resetFailOpenNoticeForTests();
+      }
+    });
+  });
+
+  describe.each([401, 403])("auth error: HTTP %i", (status) => {
+    const authError = () => new AxonFlowHttpError(status, "x", {}, "check-output");
+
+    it("cancels with the default onError=block, also when failOpenMessages is set", async () => {
+      for (const failOpenMessages of [false, true]) {
+        const client = mockClient();
+        (client.mcpCheckOutput as jest.Mock).mockRejectedValueOnce(authError());
+        const handler = createMessageSendingHandler(
+          { current: client },
+          { ...baseConfig, onError: "block", failOpenMessages },
+        );
+        expect(await handler({ to: "user", content: "Hello" })).toEqual({ cancel: true });
+      }
+    });
+
+    it("lets the message through with onError=allow", async () => {
+      resetFailOpenNoticeForTests();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const client = mockClient();
+        (client.mcpCheckOutput as jest.Mock).mockRejectedValueOnce(authError());
+        const handler = createMessageSendingHandler({ current: client }, { ...baseConfig, onError: "allow" });
+        expect(await handler({ to: "user", content: "Hello" })).toBeUndefined();
+      } finally {
+        warn.mockRestore();
+        resetFailOpenNoticeForTests();
+      }
+    });
   });
 
   it("cancels message on payment required even when onError=allow", async () => {
     const client = mockClient();
     (client.mcpCheckOutput as jest.Mock).mockRejectedValueOnce(
-      Object.assign(new Error("Hosted governance requires an active paid plan"), { status: 402 }),
+      new AxonFlowHttpError(402, "Payment Required", { error: "payment_required" }, "check-output"),
     );
-    const config = { ...baseConfig, onError: "allow" as const };
+    const config = { ...baseConfig, onError: "allow" as const, failOpenMessages: true };
     const handler = createMessageSendingHandler({ current: client }, config);
     const result = await handler({ to: "user", content: "Refund approved" });
     expect(result).toEqual({ cancel: true });
@@ -119,12 +188,9 @@ describe("createMessageSendingHandler", () => {
   it("cancels message on hosted monthly limit even when onError=allow", async () => {
     const client = mockClient();
     (client.mcpCheckOutput as jest.Mock).mockRejectedValueOnce(
-      Object.assign(new Error("Monthly hosted governance allowance reached"), {
-        status: 429,
-        responseBody: { error: "hosted_monthly_limit_reached" },
-      }),
+      new AxonFlowHttpError(429, "Too Many Requests", { error: "hosted_monthly_limit_reached" }, "check-output"),
     );
-    const config = { ...baseConfig, onError: "allow" as const };
+    const config = { ...baseConfig, onError: "allow" as const, failOpenMessages: true };
     const handler = createMessageSendingHandler({ current: client }, config);
     const result = await handler({ to: "user", content: "Refund approved" });
     expect(result).toEqual({ cancel: true });

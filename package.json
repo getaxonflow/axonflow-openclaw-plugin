@@ -1,6 +1,6 @@
 {
   "name": "@axonflow/openclaw",
-  "version": "2.11.0",
+  "version": "2.12.0",
   "description": "Connects to AxonFlow (SaaS or self-hosted) for policy enforcement, PII scanning, approval gates, and audit trails in OpenClaw agents",
   "type": "module",
   "main": "dist/index.js",
@@ -34,7 +34,10 @@
     "test:link": "npm run build && node tests/e2e/hosted-link-cli-smoke.mjs",
     "test:coverage": "jest --coverage",
     "check:publish-bait": "node scripts/check-publish-bait.mjs",
-    "scan": "npm run build && npm run check:publish-bait && node scripts/scan-tarball.mjs --no-build",
+    "check:request-discipline": "node scripts/check-request-discipline.mjs --self-test && node scripts/check-request-discipline.mjs",
+    "check:request-discipline:dist": "node scripts/check-request-discipline.mjs --require-dist",
+    "test:cli-redirects": "npm run build && node tests/e2e/cli-redirect-two-server.mjs",
+    "scan": "npm run build && npm run check:publish-bait && npm run check:request-discipline && npm run check:request-discipline:dist && node tests/e2e/cli-redirect-two-server.mjs && node scripts/scan-tarball.mjs --no-build",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -68,6 +71,9 @@
   "homepage": "https://docs.getaxonflow.com/docs/integration/openclaw/",
   "bugs": {
     "url": "https://github.com/getaxonflow/axonflow-openclaw-plugin/issues"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "peerDependencies": {
     "@axonflow/sdk": ">=7.0.0",

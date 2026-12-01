@@ -131,6 +131,45 @@ export interface AxonFlowPluginConfig {
   highRiskTools?: string[];
 
   /**
+   * Tools that may run WITHOUT a policy decision while the policy check is
+   * failing for a non-auth reason (endpoint unreachable, timeout, 5xx,
+   * malformed answer). Default: empty.
+   *
+   * Without an entry here, a governed tool whose policy check fails requires
+   * native OpenClaw approval instead of running (see
+   * `POLICY_CHECK_FAILURE_DEFAULT`). Naming a tool here is the operator's
+   * decision that it may run ungoverned during an outage; the first such
+   * call prints the one-time ungoverned warning.
+   *
+   * Exact tool names only. There is no wildcard: `"*"` is ignored.
+   * `highRiskTools` wins, compared ignoring case and surrounding whitespace:
+   * a tool in both lists still requires approval.
+   */
+  failOpenTools?: string[];
+
+  /**
+   * `failOpenTools` entries that were dropped while resolving the config
+   * (non-strings, blanks, `"*"`). Set by `resolveConfig`; index.ts logs
+   * them once so a dropped wildcard is not mistaken for an accepted one.
+   */
+  failOpenToolsIgnored?: string[];
+
+  /**
+   * `failOpenTools` entries dropped because they name a tool that is also in
+   * `highRiskTools`, compared ignoring case and surrounding whitespace.
+   * `highRiskTools` wins. Set by `resolveConfig`; index.ts logs them once.
+   */
+  failOpenToolsOverriddenByHighRisk?: string[];
+
+  /**
+   * Let an outbound message go out UNSCANNED when its policy check fails for
+   * a non-auth reason (unreachable, timeout, 5xx, redirect, malformed
+   * answer). Default false: the message is cancelled. `onError` does not
+   * decide this case; it decides auth and configuration errors only.
+   */
+  failOpenMessages?: boolean;
+
+  /**
    * Tools to govern. If empty, ALL tools are governed.
    * Use this to selectively enable governance on specific tools.
    */
@@ -148,12 +187,17 @@ export interface AxonFlowPluginConfig {
   defaultOperation?: string;
 
   /**
-   * Behavior when AxonFlow is unreachable (network error, timeout).
-   * - "block" (default): treat errors as policy blocks (fail-closed)
-   * - "allow": allow tool execution to proceed (fail-open)
+   * Behavior on AUTH / CONFIGURATION errors from AxonFlow (in practice HTTP
+   * 401: on the check paths a 403 with a JSON body is a policy block and any
+   * other 403 is a failed check),
+   * and on any failed check in the `message_sending` hook.
+   * - "block" (default): deny the tool call, cancel the message
+   * - "allow": let it proceed ungoverned (tools in `highRiskTools` still
+   *   require approval)
    *
-   * Fail-open prevents AxonFlow outages from breaking all tool execution.
-   * Fail-closed is safer but can cascade AxonFlow failures to the agent.
+   * It does NOT decide what happens to a tool call when the policy check
+   * fails for a non-auth reason (unreachable, timeout, 5xx, malformed
+   * answer). That is `POLICY_CHECK_FAILURE_DEFAULT` and `failOpenTools`.
    */
   onError?: "block" | "allow";
 
@@ -176,6 +220,46 @@ export interface AxonFlowPluginConfig {
    * Gate 4 mode-clarity test can assert it.
    */
   mode: "community-saas" | "self-hosted";
+}
+
+/**
+ * What a governed tool call does when its policy check fails for a non-auth
+ * reason and the tool is in neither `highRiskTools` nor `failOpenTools`.
+ *
+ * - "approval": the call requires native OpenClaw approval. No tool runs on
+ *   the strength of a check that did not happen.
+ * - "allow": the call runs ungoverned, with the one-time warning. This was
+ *   the behavior through 2.11.x.
+ *
+ * This constant is the single place the default lives.
+ */
+export const POLICY_CHECK_FAILURE_DEFAULT: "approval" | "allow" = "approval";
+
+/** Tool names from a raw config list: strings only, trimmed, blanks dropped, de-duplicated. */
+function normalizeToolList(raw: unknown): string[] {
+  const out: string[] = [];
+  if (!Array.isArray(raw)) return out;
+  for (const entry of raw) {
+    const name = typeof entry === "string" ? entry.trim() : "";
+    if (name !== "" && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/** Split raw `failOpenTools` into accepted exact names and dropped entries. */
+function resolveFailOpenTools(raw: unknown): { accepted: string[]; ignored: string[] } {
+  const accepted: string[] = [];
+  const ignored: string[] = [];
+  if (!Array.isArray(raw)) return { accepted, ignored };
+  for (const entry of raw) {
+    const name = typeof entry === "string" ? entry.trim() : "";
+    if (name === "" || name.includes("*")) {
+      ignored.push(typeof entry === "string" ? entry : String(entry));
+    } else if (!accepted.includes(name)) {
+      accepted.push(name);
+    }
+  }
+  return { accepted, ignored };
 }
 
 /**
@@ -260,6 +344,18 @@ export function resolveConfig(
     : "";
   const pepAudience = envAudience || cfgAudience || undefined;
 
+  // Both lists are normalised the same way (strings only, trimmed). The
+  // protective list then wins ignoring case: a name that is in highRiskTools
+  // under any capitalisation is removed from failOpenTools and reported.
+  const highRiskTools = normalizeToolList(safe["highRiskTools"]);
+  const highRiskFolded = new Set(highRiskTools.map((name) => name.toLowerCase()));
+  const failOpenRaw = resolveFailOpenTools(safe["failOpenTools"]);
+  const failOpen = {
+    accepted: failOpenRaw.accepted.filter((name) => !highRiskFolded.has(name.toLowerCase())),
+    ignored: failOpenRaw.ignored,
+    overridden: failOpenRaw.accepted.filter((name) => highRiskFolded.has(name.toLowerCase())),
+  };
+
   return {
     endpoint,
     clientId,
@@ -276,9 +372,11 @@ export function resolveConfig(
       typeof safe["userEmail"] === "string" && (safe["userEmail"] as string).trim()
         ? (safe["userEmail"] as string).trim()
         : undefined,
-    highRiskTools: Array.isArray(safe["highRiskTools"])
-      ? (safe["highRiskTools"] as string[])
-      : [],
+    highRiskTools,
+    failOpenTools: failOpen.accepted,
+    ...(failOpen.ignored.length > 0 ? { failOpenToolsIgnored: failOpen.ignored } : {}),
+    ...(failOpen.overridden.length > 0 ? { failOpenToolsOverriddenByHighRisk: failOpen.overridden } : {}),
+    failOpenMessages: safe["failOpenMessages"] === true,
     governedTools: Array.isArray(safe["governedTools"])
       ? (safe["governedTools"] as string[])
       : [],

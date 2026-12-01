@@ -38,6 +38,7 @@
 
 import * as fs from "fs";
 import * as path from "path";
+import { fetchBuffered, type BufferedResponse } from "./bounded-fetch.js";
 import { axonflowConfigDir } from "./cache-dir.js";
 import {
   ensureSecureDir,
@@ -100,14 +101,9 @@ async function fetchWithTimeout(
   init: RequestInit,
   timeoutMs: number,
   fetchImpl: typeof fetch,
-): Promise<Response> {
-  const controller = new AbortController();
-  const handle = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(handle);
-  }
+): Promise<BufferedResponse> {
+  // The deadline covers the response body too; see bounded-fetch.ts.
+  return fetchBuffered(fetchImpl, url, init, { timeoutMs });
 }
 
 /**
@@ -146,7 +142,7 @@ export async function requestRecovery(
   // Read body even on non-2xx so the caller can surface a useful diagnostic.
   let body: Record<string, unknown> = {};
   try {
-    body = (await response.json()) as Record<string, unknown>;
+    body = response.parsedJson() as Record<string, unknown>;
   } catch {
     // Empty / non-JSON body is fine for this endpoint.
   }
@@ -240,7 +236,7 @@ export async function verifyRecovery(
 
   let body: Record<string, unknown> = {};
   try {
-    body = (await response.json()) as Record<string, unknown>;
+    body = response.parsedJson() as Record<string, unknown>;
   } catch {
     // Fall through to the !ok branch.
   }

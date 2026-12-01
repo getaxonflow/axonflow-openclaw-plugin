@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, writeFileSync, chmodSync, linkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { axonflowConfigDir } from '../dist/cache-dir.js';
+import { fetchBuffered } from '../dist/bounded-fetch.js';
 
 const defaultPortal = 'https://portal.try.getaxonflow.com';
 const defaultAgent = 'https://try.getaxonflow.com';
@@ -17,15 +18,20 @@ function origin(value) {
   return parsed.origin;
 }
 
+// Every request goes through the plugin's one request helper: a 10-second
+// deadline that covers the response body, a body size limit, and no
+// redirects. The body of these requests is the client secret and then the
+// device code, so a redirect must never re-send them to another origin, and
+// an answer from anywhere but the portal must never be taken as the portal's.
 async function post(url, value) {
-  const response = await fetch(url, {
+  const response = await fetchBuffered(fetch, url, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(value), signal: AbortSignal.timeout(10_000),
-  });
+    body: JSON.stringify(value),
+  }, { timeoutMs: 10_000 });
   if (!response.ok && response.status !== 202) {
     throw new Error(`Link request failed (${response.status})`);
   }
-  return { status: response.status, body: await response.json() };
+  return { status: response.status, body: response.parsedJson() };
 }
 
 async function main() {

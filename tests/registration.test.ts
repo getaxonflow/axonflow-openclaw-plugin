@@ -184,8 +184,11 @@ describe("registerAxonFlowGovernance", () => {
           hooks.set(name, handler);
         }),
       });
-      expect(await hooks.get("before_tool_call")!({ toolName: "exec", params: { command: "true" } }))
-        .toBeUndefined();
+      // The self-hosted check was attempted, and the Hosted link fence did
+      // not block the call. (The stubbed check fails, so the answer is an
+      // approval request, not a block.)
+      const result = await hooks.get("before_tool_call")!({ toolName: "exec", params: { command: "true" } });
+      expect(result?.block).toBeUndefined();
       expect(mockFetch.mock.calls.some(([url]) => String(url).startsWith("http://127.0.0.1:8080")))
         .toBe(true);
     } finally {

@@ -32,6 +32,7 @@
  */
 
 import * as path from "path";
+import { fetchBuffered, type BufferedResponse } from "./bounded-fetch.js";
 import { axonflowCacheDir, axonflowConfigDir } from "./cache-dir.js";
 import {
   buildRegistrationLabel,
@@ -230,20 +231,19 @@ async function bootstrapCommunitySaasInner(
 
   // Issue the registration.
   const label = buildRegistrationLabel(opts?.pluginVersion);
-  let response: Response;
+  let response: BufferedResponse;
   try {
-    const ctl = new AbortController();
-    const timeoutHandle = setTimeout(() => ctl.abort(), 10_000);
-    try {
-      response = await fetchFn(registerUrl, {
+    // One 10-second deadline for the request and its body; see bounded-fetch.ts.
+    response = await fetchBuffered(
+      fetchFn,
+      registerUrl,
+      {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ label }),
-        signal: ctl.signal,
-      });
-    } finally {
-      clearTimeout(timeoutHandle);
-    }
+      },
+      { timeoutMs: 10_000 },
+    );
   } catch {
     return buildBootstrapResult(endpoint, "", "", "failed");
   }
@@ -266,7 +266,7 @@ async function bootstrapCommunitySaasInner(
 
   let parsed: PersistedRegistration;
   try {
-    const body = (await response.json()) as Partial<PersistedRegistration>;
+    const body = response.parsedJson() as Partial<PersistedRegistration>;
     if (
       typeof body.tenant_id !== "string" || body.tenant_id.length === 0 ||
       typeof body.secret !== "string" || body.secret.length === 0 ||
