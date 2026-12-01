@@ -83,7 +83,7 @@
     "onError": {
       "label": "On Auth/Config Error",
       "placeholder": "block",
-      "help": "What to do when AxonFlow rejects the plugin's credentials (HTTP 401/403). 'block' (default) denies the tool call and cancels the outbound message; 'allow' lets them through ungoverned. Does NOT apply to any other failure: when a policy check times out, cannot connect, is redirected, comes back 5xx or 429, or is malformed, a governed tool requires native OpenClaw approval and an outbound message is cancelled whatever this setting says, unless the tool is listed in Fail-Open Tools or Fail-Open Messages is on.",
+      "help": "What to do when AxonFlow rejects the plugin's credentials (HTTP 401). 'block' (default) denies the tool call and cancels the outbound message; 'allow' lets them through ungoverned. Does NOT apply to any other failure: when a policy check times out, cannot connect, is redirected, comes back 5xx or 429, or is malformed, a governed tool requires native OpenClaw approval and an outbound message is cancelled whatever this setting says, unless the tool is listed in Fail-Open Tools or Fail-Open Messages is on.",
       "advanced": true
     },
     "requestTimeoutMs": {

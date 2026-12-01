@@ -173,7 +173,9 @@ function approvalWithoutDecision(
  *   requireApproval, unless the operator listed the tool in `failOpenTools`
  *   (then it runs ungoverned, with the one-time warning). `highRiskTools`
  *   wins over `failOpenTools`.
- * - auth failure (401 / 403): `onError` decides, block by default
+ * - auth failure (a 401 from the endpoint; the check paths turn a JSON 403
+ *   into a policy block and any other 403 into a failed check): `onError`
+ *   decides, block by default
  */
 export function createBeforeToolCallHandler(
   clientRef: ClientRef,

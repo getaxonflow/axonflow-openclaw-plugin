@@ -187,7 +187,9 @@ export interface AxonFlowPluginConfig {
   defaultOperation?: string;
 
   /**
-   * Behavior on AUTH / CONFIGURATION errors from AxonFlow (HTTP 401 / 403),
+   * Behavior on AUTH / CONFIGURATION errors from AxonFlow (in practice HTTP
+   * 401: on the check paths a 403 with a JSON body is a policy block and any
+   * other 403 is a failed check),
    * and on any failed check in the `message_sending` hook.
    * - "block" (default): deny the tool call, cancel the message
    * - "allow": let it proceed ungoverned (tools in `highRiskTools` still

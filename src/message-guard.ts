@@ -31,7 +31,7 @@ import { noteUngovernedFailOpen } from "./fail-open-notice.js";
  * When the check itself fails there is no decision, and the message is
  * cancelled:
  * - payment required / Hosted allowance reached: cancel
- * - auth failure (401 / 403): `onError` decides, cancel by default
+ * - auth failure (a 401 from the endpoint): `onError` decides, cancel by default
  * - any other failure (unreachable, timeout, 5xx, redirect, malformed
  *   answer): cancel, unless the operator set `failOpenMessages: true`.
  *   `onError` has no say in this case, exactly as for tool calls.

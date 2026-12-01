@@ -20,19 +20,35 @@
  *      fetch`), `fetch.call(...)`, `fetch.apply(...)`, or `fetch` passed as a
  *      value. Each file may contain exactly the number of references listed
  *      in ALLOWED (the helper's callers pass `fetch` in; telemetry calls it).
- *   2. `fetch` reached through a global object (`globalThis.fetch`,
- *      `global["fetch"]`, `window.fetch`, `self.fetch`): never allowed.
- *   3. A response-body read (`.json()`, `.text()`, `.arrayBuffer()`,
- *      `.blob()`, `.formData()`, `.getReader()`, or the bracket forms
- *      `["json"]()`): only where ALLOWED says.
+ *      A direct CALL `fetch(...)` is counted separately, so a file allowed to
+ *      pass `fetch` to the helper cannot turn that into a call.
+ *   2. The global object itself: `globalThis`, or `global` / `window` /
+ *      `self` used as a value. Never allowed, in any form
+ *      (`globalThis.fetch`, `globalThis["fetch"]`, `const { fetch: f } =
+ *      globalThis`, `const g = globalThis`). Nothing this package ships
+ *      needs it.
+ *   3. A response-body read (`.json(...)`, `.text(...)`, `.arrayBuffer(...)`,
+ *      `.blob(...)`, `.formData(...)`, `.getReader(...)`, with or without
+ *      arguments, or the bracket forms `["json"]()`): only where ALLOWED
+ *      says.
  *   4. A `clearTimeout(...)` that is not the first statement of a `finally`
  *      block, which is how a deadline ends up cleared before the body read.
  *   5. Redirects: the helper must pass `redirect: "manual"`, and a file that
  *      calls `fetch` directly must pass `redirect: "error"` once per call.
  *   6. Another way to the network: importing, requiring or dynamically
- *      importing `http`, `https`, `http2`, `net`, `tls`, `dgram` (with or
- *      without `node:`) or `undici`, or using `XMLHttpRequest`, `WebSocket`
- *      or `EventSource`: never allowed.
+ *      importing `http`, `https`, `http2`, `net`, `tls`, `dgram` or
+ *      `child_process` (with or without `node:`) or `undici`; a dynamic
+ *      `import(...)` or `require(...)` whose argument is not one plain string
+ *      literal (so a module name cannot be assembled at run time); or using
+ *      `XMLHttpRequest`, `WebSocket` or `EventSource`: never allowed.
+ *
+ * Comments, string and template contents, and regular-expression literals
+ * are blanked before the identifier rules run, so a quote inside a regex
+ * cannot hide the code that follows it.
+ *
+ * This is a tripwire for ordinary code, not a proof: text patterns cannot see
+ * every way to reach the network. The helper itself and review are the
+ * controls; this guard keeps the common shapes from slipping in unnoticed.
  *
  * ALLOWED lists exact counts. A file with more is a finding; a file with
  * fewer is a stale allowance and also fails, so the list cannot rot into a
@@ -107,14 +123,29 @@ const SCAN = [
   { dir: "dist", ext: [".js", ".mjs", ".cjs"], skip: [], required: false },
 ];
 
-const NETWORK_MODULES = "(?:node:)?(?:http|https|http2|net|tls|dgram)|undici";
+const NETWORK_MODULES = "(?:node:)?(?:http|https|http2|net|tls|dgram|child_process)|undici";
 
-/** Blank out comments; with `strings`, blank string/template contents too. Line structure is kept. */
+/**
+ * Blank out comments and regular-expression literals; with `strings`, blank
+ * string/template contents too. Line structure is kept.
+ *
+ * A `/` starts a regex literal when it cannot be a division: at the start of
+ * the file, or after one of `( , = : [ ! & | ? { } ; + - * % < > ~ ^` or a
+ * keyword such as `return`. Inside the literal a `/` within a character
+ * class does not end it. Without this, a quote inside a regex (`/["]/`) would
+ * open a string that never closes and hide the rest of the line.
+ */
 function strip(source, { strings }) {
   let out = "";
   let i = 0;
   const n = source.length;
   const blank = (text) => text.replace(/[^\n]/g, " ");
+  const regexMayStart = () => {
+    const before = out.replace(/\s+$/, "");
+    if (before === "") return true;
+    if (/[(,=:[!&|?{};+\-*%<>~^]$/.test(before)) return true;
+    return /(?:^|[^\w$.])(?:return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/.test(before);
+  };
   while (i < n) {
     const two = source.slice(i, i + 2);
     const ch = source[i];
@@ -128,6 +159,30 @@ function strip(source, { strings }) {
       const stop = end === -1 ? n : end + 2;
       out += blank(source.slice(i, stop));
       i = stop;
+    } else if (ch === "/" && regexMayStart()) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < n && source[j] !== "\n") {
+        const c = source[j];
+        if (c === "\\") j += 1;
+        else if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) {
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        let stop = j + 1;
+        while (stop < n && /[a-z]/i.test(source[stop])) stop += 1; // flags
+        out += "/" + blank(source.slice(i + 1, stop - 1)) + " ";
+        i = stop;
+      } else {
+        out += ch; // not a regex after all (no closing slash on the line)
+        i += 1;
+      }
     } else if (ch === '"' || ch === "'" || ch === "`") {
       let j = i + 1;
       while (j < n && source[j] !== ch) {
@@ -196,14 +251,23 @@ function scan(root, allowed, { requireDist = false } = {}) {
         }
       }
 
-      // 2. fetch through a global object.
-      for (const hit of count(text, /\b(?:globalThis|global|window|self)\s*(?:\.\s*fetch\b|\[\s*["'`]fetch["'`]\s*\])/g)) {
-        findings.push(`${rel}:${lineOf(text, hit.index)}: fetch reached through a global object; use fetchBuffered`);
+      // 1b. direct CALLS of fetch, counted on their own: a file allowed to pass `fetch` as a value may not call it.
+      const calls = count(code, /(?<![.\w$])fetch\s*(?:\(|\.\s*(?:call|apply|bind)\b)/g);
+      const callBudget = allowed.directFetchCalls[rel] ?? 0;
+      if (calls.length > callBudget) {
+        for (const hit of calls) {
+          findings.push(`${rel}:${lineOf(code, hit.index)}: direct call of fetch [${calls.length} found, ${callBudget} allowed]; use fetchBuffered`);
+        }
+      }
+
+      // 2. the global object, in any form: member access, destructuring, or an alias.
+      for (const hit of count(code, /(?<![.\w$])(?:globalThis\b|(?:global|window|self)\b(?!\s*\??\s*:))/g)) {
+        findings.push(`${rel}:${lineOf(code, hit.index)}: uses the global object (${hit[0]}); fetch must not be reached through it`);
       }
 
       // 3. response-body reads, dot and bracket forms.
       const reads = [
-        ...count(code, /\.(?:json|text|arrayBuffer|blob|formData|getReader)\s*\(\s*\)/g),
+        ...count(code, /\.(?:json|text|arrayBuffer|blob|formData|getReader)\s*\(/g),
         ...count(text, /\[\s*["'`](?:json|text|arrayBuffer|blob|formData|getReader)["'`]\s*\]/g),
       ];
       if (reads.length > 0) seen.bodyRead[rel] = reads.length;
@@ -239,6 +303,10 @@ function scan(root, allowed, { requireDist = false } = {}) {
       );
       for (const hit of count(text, moduleUse)) {
         findings.push(`${rel}:${lineOf(text, hit.index)}: imports a network module (${hit[0].replace(/\s+/g, " ")}); every request must go through fetchBuffered`);
+      }
+      // A dynamic import or require whose argument is not exactly one string literal can name any module at run time.
+      for (const hit of count(text, /(?<![.\w$])(?:import|require)\s*\(\s*(?!["'`][^"'`+$]*["'`]\s*\))/g)) {
+        findings.push(`${rel}:${lineOf(text, hit.index)}: dynamic import/require whose argument is not a single string literal`);
       }
       for (const hit of count(code, /(?<![.\w$])(?:XMLHttpRequest|WebSocket|EventSource)\b/g)) {
         findings.push(`${rel}:${lineOf(code, hit.index)}: uses ${hit[0]}; every request must go through fetchBuffered`);
@@ -300,11 +368,11 @@ function selfTest() {
     expect("a clean tree passes", n({ "src/a.ts": "export const x = 1;\n" }) === 0);
 
     // 1. fetch references
-    expect("a direct fetch() is caught", n({ "src/a.ts": "await fetch(url);\n" }) === 1);
-    expect("a multi-line fetch(\\n is caught", n({ "src/a.ts": "await fetch(\n  url,\n);\n" }) === 1);
+    expect("a direct fetch() is caught", n({ "src/a.ts": "await fetch(url);\n" }) >= 1);
+    expect("a multi-line fetch(\\n is caught", n({ "src/a.ts": "await fetch(\n  url,\n);\n" }) >= 1);
     expect("an aliased fetch is caught: const f = fetch; f(u)", n({ "src/a.ts": "const f = fetch;\nawait f(u);\n" }) === 1);
-    expect("fetch.call(null, u) is caught", n({ "src/a.ts": "await fetch.call(null, u);\n" }) === 1);
-    expect("fetch.apply(null, [u]) is caught", n({ "src/a.ts": "await fetch.apply(null, [u]);\n" }) === 1);
+    expect("fetch.call(null, u) is caught", n({ "src/a.ts": "await fetch.call(null, u);\n" }) >= 1);
+    expect("fetch.apply(null, [u]) is caught", n({ "src/a.ts": "await fetch.apply(null, [u]);\n" }) >= 1);
     expect("fetch passed as a value is caught unless allowed", n({ "src/a.ts": "run(fetch, u);\n" }) === 1);
     expect("fetch passed as a value passes with its exact allowance", n({ "src/a.ts": "fetchBuffered(fetch, u);\n" }, { ...base, fetchRef: { "src/a.ts": 1 } }) === 0);
     expect("a method named fetch is not a reference to fetch", n({ "src/a.ts": "client.fetch(u); this.refetch(); const o = { fetch: 1 };\n" }) === 0);
@@ -313,12 +381,28 @@ function selfTest() {
     expect("a stale allowance fails", n({ "src/a.ts": "export {};\n" }, { ...base, fetchRef: { "src/a.ts": 1 } }) === 1);
 
     // 2. global object
-    expect("globalThis.fetch(u) is caught", n({ "src/a.ts": "await globalThis.fetch(u);\n" }) === 1);
-    expect('globalThis["fetch"](u) is caught', n({ "src/a.ts": 'await globalThis["fetch"](u);\n' }) === 1);
+    expect("globalThis.fetch(u) is caught", n({ "src/a.ts": "await globalThis.fetch(u);\n" }) >= 1);
+    expect('globalThis["fetch"](u) is caught', n({ "src/a.ts": 'await globalThis["fetch"](u);\n' }) >= 1);
     expect("global.fetch / window.fetch / self.fetch are caught", n({ "src/a.ts": "global.fetch(u); window.fetch(u); self.fetch(u);\n" }) === 3);
     expect("globalThis.fetch is caught even where a fetch reference is allowed", n({ "src/a.ts": "await globalThis.fetch(u);\n" }, { ...base, fetchRef: { "src/a.ts": 1 } }) >= 1);
 
+    expect("const { fetch: f } = globalThis; f(u) is caught", n({ "src/a.ts": "const { fetch: f } = globalThis;\nawait f(u);\n" }) === 1);
+    expect("const g = globalThis; g.fetch(u) is caught", n({ "src/a.ts": "const g = globalThis;\nawait g.fetch(u);\n" }) === 1);
+    expect("a property named window or self in a type is not the global object", n({ "src/a.ts": "interface W { window?: string; self: number }\nconst o = { window: 1, self: 2 }; o.window; o.self;\n" }) === 0);
+    expect("self-hosted in a string is not the global object", n({ "src/a.ts": 'const m = "self-hosted"; const t = `global window`;\n' }) === 0);
+    expect(
+      "a file allowed to PASS fetch may not CALL it: same reference count, still caught",
+      n({ "src/a.ts": "await fetch(u);\n" }, { ...base, fetchRef: { "src/a.ts": 1 } }) === 1,
+    );
+
+    // regex literals do not desynchronise the stripper
+    expect('a regex literal holding a quote before a direct fetch("u") on the same line is caught', n({ "src/a.ts": 'const ok = /["]/.test(s); await fetch("u");\n' }) >= 1);
+    expect("a regex literal holding a quote and a slash in a class is handled", n({ "src/a.ts": "const ok = /[\"'/]x/.test(s); const b = await r.json();\n" }) === 1);
+    expect("a division is not a regex: a / b / c; then fetch is still seen", n({ "src/a.ts": "const q = a / b / c; await fetch(u);\n" }) >= 1);
+    expect("code inside a regex literal is not code", n({ "src/a.ts": "const re = /fetch(u)\\.json()/;\n" }) === 0);
+
     // 3. body reads
+    expect("r.json(undefined) is caught", n({ "src/a.ts": "const b = await r.json(undefined);\n" }) === 1);
     expect("response.json() is caught", n({ "src/a.ts": "const b = await r.json();\n" }) === 1);
     expect("response.text() is caught", n({ "src/a.ts": "const b = await r.text();\n" }) === 1);
     expect('r["json"]() is caught', n({ "src/a.ts": 'const b = await r["json"]();\n' }) === 1);
@@ -344,14 +428,19 @@ function selfTest() {
     expect('require("https") is caught', n({ "bin/a.cjs": 'const h = require("https");\n' }) === 1);
     expect('import "undici" / from "undici" is caught', n({ "src/a.ts": 'import { request } from "undici";\n' }) === 1);
     expect('node:net and node:tls are caught', n({ "src/a.ts": 'import net from "node:net";\nimport tls from "node:tls";\n' }) === 2);
+    expect('child_process is caught (a shell can run curl)', n({ "src/a.ts": 'import { execFile } from "node:child_process";\n' }) === 1);
+    expect('import("node:" + "https") is caught: the argument is not one string literal', n({ "src/a.ts": 'const h = await import("node:" + "https");\n' }) === 1);
+    expect("import(name) with a variable is caught", n({ "src/a.ts": "const h = await import(name);\n" }) === 1);
+    expect("import(`node:${x}`) with a template is caught", n({ "src/a.ts": "const h = await import(`node:${x}`);\n" }) === 1);
+    expect('a literal relative import("./status.js") and a type import("./x.js").T pass', n({ "src/a.ts": 'const m = await import("./status.js");\nexport function f(e: import("./x.js").T) {}\n' }) === 0);
     expect("WebSocket / XMLHttpRequest / EventSource are caught", n({ "src/a.ts": "new WebSocket(u); new XMLHttpRequest(); new EventSource(u);\n" }) === 3);
     expect('node:fs, node:path, node:crypto are not network modules', n({ "src/a.ts": 'import * as fs from "node:fs";\nimport { join } from "node:path";\nimport { randomBytes } from "node:crypto";\n' }) === 0);
     expect("a module name in a comment is ignored", n({ "src/a.ts": '// import http from "node:http"\nexport {};\n' }) === 0);
 
     // bin/ and dist/ are scanned
-    expect("a direct fetch in bin/*.mjs is caught", n({ "bin/tool.mjs": "const r = await fetch(u);\n" }) === 1);
+    expect("a direct fetch in bin/*.mjs is caught", n({ "bin/tool.mjs": "const r = await fetch(u);\n" }) >= 1);
     expect("a body read in bin/*.mjs is caught", n({ "bin/tool.mjs": "const b = await r.json();\n" }) === 1);
-    expect("a direct fetch in dist/*.js is caught", n({ "dist/x.js": "await fetch(u);\n", "dist/bounded-fetch.js": HELPER }) === 1);
+    expect("a direct fetch in dist/*.js is caught", n({ "dist/x.js": "await fetch(u);\n", "dist/bounded-fetch.js": HELPER }) >= 1);
     expect("a dist helper that lost redirect: manual is caught", n({ "dist/bounded-fetch.js": "export const fetchBuffered = (f, u, i) => f(u, i);\n" }) === 1);
     expect("--require-dist turns a missing dist/ into a setup error", run({ "src/a.ts": "export {};\n" }, base, { requireDist: true }).setupError !== undefined);
     expect("without --require-dist a missing dist/ is not an error", n({ "src/a.ts": "export {};\n" }) === 0);
