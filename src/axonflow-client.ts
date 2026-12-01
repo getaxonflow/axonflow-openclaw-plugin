@@ -18,6 +18,7 @@ import {
   type PepHandshakes,
 } from "./pep-handshake.js";
 import {
+  AxonFlowRedirectRefusedError,
   AxonFlowResponseTooLargeError,
   BufferedResponse,
   MAX_RESPONSE_BODY_BYTES,
@@ -170,7 +171,12 @@ export function redactErrorBody(body: unknown, depth = 0): unknown {
   return out;
 }
 
-export { AxonFlowResponseTooLargeError, BufferedResponse, MAX_RESPONSE_BODY_BYTES };
+export {
+  AxonFlowRedirectRefusedError,
+  AxonFlowResponseTooLargeError,
+  BufferedResponse,
+  MAX_RESPONSE_BODY_BYTES,
+};
 
 /**
  * Turn an already-read non-2xx body into the `responseBody` shape

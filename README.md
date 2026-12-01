@@ -463,7 +463,7 @@ See [Configure](#configure) below for the full pluginConfig schema (`highRiskToo
 
 The plugin sorts a failed call to AxonFlow into three kinds and applies a rule per hook.
 
-| Hook | Policy check failed for a non-auth reason (timeout, DNS, connection refused, 5xx, malformed or oversize answer) | Auth/config error (401 / 403) | Payment required (402) |
+| Hook | Policy check failed for a non-auth reason (timeout, DNS, connection refused, 5xx, redirect, malformed or oversize answer) | Auth/config error (401 / 403) | Payment required (402) |
 |---|---|---|---|
 | `before_tool_call` | **Requires native OpenClaw approval.** No tool runs on a check that did not happen. `onError` has no say. Only a tool listed in `failOpenTools` runs, ungoverned, with a one-time warning; a tool in `highRiskTools` requires approval even if it is also in `failOpenTools`. | Respects `onError`. The default blocks; with `"allow"`, tools in `highRiskTools` still require approval. | **Always blocks** and surfaces the Portal or available Checkout URL. |
 | `message_sending` | Respects `onError`. The default cancels the message. | Same as the non-auth case. | **Always cancels**, regardless of `onError`. |
@@ -494,7 +494,7 @@ It appears once per process rather than once per tool call, mirroring the auth-f
 
 Auth errors take the `onError` path above. With the default `onError: "block"`, governed calls are blocked; a 401 also trips the client's one-time authentication warning. With `onError: "allow"`, a 403 on a tool outside `highRiskTools` proceeds ungoverned and emits the one-time warning; a 401 uses the client's authentication warning. Tools in `highRiskTools` require native approval even in this path.
 
-Every request to AxonFlow has one deadline, `requestTimeoutMs`, that covers the whole exchange including reading the response body, and a response body larger than 4 MiB is refused. A peer that sends headers and then stalls counts as a timeout.
+Every request to AxonFlow has one deadline, `requestTimeoutMs`, that covers the whole exchange including reading the response body, and a response body larger than 4 MiB is refused. A peer that sends headers and then stalls counts as a timeout. Redirects are never followed: a redirect from the endpoint counts as a failed check, and neither the request nor its headers go to the location it names, so configure the endpoint with its final URL.
 
 Before 2.12.0, a governed tool outside `highRiskTools` ran ungoverned (with the warning) when the policy check failed for a non-auth reason. To keep that for specific tools, list them in `failOpenTools`.
 

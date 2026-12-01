@@ -78,6 +78,16 @@ const FAILURES: Array<[string, () => string]> = [
     },
   ],
   [
+    "a redirect",
+    () => {
+      handler = (_req, res) => {
+        res.writeHead(302, { Location: "http://127.0.0.1:9/elsewhere" });
+        res.end();
+      };
+      return base;
+    },
+  ],
+  [
     "HTTP 500",
     () => {
       handler = (_req, res) => {

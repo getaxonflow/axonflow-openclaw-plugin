@@ -2,7 +2,8 @@
  * The plugin's one network primitive: a request whose deadline covers the
  * whole exchange, including the response body.
  *
- * `fetchBuffered` arms an abort deadline before the request and clears it
+ * `fetchBuffered` never follows a redirect, arms an abort deadline before the
+ * request and clears it
  * only after the body has been read to the end (or the read has failed), so
  * `timeoutMs` bounds the complete operation. The body is read as a stream
  * under a byte limit and is cancelled on timeout, on oversize and on any
@@ -24,6 +25,29 @@ export class AxonFlowResponseTooLargeError extends Error {
   constructor(limitBytes: number) {
     super(`AxonFlow response body exceeds the ${limitBytes}-byte limit; the response was discarded`);
     this.name = "AxonFlowResponseTooLargeError";
+  }
+}
+
+/**
+ * Thrown when the peer answers with a redirect. Redirects are never
+ * followed: `fetch` would re-send the request, with its custom headers (the
+ * per-user token, the tenant identity) and its body, to whatever origin the
+ * `Location` header names. The configured endpoint is the only origin this
+ * plugin talks to.
+ */
+export class AxonFlowRedirectRefusedError extends Error {
+  constructor(status: number, location: string | null) {
+    let target = "another location";
+    try {
+      if (location) target = new URL(location).origin;
+    } catch {
+      // A relative or malformed Location: say nothing more specific.
+    }
+    super(
+      `AxonFlow endpoint answered with a redirect (HTTP ${status || "3xx"}) to ${target}; ` +
+        "redirects are not followed. Configure the endpoint with its final URL.",
+    );
+    this.name = "AxonFlowRedirectRefusedError";
   }
 }
 
@@ -177,6 +201,8 @@ export interface FetchBufferedOptions {
  * - A peer that sends headers and then stalls, or streams without end, is
  *   cut off at the deadline and the body is cancelled.
  * - A body larger than the limit is refused while it streams.
+ * - A redirect is refused, not followed (`AxonFlowRedirectRefusedError`):
+ *   the request, its headers and its body never go to a second origin.
  * - A 2xx answer whose body cannot be read to the end rejects. For an error
  *   status the status line already is the answer (a 401 must stay a 401), so
  *   the caller gets it with an empty body, still no later than the deadline.
@@ -194,8 +220,16 @@ export async function fetchBuffered(
   try {
     const response = await fetchImpl(url, {
       ...init,
+      // Never follow a redirect. "manual" hands the 3xx back so the refusal
+      // can say what happened; nothing is sent to the Location it names.
+      redirect: "manual",
       signal: controller.signal,
     });
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+      const location = response.headers?.get?.("location") ?? null;
+      void response.body?.cancel?.().catch(() => undefined);
+      throw new AxonFlowRedirectRefusedError(response.status, location);
+    }
     options.onStatus?.(response.status);
     let body: Awaited<ReturnType<typeof readBoundedBody>>;
     try {

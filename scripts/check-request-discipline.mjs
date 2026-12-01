@@ -14,6 +14,9 @@
  *      `.blob()`, `.formData()`) outside the helper.
  *   3. A `clearTimeout(...)` that is not the first statement of a `finally`
  *      block, which is how a deadline ends up cleared before the body read.
+ *   4. A request that could follow a redirect: the helper must pass
+ *      `redirect: "manual"` (it refuses the 3xx itself), and every allowed
+ *      direct `fetch(...)` must pass `redirect: "error"`.
  *
  * `ALLOWED` lists the exact number of occurrences each file may have. A file
  * with more is a finding; a file with fewer is a stale allowance and also
@@ -47,6 +50,17 @@ const ALLOWED = {
   bodyRead: { "src/bounded-fetch.ts": 2, "src/telemetry.ts": 1 },
   clearTimeoutOutsideFinally: {},
 };
+
+/** Raw-source requirements (string literals matter here, so comments are stripped but strings are kept). */
+const REDIRECT_POLICY = {
+  helper: { file: "src/bounded-fetch.ts", pattern: /redirect:\s*"manual"/g, count: 1 },
+  direct: /redirect:\s*"error"/g,
+};
+
+/** Blank out comments only, keeping strings and line structure. */
+function stripComments(source) {
+  return source.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " ")).replace(/(^|[^:"'`])\/\/[^\n]*/g, (m, lead) => lead + " ".repeat(m.length - lead.length));
+}
 
 const RULES = {
   directFetch: {
@@ -161,6 +175,32 @@ function scan(root, allowed) {
     if (outside > 0) counts.clearTimeoutOutsideFinally[rel] = outside;
   }
 
+  // Redirect policy. The helper refuses redirects itself; each allowed direct fetch must error on one.
+  if (allowed.redirectPolicy !== false) {
+    const helperPath = join(root, REDIRECT_POLICY.helper.file);
+    let helperSource = "";
+    try {
+      helperSource = stripComments(readFileSync(helperPath, "utf8"));
+    } catch {
+      findings.push(`${REDIRECT_POLICY.helper.file}: missing; it must exist and pass redirect: "manual"`);
+    }
+    if (helperSource && (helperSource.match(REDIRECT_POLICY.helper.pattern) ?? []).length !== REDIRECT_POLICY.helper.count) {
+      findings.push(`${REDIRECT_POLICY.helper.file}: must pass redirect: "manual" exactly once, so no request follows a redirect`);
+    }
+    for (const [rel, budget] of Object.entries(allowed.directFetch)) {
+      let source = "";
+      try {
+        source = stripComments(readFileSync(join(root, rel), "utf8"));
+      } catch {
+        continue;
+      }
+      const errors = (source.match(REDIRECT_POLICY.direct) ?? []).length;
+      if (errors < budget) {
+        findings.push(`${rel}: ${budget} direct fetch() call(s) allowed but only ${errors} pass redirect: "error"`);
+      }
+    }
+  }
+
   // A stale allowance is a failure too.
   for (const [rule, perFile] of Object.entries(allowed)) {
     for (const [rel, budget] of Object.entries(perFile)) {
@@ -192,7 +232,9 @@ function selfTest() {
     for (const [name, body] of Object.entries(files)) writeFileSync(join(root, "src", name), body);
     return root;
   };
-  const none = { directFetch: {}, bodyRead: {}, clearTimeoutOutsideFinally: {} };
+  const none = { directFetch: {}, bodyRead: {}, clearTimeoutOutsideFinally: {}, redirectPolicy: false };
+  const withRedirects = { directFetch: { "src/t.ts": 1 }, bodyRead: {}, clearTimeoutOutsideFinally: {} };
+  const helperOk = 'await fetchImpl(url, { ...init, redirect: "manual", signal });\n';
   const run = (files, allowed = none) => scan(tree(files), allowed).findings ?? ["setup"];
 
   try {
@@ -232,6 +274,26 @@ function selfTest() {
       "a stale allowance fails",
       run({ "t.ts": "await fetch(a);\n" }, { ...none, directFetch: { "src/t.ts": 2 } }).length === 1,
     );
+    expect(
+      "redirect policy: helper with manual + direct fetch with error passes",
+      run({ "bounded-fetch.ts": helperOk, "t.ts": 'await fetch(u, { redirect: "error" });\n' }, withRedirects).length === 0,
+    );
+    expect(
+      "redirect policy: a helper that does not pass redirect: manual fails",
+      run({ "bounded-fetch.ts": "await fetchImpl(url, { ...init, signal });\n", "t.ts": 'await fetch(u, { redirect: "error" });\n' }, withRedirects).length === 1,
+    );
+    expect(
+      "redirect policy: redirect: manual only in a comment does not count",
+      run({ "bounded-fetch.ts": '// redirect: "manual"\nawait fetchImpl(url, { signal });\n', "t.ts": 'await fetch(u, { redirect: "error" });\n' }, withRedirects).length === 1,
+    );
+    expect(
+      "redirect policy: an allowed direct fetch without redirect: error fails",
+      run({ "bounded-fetch.ts": helperOk, "t.ts": "await fetch(u, { method: 'GET' });\n" }, withRedirects).length === 1,
+    );
+    expect(
+      "redirect policy: a missing helper fails",
+      run({ "t.ts": 'await fetch(u, { redirect: "error" });\n' }, withRedirects).length === 1,
+    );
     expect("an empty tree is a setup error, not a pass", scan(mkdtempSync(join(dir, "empty-")), none).setupError !== undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -260,6 +322,6 @@ if (result.findings.length > 0) {
 }
 console.log(
   `check-request-discipline: PASS — ${result.fileCount} source files; no request or body read outside ` +
-    "the bounded helper beyond the listed allowances, and every clearTimeout() sits in a finally block.",
+    "the bounded helper beyond the listed allowances, every clearTimeout() sits in a finally block, and no request follows a redirect.",
 );
 process.exit(0);

@@ -14,6 +14,7 @@
 import * as http from "http";
 import type { AddressInfo } from "net";
 import {
+  AxonFlowRedirectRefusedError,
   AxonFlowResponseTooLargeError,
   MAX_RESPONSE_BODY_BYTES,
   fetchBuffered,
@@ -186,6 +187,104 @@ describe("fetchBuffered: the deadline covers the body", () => {
 
   it("the default limit is 4 MiB", () => {
     expect(MAX_RESPONSE_BODY_BYTES).toBe(4 * 1024 * 1024);
+  });
+});
+
+describe("fetchBuffered: a redirect is refused, never followed", () => {
+  let other: http.Server;
+  let otherBase: string;
+  /** Every request the second origin received. Must stay empty. */
+  let otherSaw: Array<{ method?: string; url?: string; headers: http.IncomingHttpHeaders }> = [];
+
+  beforeAll(async () => {
+    other = http.createServer((req, res) => {
+      otherSaw.push({ method: req.method, url: req.url, headers: req.headers });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ allowed: true, policies_evaluated: 0 }));
+    });
+    await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+    otherBase = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    other.closeAllConnections();
+    await new Promise<void>((resolve) => other.close(() => resolve()));
+  });
+
+  beforeEach(() => {
+    otherSaw = [];
+  });
+
+  it("control: without the redirect the second origin answers, so it is reachable", async () => {
+    const out = await fetchBuffered(fetch, `${otherBase}/x`, undefined, { timeoutMs: TIMEOUT_MS });
+    expect(out.status).toBe(200);
+    expect(otherSaw).toHaveLength(1);
+  });
+
+  it.each([301, 302, 303, 307, 308])(
+    "HTTP %i to another origin: rejects, and the other origin receives nothing",
+    async (status) => {
+      handler = (_req, res) => {
+        res.writeHead(status, { Location: `${otherBase}/api/v1/mcp/check-input` });
+        res.end();
+      };
+      const out = await timed(() =>
+        fetchBuffered(
+          fetch,
+          `${base}/api/v1/mcp/check-input`,
+          {
+            method: "POST",
+            headers: { "X-User-Token": "synth-tok-user", "X-Tenant-ID": "t", Authorization: "Basic dDpz" },
+            body: JSON.stringify({ statement: "sensitive arguments" }),
+          },
+          { timeoutMs: TIMEOUT_MS },
+        ),
+      );
+      expect(out.error).toBeInstanceOf(AxonFlowRedirectRefusedError);
+      expect((out.error as Error).message).toContain(otherBase);
+      expect((out.error as Error).message).not.toContain("synth-tok-user");
+      expect(out.ms).toBeLessThan(TIMEOUT_MS);
+      // Give a followed redirect time to arrive, then prove none did.
+      await new Promise((r) => setTimeout(r, 100));
+      expect(otherSaw).toHaveLength(0);
+    },
+  );
+
+  it("a same-origin redirect is refused as well: one rule, no exceptions", async () => {
+    let hits = 0;
+    handler = (req, res) => {
+      hits += 1;
+      if (req.url === "/x") {
+        res.writeHead(302, { Location: "/y" });
+        res.end();
+      } else {
+        res.writeHead(200);
+        res.end("{}");
+      }
+    };
+    const out = await timed(() => get());
+    expect(out.error).toBeInstanceOf(AxonFlowRedirectRefusedError);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(hits).toBe(1);
+  });
+
+  it("the client's policy check does not follow a redirect either", async () => {
+    handler = (_req, res) => {
+      res.writeHead(307, { Location: `${otherBase}/api/v1/mcp/check-input` });
+      res.end();
+    };
+    const client = new AxonFlowClient({
+      endpoint: base,
+      clientId: "t",
+      clientSecret: "s",
+      userToken: "synth-tok-user",
+      mode: "self-hosted",
+      requestTimeoutMs: TIMEOUT_MS,
+    } as AxonFlowPluginConfig);
+    await expect(client.mcpCheckInput("openclaw.exec", "{}")).rejects.toBeInstanceOf(AxonFlowRedirectRefusedError);
+    await client.auditToolCall("exec", { command: "ls" });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(otherSaw).toHaveLength(0);
   });
 });
 
