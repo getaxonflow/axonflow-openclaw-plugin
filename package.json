@@ -35,7 +35,9 @@
     "test:coverage": "jest --coverage",
     "check:publish-bait": "node scripts/check-publish-bait.mjs",
     "check:request-discipline": "node scripts/check-request-discipline.mjs --self-test && node scripts/check-request-discipline.mjs",
-    "scan": "npm run build && npm run check:publish-bait && npm run check:request-discipline && node scripts/scan-tarball.mjs --no-build",
+    "check:request-discipline:dist": "node scripts/check-request-discipline.mjs --require-dist",
+    "test:cli-redirects": "npm run build && node tests/e2e/cli-redirect-two-server.mjs",
+    "scan": "npm run build && npm run check:publish-bait && npm run check:request-discipline && npm run check:request-discipline:dist && node tests/e2e/cli-redirect-two-server.mjs && node scripts/scan-tarball.mjs --no-build",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -69,6 +71,9 @@
   "homepage": "https://docs.getaxonflow.com/docs/integration/openclaw/",
   "bugs": {
     "url": "https://github.com/getaxonflow/axonflow-openclaw-plugin/issues"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "peerDependencies": {
     "@axonflow/sdk": ">=7.0.0",

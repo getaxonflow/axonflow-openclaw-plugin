@@ -45,8 +45,11 @@ jobs:
       - name: Lint
         run: npm run lint
 
-      - name: Request discipline (deadline covers the response body)
-        run: npm run check:request-discipline
+      - name: Request discipline (deadline covers the response body, no redirects) in src/, bin/ and dist/
+        run: npm run check:request-discipline && npm run check:request-discipline:dist
+
+      - name: Command-line tools never follow a redirect (two real servers)
+        run: node tests/e2e/cli-redirect-two-server.mjs
 
       - name: Test with coverage
         run: npm run test:coverage

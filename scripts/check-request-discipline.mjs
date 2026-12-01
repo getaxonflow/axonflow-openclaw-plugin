@@ -1,35 +1,51 @@
 #!/usr/bin/env node
 /**
- * Static guard: every network request in the plugin keeps its deadline armed
- * until the response body has been read.
+ * Static guard: every network request this package ships keeps its deadline
+ * armed until the response body has been read, and never follows a redirect.
  *
  * The property is enforced structurally by `src/bounded-fetch.ts`
- * (`fetchBuffered`): one helper sends the request, reads the body to the end
- * under a byte limit, and clears its abort timer only afterwards. This guard
- * keeps new code from going around that helper. It checks `src/**\/*.ts`
- * for three shapes:
+ * (`fetchBuffered`): one helper sends the request with `redirect: "manual"`,
+ * refuses a 3xx, reads the body to the end under a byte limit, and clears its
+ * abort timer only afterwards. This guard keeps code from going around that
+ * helper. It scans everything that ships and can run:
  *
- *   1. A direct `fetch(...)` call outside the helper.
- *   2. A response-body read (`.json()`, `.text()`, `.arrayBuffer()`,
- *      `.blob()`, `.formData()`) outside the helper.
- *   3. A `clearTimeout(...)` that is not the first statement of a `finally`
+ *   src/**\/*.ts      the source
+ *   bin/**\/*.mjs     the command-line tools (shipped as written)
+ *   dist/**\/*.js     the compiled output, when it has been built
+ *                    (`--require-dist` makes a missing dist/ a failure)
+ *
+ * Rules:
+ *
+ *   1. `fetch` referenced as an identifier: a call, an alias (`const f =
+ *      fetch`), `fetch.call(...)`, `fetch.apply(...)`, or `fetch` passed as a
+ *      value. Each file may contain exactly the number of references listed
+ *      in ALLOWED (the helper's callers pass `fetch` in; telemetry calls it).
+ *   2. `fetch` reached through a global object (`globalThis.fetch`,
+ *      `global["fetch"]`, `window.fetch`, `self.fetch`): never allowed.
+ *   3. A response-body read (`.json()`, `.text()`, `.arrayBuffer()`,
+ *      `.blob()`, `.formData()`, `.getReader()`, or the bracket forms
+ *      `["json"]()`): only where ALLOWED says.
+ *   4. A `clearTimeout(...)` that is not the first statement of a `finally`
  *      block, which is how a deadline ends up cleared before the body read.
- *   4. A request that could follow a redirect: the helper must pass
- *      `redirect: "manual"` (it refuses the 3xx itself), and every allowed
- *      direct `fetch(...)` must pass `redirect: "error"`.
+ *   5. Redirects: the helper must pass `redirect: "manual"`, and a file that
+ *      calls `fetch` directly must pass `redirect: "error"` once per call.
+ *   6. Another way to the network: importing, requiring or dynamically
+ *      importing `http`, `https`, `http2`, `net`, `tls`, `dgram` (with or
+ *      without `node:`) or `undici`, or using `XMLHttpRequest`, `WebSocket`
+ *      or `EventSource`: never allowed.
  *
- * `ALLOWED` lists the exact number of occurrences each file may have. A file
- * with more is a finding; a file with fewer is a stale allowance and also
- * fails, so the list cannot rot into a blanket exemption.
+ * ALLOWED lists exact counts. A file with more is a finding; a file with
+ * fewer is a stale allowance and also fails, so the list cannot rot into a
+ * blanket exemption.
  *
  * Usage:
- *   node scripts/check-request-discipline.mjs              check src/
- *   node scripts/check-request-discipline.mjs --self-test  prove both directions on fixtures
+ *   node scripts/check-request-discipline.mjs [--require-dist]
+ *   node scripts/check-request-discipline.mjs --self-test
  *
  * Exit codes: 0 PASS, 1 FAIL, 2 SETUP ERROR.
  */
 
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,44 +53,64 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 /**
- * Exact allowed occurrences per file, by rule.
+ * Exact allowed occurrences per file, by rule. `dist/x.js` is the compiled
+ * form of `src/x.ts` (type-only references such as `typeof fetch` are erased
+ * by the compiler, which is why some dist counts are lower).
  *
- * - bounded-fetch.ts is the helper: it reads the body (`text()`, `json()`
- *   for response objects that carry no stream) and owns the one timer.
- * - telemetry.ts keeps two direct requests with their own short deadlines:
- *   the platform-version probe (reads a body; its timer is cleared in a
- *   `finally` after the read) and the heartbeat POST (reads no body).
+ * fetchRef:
+ * - bounded-fetch.ts: `typeof fetch` in the helper's signature (a type).
+ * - axonflow-client.ts: passes `fetch` to the helper.
+ * - recover.ts / community-saas-bootstrap.ts: `fetchImpl?: typeof fetch`
+ *   option types and the `?? fetch` default handed to the helper.
+ * - telemetry.ts: two direct requests with their own short deadlines and
+ *   `redirect: "error"`: the platform-version probe and the heartbeat POST.
+ *   Neither carries a credential.
+ * - bin/axonflow-openclaw-link.mjs: passes `fetch` to the helper.
+ * bodyRead:
+ * - bounded-fetch.ts: the helper itself (`getReader()`, and `text()` /
+ *   `json()` for response objects that carry no stream).
+ * - telemetry.ts: the probe's `resp.json()`, read before its timer is
+ *   cleared in a `finally`.
  */
 const ALLOWED = {
-  directFetch: { "src/telemetry.ts": 2 },
-  bodyRead: { "src/bounded-fetch.ts": 2, "src/telemetry.ts": 1 },
-  clearTimeoutOutsideFinally: {},
-};
-
-/** Raw-source requirements (string literals matter here, so comments are stripped but strings are kept). */
-const REDIRECT_POLICY = {
-  helper: { file: "src/bounded-fetch.ts", pattern: /redirect:\s*"manual"/g, count: 1 },
-  direct: /redirect:\s*"error"/g,
-};
-
-/** Blank out comments only, keeping strings and line structure. */
-function stripComments(source) {
-  return source.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " ")).replace(/(^|[^:"'`])\/\/[^\n]*/g, (m, lead) => lead + " ".repeat(m.length - lead.length));
-}
-
-const RULES = {
-  directFetch: {
-    describe: "direct fetch() call outside src/bounded-fetch.ts (use fetchBuffered)",
-    pattern: /(?<![.\w$])fetch\s*\(/g,
+  fetchRef: {
+    "src/bounded-fetch.ts": 1,
+    "src/axonflow-client.ts": 1,
+    "src/recover.ts": 4,
+    "src/community-saas-bootstrap.ts": 2,
+    "src/telemetry.ts": 2,
+    "bin/axonflow-openclaw-link.mjs": 1,
+    "dist/axonflow-client.js": 1,
+    "dist/recover.js": 2,
+    "dist/community-saas-bootstrap.js": 1,
+    "dist/telemetry.js": 2,
   },
   bodyRead: {
-    describe: "response body read outside src/bounded-fetch.ts (use BufferedResponse.parsedJson() / bodyText)",
-    pattern: /\.(?:json|text|arrayBuffer|blob|formData)\s*\(\s*\)/g,
+    "src/bounded-fetch.ts": 3,
+    "src/telemetry.ts": 1,
+    "dist/bounded-fetch.js": 3,
+    "dist/telemetry.js": 1,
   },
+  /** Files that call fetch directly: each call must pass redirect: "error". */
+  directFetchCalls: {
+    "src/telemetry.ts": 2,
+    "dist/telemetry.js": 2,
+  },
+  /** Files that must pass redirect: "manual" exactly once (the helper). */
+  helper: ["src/bounded-fetch.ts"],
+  helperDist: ["dist/bounded-fetch.js"],
 };
 
-/** Blank out comments and string/template literals, keeping line structure. */
-function stripCommentsAndStrings(source) {
+const SCAN = [
+  { dir: "src", ext: [".ts"], skip: [".d.ts"], required: true },
+  { dir: "bin", ext: [".mjs", ".js", ".cjs"], skip: [], required: false },
+  { dir: "dist", ext: [".js", ".mjs", ".cjs"], skip: [], required: false },
+];
+
+const NETWORK_MODULES = "(?:node:)?(?:http|https|http2|net|tls|dgram)|undici";
+
+/** Blank out comments; with `strings`, blank string/template contents too. Line structure is kept. */
+function strip(source, { strings }) {
   let out = "";
   let i = 0;
   const n = source.length;
@@ -99,7 +135,8 @@ function stripCommentsAndStrings(source) {
         j += 1;
       }
       const stop = Math.min(n, j + 1);
-      out += ch + blank(source.slice(i + 1, stop - 1)) + (stop - 1 > i ? ch : "");
+      const inner = source.slice(i + 1, Math.max(i + 1, stop - 1));
+      out += ch + (strings ? blank(inner) : inner) + (stop - 1 > i ? ch : "");
       i = stop;
     } else {
       out += ch;
@@ -109,108 +146,129 @@ function stripCommentsAndStrings(source) {
   return out;
 }
 
-function listTsFiles(dir) {
+function listFiles(dir, ext, skip) {
   const out = [];
   for (const name of readdirSync(dir)) {
     const full = join(dir, name);
-    if (statSync(full).isDirectory()) out.push(...listTsFiles(full));
-    else if (name.endsWith(".ts") && !name.endsWith(".d.ts")) out.push(full);
+    if (statSync(full).isDirectory()) out.push(...listFiles(full, ext, skip));
+    else if (ext.some((e) => name.endsWith(e)) && !skip.some((e) => name.endsWith(e))) out.push(full);
   }
   return out.sort();
 }
 
-function lineOf(text, index) {
-  return text.slice(0, index).split("\n").length;
-}
+const lineOf = (text, index) => text.slice(0, index).split("\n").length;
+const count = (text, pattern) => [...text.matchAll(pattern)];
 
-/** Returns { findings: string[], counts: {rule: {file: n}} } for the tree rooted at `root`. */
-function scan(root, allowed) {
-  const srcDir = join(root, "src");
+/** Returns { findings, fileCount } or { setupError } for the tree rooted at `root`. */
+function scan(root, allowed, { requireDist = false } = {}) {
   const findings = [];
-  const counts = { directFetch: {}, bodyRead: {}, clearTimeoutOutsideFinally: {} };
-  let files;
-  try {
-    files = listTsFiles(srcDir);
-  } catch {
-    return { setupError: `no src/ directory under ${root}` };
-  }
-  if (files.length === 0) return { setupError: `no .ts files under ${srcDir}` };
+  const seen = { fetchRef: {}, bodyRead: {} };
+  let fileCount = 0;
+  let distPresent = false;
 
-  for (const file of files) {
-    const rel = relative(root, file).split("\\").join("/");
-    const code = stripCommentsAndStrings(readFileSync(file, "utf8"));
+  for (const set of SCAN) {
+    const dir = join(root, set.dir);
+    if (!existsSync(dir)) {
+      if (set.required) return { setupError: `no ${set.dir}/ directory under ${root}` };
+      if (set.dir === "dist" && requireDist) return { setupError: "dist/ is missing; run `npm run build` first" };
+      continue;
+    }
+    const files = listFiles(dir, set.ext, set.skip);
+    if (files.length === 0 && (set.dir === "src" || (set.dir === "dist" && requireDist))) {
+      return { setupError: `no source files under ${dir}` };
+    }
+    if (set.dir === "dist") distPresent = files.length > 0;
 
-    for (const [rule, { describe, pattern }] of Object.entries(RULES)) {
-      const hits = [...code.matchAll(pattern)];
-      if (hits.length === 0) continue;
-      counts[rule][rel] = hits.length;
-      const budget = allowed[rule][rel] ?? 0;
-      if (hits.length > budget) {
-        for (const hit of hits) {
-          findings.push(`${rel}:${lineOf(code, hit.index)}: ${describe} [${hits.length} found, ${budget} allowed]`);
+    for (const file of files) {
+      fileCount += 1;
+      const rel = relative(root, file).split("\\").join("/");
+      const raw = readFileSync(file, "utf8");
+      const code = strip(raw, { strings: true }); // identifiers only
+      const text = strip(raw, { strings: false }); // comments gone, strings kept
+
+      // 1. fetch as an identifier (not a property access, not an object key, not a method definition).
+      const refs = count(code, /(?<![.\w$])fetch\b(?!\s*:)/g);
+      if (refs.length > 0) seen.fetchRef[rel] = refs.length;
+      const refBudget = allowed.fetchRef[rel] ?? 0;
+      if (refs.length > refBudget) {
+        for (const hit of refs) {
+          findings.push(`${rel}:${lineOf(code, hit.index)}: reference to fetch outside the bounded helper (call, alias, .call/.apply or value) [${refs.length} found, ${refBudget} allowed]; use fetchBuffered`);
         }
       }
-    }
 
-    // clearTimeout must be the first statement of a `finally` block.
-    const lines = code.split("\n");
-    let outside = 0;
-    lines.forEach((line, idx) => {
-      if (!/\bclearTimeout\s*\(/.test(line)) return;
-      let prev = idx - 1;
-      while (prev >= 0 && lines[prev].trim() === "") prev -= 1;
-      const before = prev >= 0 ? lines[prev].trim() : "";
-      const sameLine = /\bfinally\s*\{[^}]*\bclearTimeout\s*\(/.test(line);
-      if (!sameLine && !/\bfinally\s*\{$/.test(before)) {
-        outside += 1;
-        const budget = allowed.clearTimeoutOutsideFinally[rel] ?? 0;
-        if (budget === 0) {
-          findings.push(
-            `${rel}:${idx + 1}: clearTimeout() is not the first statement of a finally block; ` +
-              "a deadline cleared before the body is read does not bound the read",
-          );
+      // 2. fetch through a global object.
+      for (const hit of count(text, /\b(?:globalThis|global|window|self)\s*(?:\.\s*fetch\b|\[\s*["'`]fetch["'`]\s*\])/g)) {
+        findings.push(`${rel}:${lineOf(text, hit.index)}: fetch reached through a global object; use fetchBuffered`);
+      }
+
+      // 3. response-body reads, dot and bracket forms.
+      const reads = [
+        ...count(code, /\.(?:json|text|arrayBuffer|blob|formData|getReader)\s*\(\s*\)/g),
+        ...count(text, /\[\s*["'`](?:json|text|arrayBuffer|blob|formData|getReader)["'`]\s*\]/g),
+      ];
+      if (reads.length > 0) seen.bodyRead[rel] = reads.length;
+      const readBudget = allowed.bodyRead[rel] ?? 0;
+      if (reads.length > readBudget) {
+        findings.push(`${rel}: ${reads.length} response-body read(s), ${readBudget} allowed; use BufferedResponse.parsedJson() / bodyText`);
+      }
+
+      // 4. clearTimeout must be the first statement of a finally block.
+      const lines = code.split("\n");
+      lines.forEach((line, idx) => {
+        if (!/\bclearTimeout\s*\(/.test(line)) return;
+        let prev = idx - 1;
+        while (prev >= 0 && lines[prev].trim() === "") prev -= 1;
+        const before = prev >= 0 ? lines[prev].trim() : "";
+        const sameLine = /\bfinally\s*\{[^}]*\bclearTimeout\s*\(/.test(line);
+        if (!sameLine && !/\bfinally\s*\{$/.test(before)) {
+          findings.push(`${rel}:${idx + 1}: clearTimeout() is not the first statement of a finally block; a deadline cleared before the body is read does not bound the read`);
         }
-      }
-    });
-    if (outside > 0) counts.clearTimeoutOutsideFinally[rel] = outside;
-  }
+      });
 
-  // Redirect policy. The helper refuses redirects itself; each allowed direct fetch must error on one.
-  if (allowed.redirectPolicy !== false) {
-    const helperPath = join(root, REDIRECT_POLICY.helper.file);
-    let helperSource = "";
-    try {
-      helperSource = stripComments(readFileSync(helperPath, "utf8"));
-    } catch {
-      findings.push(`${REDIRECT_POLICY.helper.file}: missing; it must exist and pass redirect: "manual"`);
-    }
-    if (helperSource && (helperSource.match(REDIRECT_POLICY.helper.pattern) ?? []).length !== REDIRECT_POLICY.helper.count) {
-      findings.push(`${REDIRECT_POLICY.helper.file}: must pass redirect: "manual" exactly once, so no request follows a redirect`);
-    }
-    for (const [rel, budget] of Object.entries(allowed.directFetch)) {
-      let source = "";
-      try {
-        source = stripComments(readFileSync(join(root, rel), "utf8"));
-      } catch {
-        continue;
+      // 5. redirects.
+      const direct = allowed.directFetchCalls[rel] ?? 0;
+      if (direct > 0) {
+        const errors = count(text, /redirect:\s*["'`]error["'`]/g).length;
+        if (errors < direct) findings.push(`${rel}: ${direct} direct fetch() call(s) allowed but only ${errors} pass redirect: "error"`);
       }
-      const errors = (source.match(REDIRECT_POLICY.direct) ?? []).length;
-      if (errors < budget) {
-        findings.push(`${rel}: ${budget} direct fetch() call(s) allowed but only ${errors} pass redirect: "error"`);
+
+      // 6. other ways to the network.
+      const moduleUse = new RegExp(
+        `(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*|\\brequire\\s*\\(\\s*|\\bimport\\s+)["'\`](?:${NETWORK_MODULES})["'\`]`,
+        "g",
+      );
+      for (const hit of count(text, moduleUse)) {
+        findings.push(`${rel}:${lineOf(text, hit.index)}: imports a network module (${hit[0].replace(/\s+/g, " ")}); every request must go through fetchBuffered`);
+      }
+      for (const hit of count(code, /(?<![.\w$])(?:XMLHttpRequest|WebSocket|EventSource)\b/g)) {
+        findings.push(`${rel}:${lineOf(code, hit.index)}: uses ${hit[0]}; every request must go through fetchBuffered`);
       }
     }
   }
 
-  // A stale allowance is a failure too.
-  for (const [rule, perFile] of Object.entries(allowed)) {
-    for (const [rel, budget] of Object.entries(perFile)) {
-      const actual = counts[rule][rel] ?? 0;
-      if (actual < budget) {
-        findings.push(`${rel}: allowance for ${rule} is ${budget} but only ${actual} found; lower ALLOWED to ${actual}`);
-      }
+  // 5 (continued). The helper refuses redirects itself.
+  const helpers = [...allowed.helper, ...(distPresent ? allowed.helperDist : [])];
+  for (const rel of helpers) {
+    const path = join(root, rel);
+    if (!existsSync(path)) {
+      findings.push(`${rel}: missing; it must exist and pass redirect: "manual"`);
+      continue;
+    }
+    const text = strip(readFileSync(path, "utf8"), { strings: false });
+    if (count(text, /redirect:\s*["'`]manual["'`]/g).length !== 1) {
+      findings.push(`${rel}: must pass redirect: "manual" exactly once, so no request follows a redirect`);
     }
   }
-  return { findings, counts, fileCount: files.length };
+
+  // A stale allowance is a failure too (dist allowances only when dist was scanned).
+  for (const rule of ["fetchRef", "bodyRead"]) {
+    for (const [rel, budget] of Object.entries(allowed[rule])) {
+      if (rel.startsWith("dist/") && !distPresent) continue;
+      const actual = seen[rule][rel] ?? 0;
+      if (actual < budget) findings.push(`${rel}: allowance for ${rule} is ${budget} but only ${actual} found; lower ALLOWED to ${actual}`);
+    }
+  }
+  return { findings, fileCount, distPresent };
 }
 
 function selfTest() {
@@ -219,82 +277,88 @@ function selfTest() {
   let assertions = 0;
   const expect = (name, ok) => {
     assertions += 1;
-    if (!ok) {
-      failures += 1;
-      console.error(`  FAIL ${name}`);
-    } else {
-      console.log(`  ok   ${name}`);
-    }
+    if (!ok) failures += 1;
+    console.log(`  ${ok ? "ok  " : "FAIL"} ${name}`);
   };
+  const HELPER = 'export async function fetchBuffered(fetchImpl, url, init) {\n  return fetchImpl(url, { ...init, redirect: "manual" });\n}\n';
+  const base = { fetchRef: {}, bodyRead: {}, directFetchCalls: {}, helper: ["src/bounded-fetch.ts"], helperDist: ["dist/bounded-fetch.js"] };
   const tree = (files) => {
     const root = mkdtempSync(join(dir, "case-"));
     mkdirSync(join(root, "src"), { recursive: true });
-    for (const [name, body] of Object.entries(files)) writeFileSync(join(root, "src", name), body);
+    mkdirSync(join(root, "bin"), { recursive: true });
+    writeFileSync(join(root, "src", "bounded-fetch.ts"), HELPER);
+    for (const [name, body] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, name)), { recursive: true });
+      writeFileSync(join(root, name), body);
+    }
     return root;
   };
-  const none = { directFetch: {}, bodyRead: {}, clearTimeoutOutsideFinally: {}, redirectPolicy: false };
-  const withRedirects = { directFetch: { "src/t.ts": 1 }, bodyRead: {}, clearTimeoutOutsideFinally: {} };
-  const helperOk = 'await fetchImpl(url, { ...init, redirect: "manual", signal });\n';
-  const run = (files, allowed = none) => scan(tree(files), allowed).findings ?? ["setup"];
+  const run = (files, allowed = base, opts = {}) => scan(tree(files), allowed, opts);
+  const n = (files, allowed, opts) => (run(files, allowed, opts).findings ?? ["setup"]).length;
 
   try {
-    expect("a clean file passes", run({ "a.ts": "export const x = 1;\n" }).length === 0);
-    expect("a direct fetch() is caught", run({ "a.ts": "await fetch(url);\n" }).length === 1);
-    expect("a multi-line fetch(\\n is caught", run({ "a.ts": "await fetch(\n  url,\n);\n" }).length === 1);
-    expect("a method named fetch is not a direct fetch", run({ "a.ts": "client.fetch(url); this.refetch();\n" }).length === 0);
-    expect("fetch passed as a value is not a call", run({ "a.ts": "fetchBuffered(fetch, url, init, opts);\n" }).length === 0);
-    expect("fetch( in a comment is ignored", run({ "a.ts": "// await fetch(url)\n/* fetch(url) */\n" }).length === 0);
-    expect("fetch( in a string is ignored", run({ "a.ts": 'const s = "call fetch(url) here";\n' }).length === 0);
-    expect("response.json() is caught", run({ "a.ts": "const b = await response.json();\n" }).length === 1);
-    expect("response.text() is caught", run({ "a.ts": "const b = await r.text();\n" }).length === 1);
-    expect("parsedJson() is not a body read", run({ "a.ts": "const b = response.parsedJson();\n" }).length === 0);
-    expect("JSON.parse is not a body read", run({ "a.ts": "JSON.parse(x); JSON.stringify(y);\n" }).length === 0);
-    expect(
-      "clearTimeout before the body read is caught",
-      run({ "a.ts": "const r = await f(url);\nclearTimeout(t);\nreturn r.body;\n" }).length === 1,
-    );
-    expect(
-      "clearTimeout as the first statement of finally passes",
-      run({ "a.ts": "try {\n  await f();\n} finally {\n  clearTimeout(t);\n}\n" }).length === 0,
-    );
-    expect(
-      "clearTimeout in a catch block is caught",
-      run({ "a.ts": "try {\n  await f();\n} catch {\n  clearTimeout(t);\n}\n" }).length === 1,
-    );
-    expect(
-      "an exact allowance passes",
-      run({ "t.ts": "await fetch(a);\nawait fetch(b);\n" }, { ...none, directFetch: { "src/t.ts": 2 } }).length === 0,
-    );
-    expect(
-      "one more than the allowance fails",
-      run({ "t.ts": "await fetch(a);\nawait fetch(b);\nawait fetch(c);\n" }, { ...none, directFetch: { "src/t.ts": 2 } })
-        .length === 3,
-    );
-    expect(
-      "a stale allowance fails",
-      run({ "t.ts": "await fetch(a);\n" }, { ...none, directFetch: { "src/t.ts": 2 } }).length === 1,
-    );
-    expect(
-      "redirect policy: helper with manual + direct fetch with error passes",
-      run({ "bounded-fetch.ts": helperOk, "t.ts": 'await fetch(u, { redirect: "error" });\n' }, withRedirects).length === 0,
-    );
-    expect(
-      "redirect policy: a helper that does not pass redirect: manual fails",
-      run({ "bounded-fetch.ts": "await fetchImpl(url, { ...init, signal });\n", "t.ts": 'await fetch(u, { redirect: "error" });\n' }, withRedirects).length === 1,
-    );
-    expect(
-      "redirect policy: redirect: manual only in a comment does not count",
-      run({ "bounded-fetch.ts": '// redirect: "manual"\nawait fetchImpl(url, { signal });\n', "t.ts": 'await fetch(u, { redirect: "error" });\n' }, withRedirects).length === 1,
-    );
-    expect(
-      "redirect policy: an allowed direct fetch without redirect: error fails",
-      run({ "bounded-fetch.ts": helperOk, "t.ts": "await fetch(u, { method: 'GET' });\n" }, withRedirects).length === 1,
-    );
-    expect(
-      "redirect policy: a missing helper fails",
-      run({ "t.ts": 'await fetch(u, { redirect: "error" });\n' }, withRedirects).length === 1,
-    );
-    expect("an empty tree is a setup error, not a pass", scan(mkdtempSync(join(dir, "empty-")), none).setupError !== undefined);
+    expect("a clean tree passes", n({ "src/a.ts": "export const x = 1;\n" }) === 0);
+
+    // 1. fetch references
+    expect("a direct fetch() is caught", n({ "src/a.ts": "await fetch(url);\n" }) === 1);
+    expect("a multi-line fetch(\\n is caught", n({ "src/a.ts": "await fetch(\n  url,\n);\n" }) === 1);
+    expect("an aliased fetch is caught: const f = fetch; f(u)", n({ "src/a.ts": "const f = fetch;\nawait f(u);\n" }) === 1);
+    expect("fetch.call(null, u) is caught", n({ "src/a.ts": "await fetch.call(null, u);\n" }) === 1);
+    expect("fetch.apply(null, [u]) is caught", n({ "src/a.ts": "await fetch.apply(null, [u]);\n" }) === 1);
+    expect("fetch passed as a value is caught unless allowed", n({ "src/a.ts": "run(fetch, u);\n" }) === 1);
+    expect("fetch passed as a value passes with its exact allowance", n({ "src/a.ts": "fetchBuffered(fetch, u);\n" }, { ...base, fetchRef: { "src/a.ts": 1 } }) === 0);
+    expect("a method named fetch is not a reference to fetch", n({ "src/a.ts": "client.fetch(u); this.refetch(); const o = { fetch: 1 };\n" }) === 0);
+    expect("fetch in a comment or a string is ignored", n({ "src/a.ts": '// await fetch(u)\n/* fetch(u) */\nconst s = "fetch(u)";\n' }) === 0);
+    expect("one more than the allowance fails", n({ "src/a.ts": "f(fetch); g(fetch);\n" }, { ...base, fetchRef: { "src/a.ts": 1 } }) === 2);
+    expect("a stale allowance fails", n({ "src/a.ts": "export {};\n" }, { ...base, fetchRef: { "src/a.ts": 1 } }) === 1);
+
+    // 2. global object
+    expect("globalThis.fetch(u) is caught", n({ "src/a.ts": "await globalThis.fetch(u);\n" }) === 1);
+    expect('globalThis["fetch"](u) is caught', n({ "src/a.ts": 'await globalThis["fetch"](u);\n' }) === 1);
+    expect("global.fetch / window.fetch / self.fetch are caught", n({ "src/a.ts": "global.fetch(u); window.fetch(u); self.fetch(u);\n" }) === 3);
+    expect("globalThis.fetch is caught even where a fetch reference is allowed", n({ "src/a.ts": "await globalThis.fetch(u);\n" }, { ...base, fetchRef: { "src/a.ts": 1 } }) >= 1);
+
+    // 3. body reads
+    expect("response.json() is caught", n({ "src/a.ts": "const b = await r.json();\n" }) === 1);
+    expect("response.text() is caught", n({ "src/a.ts": "const b = await r.text();\n" }) === 1);
+    expect('r["json"]() is caught', n({ "src/a.ts": 'const b = await r["json"]();\n' }) === 1);
+    expect("r.body.getReader() is caught", n({ "src/a.ts": "const rd = r.body.getReader();\n" }) === 1);
+    expect("parsedJson() and JSON.parse are not body reads", n({ "src/a.ts": "r.parsedJson(); JSON.parse(x); JSON.stringify(y);\n" }) === 0);
+
+    // 4. clearTimeout
+    expect("clearTimeout before the body read is caught", n({ "src/a.ts": "const r = await f(u);\nclearTimeout(t);\nreturn r;\n" }) === 1);
+    expect("clearTimeout as the first statement of finally passes", n({ "src/a.ts": "try {\n  await f();\n} finally {\n  clearTimeout(t);\n}\n" }) === 0);
+    expect("clearTimeout in a catch block is caught", n({ "src/a.ts": "try {\n  await f();\n} catch {\n  clearTimeout(t);\n}\n" }) === 1);
+
+    // 5. redirects
+    const direct = { ...base, fetchRef: { "src/t.ts": 1 }, directFetchCalls: { "src/t.ts": 1 } };
+    expect("an allowed direct fetch with redirect: error passes", n({ "src/t.ts": 'await fetch(u, { redirect: "error" });\n' }, direct) === 0);
+    expect("an allowed direct fetch without redirect: error fails", n({ "src/t.ts": "await fetch(u, { method: 'GET' });\n" }, direct) === 1);
+    expect("a helper that does not pass redirect: manual fails", n({ "src/bounded-fetch.ts": "export const fetchBuffered = (f, u, i) => f(u, i);\n" }) === 1);
+    expect("redirect: manual only in a comment does not count", n({ "src/bounded-fetch.ts": '// redirect: "manual"\nexport const fetchBuffered = (f, u, i) => f(u, i);\n' }) === 1);
+
+    // 6. other ways to the network
+    expect('import ... from "node:https" is caught', n({ "src/a.ts": 'import { request } from "node:https";\n' }) === 1);
+    expect('import http from "http" is caught', n({ "src/a.ts": 'import http from "http";\n' }) === 1);
+    expect('dynamic import("node:http") is caught', n({ "src/a.ts": 'const h = await import("node:http");\n' }) === 1);
+    expect('require("https") is caught', n({ "bin/a.cjs": 'const h = require("https");\n' }) === 1);
+    expect('import "undici" / from "undici" is caught', n({ "src/a.ts": 'import { request } from "undici";\n' }) === 1);
+    expect('node:net and node:tls are caught', n({ "src/a.ts": 'import net from "node:net";\nimport tls from "node:tls";\n' }) === 2);
+    expect("WebSocket / XMLHttpRequest / EventSource are caught", n({ "src/a.ts": "new WebSocket(u); new XMLHttpRequest(); new EventSource(u);\n" }) === 3);
+    expect('node:fs, node:path, node:crypto are not network modules', n({ "src/a.ts": 'import * as fs from "node:fs";\nimport { join } from "node:path";\nimport { randomBytes } from "node:crypto";\n' }) === 0);
+    expect("a module name in a comment is ignored", n({ "src/a.ts": '// import http from "node:http"\nexport {};\n' }) === 0);
+
+    // bin/ and dist/ are scanned
+    expect("a direct fetch in bin/*.mjs is caught", n({ "bin/tool.mjs": "const r = await fetch(u);\n" }) === 1);
+    expect("a body read in bin/*.mjs is caught", n({ "bin/tool.mjs": "const b = await r.json();\n" }) === 1);
+    expect("a direct fetch in dist/*.js is caught", n({ "dist/x.js": "await fetch(u);\n", "dist/bounded-fetch.js": HELPER }) === 1);
+    expect("a dist helper that lost redirect: manual is caught", n({ "dist/bounded-fetch.js": "export const fetchBuffered = (f, u, i) => f(u, i);\n" }) === 1);
+    expect("--require-dist turns a missing dist/ into a setup error", run({ "src/a.ts": "export {};\n" }, base, { requireDist: true }).setupError !== undefined);
+    expect("without --require-dist a missing dist/ is not an error", n({ "src/a.ts": "export {};\n" }) === 0);
+
+    // setup
+    const empty = mkdtempSync(join(dir, "empty-"));
+    expect("a tree with no src/ is a setup error, not a pass", scan(empty, base).setupError !== undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -306,7 +370,7 @@ if (process.argv.includes("--self-test")) {
   process.exit(selfTest());
 }
 
-const result = scan(REPO_ROOT, ALLOWED);
+const result = scan(REPO_ROOT, ALLOWED, { requireDist: process.argv.includes("--require-dist") });
 if (result.setupError) {
   console.error(`check-request-discipline: SETUP ERROR — ${result.setupError}`);
   process.exit(2);
@@ -315,13 +379,14 @@ if (result.findings.length > 0) {
   console.error("check-request-discipline: FAIL");
   for (const finding of result.findings) console.error(`  ${finding}`);
   console.error(
-    "\nEvery request must go through fetchBuffered (src/bounded-fetch.ts), which keeps the\n" +
-      "deadline armed until the response body has been read. See the header of this script.",
+    "\nEvery request must go through fetchBuffered (src/bounded-fetch.ts), which keeps the deadline armed\n" +
+      "until the response body has been read and never follows a redirect. See the header of this script.",
   );
   process.exit(1);
 }
 console.log(
-  `check-request-discipline: PASS — ${result.fileCount} source files; no request or body read outside ` +
-    "the bounded helper beyond the listed allowances, every clearTimeout() sits in a finally block, and no request follows a redirect.",
+  `check-request-discipline: PASS — ${result.fileCount} files in src/, bin/${result.distPresent ? " and dist/" : " (dist/ not built, not scanned)"}; ` +
+    "no request, body read or network module outside the bounded helper beyond the listed allowances, " +
+    "every clearTimeout() sits in a finally block, and no request follows a redirect.",
 );
 process.exit(0);
