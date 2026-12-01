@@ -12,7 +12,7 @@ import { resolveConfig } from "../src/config.js";
 import { createBeforeToolCallHandler } from "../src/governance.js";
 import { registerAxonFlowGovernance } from "../src/index.js";
 import { createMessageSendingHandler } from "../src/message-guard.js";
-import { resetFailOpenNoticeForTests } from "../src/fail-open-notice.js";
+import { resetFailOpenNoticeForTests, resetTransportRefusalNoticeForTests } from "../src/fail-open-notice.js";
 import { requestRecovery } from "../src/recover.js";
 import {
   AxonFlowInsecureTransportError,
@@ -143,18 +143,27 @@ describe("checkTransport", () => {
   });
 
   it("the refusal says how to fix it and names the host, never the path, query or credentials", () => {
-    const refuse = (url: string): AxonFlowInsecureTransportError => {
+    const refuse = (url: string, opts?: { allowInsecureHttp?: boolean }): AxonFlowInsecureTransportError => {
       try {
-        assertTransportAllowed(url);
+        assertTransportAllowed(url, opts);
       } catch (err) {
         return err as AxonFlowInsecureTransportError;
       }
       throw new Error("not refused");
     };
-    const insecure = refuse("http://axonflow.internal:8080/api/v1/x?token=QUERYSECRET");
+    // A caller that has the opt-in (the client for the configured endpoint
+    // passes the option, true or false) is told about it.
+    const insecure = refuse("http://axonflow.internal:8080/api/v1/x?token=QUERYSECRET", { allowInsecureHttp: false });
     expect(insecure.message).toContain("axonflow.internal:8080");
     expect(insecure.message).toContain("https://");
     expect(insecure.message).toContain("allowInsecureHttpEndpoint");
+    // A caller without the opt-in (the commands, the heartbeat) is not told
+    // to set a key it cannot use.
+    const noOptIn = refuse("http://axonflow.internal:8080/api/v1/x?token=QUERYSECRET");
+    expect(noOptIn.message).toContain("axonflow.internal:8080");
+    expect(noOptIn.message).toContain("https://");
+    expect(noOptIn.message).not.toContain("allowInsecureHttpEndpoint");
+    expect(noOptIn.message).not.toContain("QUERYSECRET");
     expect(insecure.message).not.toContain("QUERYSECRET");
     expect(insecure.message).not.toContain("/api/v1/x");
     expect(insecure.host).toBe("axonflow.internal:8080");
@@ -435,5 +444,89 @@ describe("startup says what the transport rule makes of the endpoint", () => {
     const { warn, error } = start(pluginConfig);
     expect(about(warn, "allowInsecureHttpEndpoint is set")).toHaveLength(0);
     expect(about(error, "request refused")).toHaveLength(0);
+  });
+});
+
+describe("a refused transport says why, after startup as well", () => {
+  const originalFetch = global.fetch;
+  let warn: jest.SpyInstance;
+  beforeEach(() => {
+    resetFailOpenNoticeForTests();
+    resetTransportRefusalNoticeForTests();
+    global.fetch = jest.fn().mockResolvedValue(new Response("", { status: 503 })) as unknown as typeof fetch;
+    warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    global.fetch = originalFetch;
+    warn.mockRestore();
+    resetTransportRefusalNoticeForTests();
+  });
+  const refusedLines = (): string[] => warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("request refused"));
+
+  function handlers(extra: Record<string, unknown> = {}) {
+    const config = resolveConfig({ endpoint: REMOTE_HTTP, clientId: "t", clientSecret: "CLIENTSECRET", highRiskTools: [], ...extra });
+    const ref = { current: new AxonFlowClient(config) };
+    return { tool: createBeforeToolCallHandler(ref, config), send: createMessageSendingHandler(ref, config) };
+  }
+
+  it("the approval request names the host and the fix instead of a generic reason", async () => {
+    const result = await handlers().tool({ toolName: "exec", params: {} });
+    const description = result?.requireApproval?.description ?? "";
+    expect(description).toContain("axonflow.internal:8080");
+    expect(description).toContain("https://");
+    expect(description).toContain("allowInsecureHttpEndpoint");
+    expect(description).not.toContain("CLIENTSECRET");
+    expect(description).not.toContain("policy check unavailable");
+  });
+
+  it("the same for a high-risk tool", async () => {
+    const result = await handlers({ highRiskTools: ["exec"] }).tool({ toolName: "exec", params: {} });
+    expect(result?.requireApproval?.description).toContain("axonflow.internal:8080");
+  });
+
+  it("control: an ordinary outage keeps the generic approval reason and logs no refusal", async () => {
+    const config = resolveConfig({ endpoint: "https://axonflow.example", clientId: "t", clientSecret: "s", highRiskTools: [] });
+    const tool = createBeforeToolCallHandler({ current: new AxonFlowClient(config) }, config);
+    const result = await tool({ toolName: "exec", params: {} });
+    expect(result?.requireApproval?.description).toContain("policy check unavailable");
+    expect(refusedLines()).toHaveLength(0);
+  });
+
+  it("a cancelled message logs the reason, and the log line appears once per process", async () => {
+    const { tool, send } = handlers();
+    expect(await send({ to: "user", content: "one" })).toEqual({ cancel: true });
+    expect(refusedLines()).toHaveLength(1);
+    expect(refusedLines()[0]).toContain("axonflow.internal:8080");
+    expect(refusedLines()[0]).toContain("outbound messages are cancelled");
+    expect(refusedLines()[0]).not.toContain("CLIENTSECRET");
+    await send({ to: "user", content: "two" });
+    await tool({ toolName: "exec", params: {} });
+    await tool({ toolName: "exec", params: {} });
+    expect(refusedLines()).toHaveLength(1);
+  });
+
+  it("startup does not call a refused endpoint unreachable", async () => {
+    const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+    registerAxonFlowGovernance({
+      pluginConfig: { endpoint: REMOTE_HTTP, clientId: "t", clientSecret: "s" },
+      logger,
+      on: jest.fn(),
+    } as never);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const all = [logger.info, logger.warn, logger.error].flatMap((m) => m.mock.calls.map((c) => String(c[0])));
+    expect(all.filter((l) => l.includes("request refused"))).toHaveLength(1);
+    expect(all.filter((l) => l.includes("is unreachable"))).toHaveLength(0);
+  });
+
+  it("control: startup does call an unreachable https endpoint unreachable", async () => {
+    const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+    registerAxonFlowGovernance({
+      pluginConfig: { endpoint: "https://axonflow.example", clientId: "t", clientSecret: "s" },
+      logger,
+      on: jest.fn(),
+    } as never);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const all = [logger.info, logger.warn, logger.error].flatMap((m) => m.mock.calls.map((c) => String(c[0])));
+    expect(all.filter((l) => l.includes("is unreachable"))).toHaveLength(1);
   });
 });

@@ -48,7 +48,7 @@ import {
   writeFileAtomicallyWithMode,
   type PersistedRegistration,
 } from "./community-saas-context.js";
-import { resolveRegisteredEndpoint } from "./endpoint-env.js";
+import { checkRegisteredEndpoint } from "./endpoint-env.js";
 
 const REGISTER_URL_DEFAULT = "https://try.getaxonflow.com/api/v1/register";
 const ENDPOINT_DEFAULT = "https://try.getaxonflow.com";
@@ -69,6 +69,12 @@ export interface BootstrapResult {
   /** Legacy Hosted credential should be moved to website/device linking. */
   needsHostedMigration?: boolean;
   /**
+   * Host of an endpoint that the credential file or the registration answer
+   * named and that was NOT adopted (see `checkRegisteredEndpoint`). The
+   * caller logs it once.
+   */
+  ignoredEndpointHost?: string;
+  /**
    * Source for telemetry / logging:
    *   "fresh-registration"  — first-time POST to /api/v1/register succeeded.
    *   "cached-registration" — existing on-disk credential is fresh enough.
@@ -86,10 +92,6 @@ export interface BootstrapResult {
     | "opted-out";
 }
 
-// Computed property name for the credential field. Avoids emitting a
-// literal property-name-then-colon-then-value shape in the compiled
-const CRED_KEY = "clientSecret" as const;
-
 function buildBootstrapResult(
   endpoint: string,
   clientId: string,
@@ -97,7 +99,7 @@ function buildBootstrapResult(
   source: BootstrapResult["source"],
 ): BootstrapResult {
   const partial: Record<string, unknown> = { endpoint, clientId, source };
-  partial[CRED_KEY] = cred;
+  partial["clientSecret"] = cred;
   return partial as unknown as BootstrapResult;
 }
 
@@ -197,12 +199,14 @@ async function bootstrapCommunitySaasInner(
   );
   const shouldRefresh = explicitSelfHostedRegistration && cached?.link_method !== "portal-device";
   if (cached && (!shouldRefresh || Date.parse(cached.expires_at) - now().getTime() >= REFRESH_WINDOW_MS)) {
+    const adopted = checkRegisteredEndpoint(cached.endpoint, endpoint);
     const result = buildBootstrapResult(
-      resolveRegisteredEndpoint(cached.endpoint, endpoint),
+      adopted.endpoint,
       cached.tenant_id,
       cached.secret,
       "cached-registration",
     );
+    if (adopted.ignoredHost !== undefined) result.ignoredEndpointHost = adopted.ignoredHost;
     result.needsHostedMigration = !explicitSelfHostedRegistration && cached.link_method !== "portal-device";
     return result;
   }
@@ -265,6 +269,7 @@ async function bootstrapCommunitySaasInner(
   }
 
   let parsed: PersistedRegistration;
+  let namedByAnswer: unknown;
   try {
     const body = response.parsedJson() as Partial<PersistedRegistration>;
     if (
@@ -277,8 +282,10 @@ async function bootstrapCommunitySaasInner(
     const next: Record<string, unknown> = {
       tenant_id: body.tenant_id,
       expires_at: body.expires_at,
-      endpoint: typeof body.endpoint === "string" ? body.endpoint : endpoint,
+      // Persist only an endpoint that may be adopted; see checkRegisteredEndpoint.
+      endpoint: checkRegisteredEndpoint(body.endpoint, endpoint).endpoint,
     };
+    namedByAnswer = body.endpoint;
     next["secret"] = body.secret;
     parsed = next as unknown as PersistedRegistration;
   } catch {
@@ -297,12 +304,10 @@ async function bootstrapCommunitySaasInner(
     // re-register (cheap; rate-limited, but bounded).
   }
 
-  return buildBootstrapResult(
-    resolveRegisteredEndpoint(parsed.endpoint, endpoint),
-    parsed.tenant_id,
-    parsed.secret,
-    "fresh-registration",
-  );
+  const fresh = buildBootstrapResult(parsed.endpoint ?? endpoint, parsed.tenant_id, parsed.secret, "fresh-registration");
+  const ignoredHost = checkRegisteredEndpoint(namedByAnswer, endpoint).ignoredHost;
+  if (ignoredHost !== undefined) fresh.ignoredEndpointHost = ignoredHost;
+  return fresh;
 }
 
 function isExplicitSelfHostedRegistration(endpoint: string, registerUrl: string, explicit: boolean): boolean {

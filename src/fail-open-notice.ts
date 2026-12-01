@@ -117,3 +117,33 @@ export function noteUngovernedFailOpen(endpoint: string, err: unknown): boolean 
 export function resetFailOpenNoticeForTests(): void {
   noticeEmitted = false;
 }
+
+let transportRefusalNoted = false;
+
+/**
+ * Log, once per process, that a request was refused by the transport rule
+ * and what to change. Called on the first refused policy check, for a tool
+ * call or a message, so the reason is visible after startup as well. The
+ * text is the plugin's own (host and fix); nothing from a server is in it.
+ * Returns true when this call logged.
+ */
+export function noteTransportRefused(err: unknown): boolean {
+  if (transportRefusalNoted) return false;
+  transportRefusalNoted = true;
+  const message =
+    err instanceof Error ? stripControlCharacters(err.message) : "AxonFlow request refused by the transport rule.";
+  try {
+    console.warn(
+      `[AxonFlow] ${message} Governed tool calls require approval and outbound messages are cancelled ` +
+        "until the endpoint is changed. Shown once per process.",
+    );
+  } catch {
+    // A host whose console.warn throws must not turn this into a failed hook.
+  }
+  return true;
+}
+
+/** Test-only: allow the transport refusal notice to fire again. */
+export function resetTransportRefusalNoticeForTests(): void {
+  transportRefusalNoted = false;
+}

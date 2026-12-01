@@ -191,7 +191,9 @@ describe("verifyRecovery", () => {
     const result = await verifyRecovery("magic-token-xyz");
     expect(result.tenant_id).toBe("cs_recovered_abc");
     expect(result.secret).toBe("secret-value-xyz-1234567890");
-    expect(result.secret_prefix).toBe("secret-v");
+    // The answer's secret_prefix (the first characters of the secret) is not carried.
+    expect(result).not.toHaveProperty("secret_prefix");
+    expect(JSON.stringify({ ...result, secret: undefined })).not.toContain("secret-v");
     expect(result.email).toBe("alice@example.com");
     expect(result.note).toBe("Credentials valid for 90 days. Re-run recover to refresh.");
     expect(mockFetch).toHaveBeenCalledWith(
@@ -203,13 +205,13 @@ describe("verifyRecovery", () => {
     );
   });
 
-  it("treats secret_prefix and note as optional", async () => {
+  it("treats note as optional and never carries secret_prefix", async () => {
     const minimal: Record<string, unknown> = { ...goodBody };
     delete minimal["secret_prefix"];
     delete minimal["note"];
     mockFetch.mockResolvedValueOnce(jsonResponse(200, minimal));
     const result = await verifyRecovery("t");
-    expect(result.secret_prefix).toBeUndefined();
+    expect(result).not.toHaveProperty("secret_prefix");
     expect(result.note).toBeUndefined();
     expect(result.tenant_id).toBe("cs_recovered_abc");
   });
@@ -256,7 +258,6 @@ describe("persistRecoveredCredentials", () => {
     result = {
       tenant_id: "cs_persisted_xyz",
       secret: "persisted-secret-value-987",
-      secret_prefix: "persiste",
       expires_at: "2026-08-01T00:00:00Z",
       endpoint: "https://try.getaxonflow.com",
       email: "bob@example.com",

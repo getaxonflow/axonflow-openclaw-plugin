@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Mutation gate for the transport rule (tests/transport.test.ts).
+# Mutation gate for the transport rule and the endpoint-adoption rule
+# (tests/transport.test.ts, tests/endpoint-adoption.test.ts).
 #
 # A green suite proves nothing on its own. This gate plants one defect at a
 # time in the files that implement the transport rule, reruns the suite, and
@@ -18,8 +19,8 @@ set -uo pipefail
 
 HARNESS_DIR="$(cd "$(dirname "$0")" && pwd)"
 PLUGIN_DIR="$(cd "$HARNESS_DIR/.." && pwd)"
-SUITE="tests/transport.test.ts"
-FILES="src/transport.ts src/bounded-fetch.ts src/governance.ts src/message-guard.ts src/index.ts src/axonflow-client.ts src/config.ts"
+SUITE="tests/transport.test.ts tests/endpoint-adoption.test.ts"
+FILES="src/transport.ts src/bounded-fetch.ts src/governance.ts src/message-guard.ts src/index.ts src/axonflow-client.ts src/config.ts src/endpoint-env.ts src/community-saas-bootstrap.ts src/recover.ts"
 
 if ! command -v node >/dev/null 2>&1; then
   echo "SKIP: node not on PATH"
@@ -72,7 +73,8 @@ expect_mutant() {
   fi
 
   local out rc
-  out=$(cd "$PLUGIN_DIR" && npx jest "$SUITE" 2>&1)
+  # shellcheck disable=SC2086  # SUITE is a space-separated list of files
+  out=$(cd "$PLUGIN_DIR" && npx jest $SUITE 2>&1)
   rc=$?
   restore
 
@@ -222,6 +224,76 @@ expect_mutant killed "no startup warning when the opt-in is in use" src/index.ts
 expect_mutant killed "the startup warning fires whenever the key is set, in use or not" src/index.ts \
   '  } else if (transport.insecureRemoteHttp) {' \
   '  } else if (config.allowInsecureHttpEndpoint === true) {'
+
+# --- visibility of a refusal (src/governance.ts, src/message-guard.ts, src/index.ts) ---
+
+expect_mutant killed "the approval reason for a refused transport is the generic one" src/governance.ts \
+  '  const refused = cause instanceof AxonFlowInsecureTransportError;' \
+  '  const refused = false && cause instanceof AxonFlowInsecureTransportError;'
+
+expect_mutant killed "a cancelled message logs no reason" src/message-guard.ts \
+  '      if (err instanceof AxonFlowInsecureTransportError) noteTransportRefused(err);' \
+  ''
+
+expect_mutant killed "a refused endpoint is also reported as unreachable" src/index.ts \
+  '    } else if (!transport.allowed) {' \
+  '    } else if (!transport.allowed && false) {'
+
+expect_mutant killed "a caller without the opt-in is told to set it" src/transport.ts \
+  '      typeof opts?.allowInsecureHttp === "boolean",' \
+  '      true,'
+
+# --- the endpoint-adoption rule (src/endpoint-env.ts and its callers) ---
+
+expect_mutant killed "adoption matches getaxonflow.com as a substring" src/endpoint-env.ts \
+  '  return host === "getaxonflow.com" || host.endsWith(".getaxonflow.com");' \
+  '  return host.includes("getaxonflow.com");'
+
+expect_mutant killed "adoption matches a suffix without the dot" src/endpoint-env.ts \
+  '  return host === "getaxonflow.com" || host.endsWith(".getaxonflow.com");' \
+  '  return host.endsWith("getaxonflow.com");'
+
+expect_mutant killed "plain http on getaxonflow.com is adopted" src/endpoint-env.ts \
+  '  if (named.protocol === "https:" && isAxonFlowHostedHostname(named.hostname)) {' \
+  '  if (isAxonFlowHostedHostname(named.hostname)) {'
+
+expect_mutant killed "any https host is adopted" src/endpoint-env.ts \
+  '  if (named.protocol === "https:" && isAxonFlowHostedHostname(named.hostname)) {' \
+  '  if (named.protocol === "https:") {'
+
+expect_mutant killed "a loopback endpoint is adopted whatever the resolved endpoint is" src/endpoint-env.ts \
+  '    isLoopbackHostname(named.hostname) &&
+    isLoopbackHostname(resolved.hostname)' \
+  '    isLoopbackHostname(named.hostname)'
+
+expect_mutant killed "an endpoint with credentials in the URL is adopted" src/endpoint-env.ts \
+  '  if (named.username !== "" || named.password !== "") return ignored;' \
+  ''
+
+expect_mutant killed "the ignored endpoint is reported by its whole URL" src/endpoint-env.ts \
+  'ignoredHost: named.host || "(no host)" };' \
+  'ignoredHost: named.href };'
+
+expect_mutant killed "the credential file endpoint is adopted unchecked" src/community-saas-bootstrap.ts \
+  '    const adopted = checkRegisteredEndpoint(cached.endpoint, endpoint);' \
+  '    const adopted = { endpoint: (cached.endpoint ?? endpoint) as string, ignoredHost: undefined as string | undefined };'
+
+expect_mutant killed "an ignored endpoint is not logged" src/index.ts \
+  '      if (result.ignoredEndpointHost !== undefined) {' \
+  '      if (result.ignoredEndpointHost !== undefined && false) {'
+
+expect_mutant killed "the recovery answer endpoint is saved unchecked" src/recover.ts \
+  '    endpoint: adopted.endpoint,' \
+  '    endpoint: responseEndpoint,'
+
+# Control, and a claim kept honest: dropping the opt-in for an adopted
+# endpoint is defence in depth. The adoption rule already refuses every plain
+# http endpoint that is not loopback, so with the rule in place this change
+# cannot be observed. If this control is ever killed, the adoption rule has
+# been widened and the opt-in drop has become load-bearing.
+expect_mutant survives "the opt-in is kept for an adopted endpoint (defence in depth behind the adoption rule)" src/index.ts \
+  '        allowInsecureHttpEndpoint: adoptedDifferentOrigin ? false : config.allowInsecureHttpEndpoint === true,' \
+  '        allowInsecureHttpEndpoint: config.allowInsecureHttpEndpoint === true,'
 
 echo "--- Source integrity ---"
 restore

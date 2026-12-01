@@ -27,15 +27,24 @@ export class AxonFlowInsecureTransportError extends Error {
   readonly reason: TransportRefusalReason;
   /** Host of the refused URL; empty when the string was not a URL. Never the path, query or credentials. */
   readonly host: string;
-  constructor(reason: TransportRefusalReason, host: string) {
-    super(refusalMessage(reason, host));
+  constructor(reason: TransportRefusalReason, host: string, optInAvailable = false) {
+    super(transportRefusalMessage(reason, host, optInAvailable));
     this.name = "AxonFlowInsecureTransportError";
     this.reason = reason;
     this.host = host;
   }
 }
 
-function refusalMessage(reason: TransportRefusalReason, host: string): string {
+/**
+ * The refusal text. `optInAvailable` is true only for a request to the
+ * endpoint set in the plugin config, the one place the opt-in exists; the
+ * commands and the heartbeat are never told to set a key they cannot use.
+ */
+export function transportRefusalMessage(
+  reason: TransportRefusalReason,
+  host: string,
+  optInAvailable: boolean,
+): string {
   switch (reason) {
     case "not-a-url":
       return "AxonFlow request refused: the configured endpoint is not a valid URL. Set it to an https:// URL.";
@@ -46,8 +55,10 @@ function refusalMessage(reason: TransportRefusalReason, host: string): string {
     case "insecure-http":
       return (
         `AxonFlow request refused: ${host} is reached over plain http://, which would send credentials and governance data unencrypted. ` +
-        `Change the endpoint to https://. Plain http:// is accepted without configuration only for localhost, 127.0.0.0/8 and [::1]. ` +
-        `If this host is on a private network you control and cannot serve TLS, set ${ALLOW_INSECURE_HTTP_CONFIG_KEY}: true in the plugin config.`
+        `Change the endpoint to https://. Plain http:// is accepted only for localhost, 127.0.0.0/8 and [::1]` +
+        (optInAvailable
+          ? `. If this host is on a private network you control and cannot serve TLS, set ${ALLOW_INSECURE_HTTP_CONFIG_KEY}: true in the plugin config.`
+          : "; this request has no setting that allows plain http:// to another host.")
       );
   }
 }
@@ -118,7 +129,22 @@ export function assertTransportAllowed(
 ): void {
   const decision = checkTransport(url, opts);
   if (!decision.allowed) {
-    throw new AxonFlowInsecureTransportError(decision.reason ?? "scheme", decision.host);
+    // A caller that passes the option at all (true or false) is the client
+    // for the configured endpoint, where the opt-in exists.
+    throw new AxonFlowInsecureTransportError(
+      decision.reason ?? "scheme",
+      decision.host,
+      typeof opts?.allowInsecureHttp === "boolean",
+    );
+  }
+}
+
+/** True when both strings parse as URLs with the same scheme, host and port. */
+export function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
   }
 }
 

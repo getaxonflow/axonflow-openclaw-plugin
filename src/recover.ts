@@ -40,6 +40,8 @@ import * as fs from "fs";
 import * as path from "path";
 import { fetchBuffered, type BufferedResponse } from "./bounded-fetch.js";
 import { axonflowConfigDir } from "./cache-dir.js";
+import { checkRegisteredEndpoint } from "./endpoint-env.js";
+import { textForDisplay } from "./sanitize-text.js";
 import {
   ensureSecureDir,
   writeFileAtomicallyWithMode,
@@ -65,12 +67,15 @@ export interface VerifyRecoveryResult {
   tenant_id: string;
   /** Newly-issued secret paired with tenant_id for Basic auth. */
   secret: string;
-  /** Short, human-readable prefix of the secret (UI display only). */
-  secret_prefix?: string;
   /** ISO-8601 timestamp when the new credential expires. */
   expires_at: string;
-  /** AxonFlow agent endpoint the new credential is valid against. */
+  /**
+   * AxonFlow agent endpoint the new credential is saved for: the one the
+   * answer named when it may be adopted, otherwise the one that was queried.
+   */
   endpoint: string;
+  /** Host of an endpoint the answer named that was not adopted. */
+  ignored_endpoint_host?: string;
   /** The email the original (now-recovered) tenant was bound to. */
   email: string;
   /** Optional human-readable note from the platform (e.g. expiry warning). */
@@ -146,14 +151,13 @@ export async function requestRecovery(
   } catch {
     // Empty / non-JSON body is fine for this endpoint.
   }
-  const message = typeof body["message"] === "string"
-    ? (body["message"] as string)
-    : "Recovery request accepted. If this email is registered, a magic link is on its way.";
+  const message = textForDisplay(body["message"], 300)
+    || "Recovery request accepted. If this email is registered, a magic link is on its way.";
 
   if (response.status !== 202) {
+    // The status is the whole report: nothing from the answer is repeated.
     throw new Error(
-      `Unexpected response from /api/v1/recover: HTTP ${response.status}. ` +
-      `Expected 202 (anti-enumeration). Body: ${JSON.stringify(body).slice(0, 200)}`,
+      `Unexpected response from /api/v1/recover: HTTP ${response.status}. Expected 202.`,
     );
   }
 
@@ -242,9 +246,8 @@ export async function verifyRecovery(
   }
 
   if (!response.ok) {
-    const errMsg = typeof body["error"] === "string"
-      ? (body["error"] as string)
-      : `HTTP ${response.status}`;
+    // The server's reason, cleaned and limited to 200 characters.
+    const errMsg = textForDisplay(body["error"], 200) || `HTTP ${response.status}`;
     // 401 here is the consumed-once / expired / invalid-token path. We surface
     // a friendlier hint so the user knows whether to request a new link.
     if (response.status === 401) {
@@ -287,16 +290,20 @@ export async function verifyRecovery(
     );
   }
 
+  const adopted = checkRegisteredEndpoint(responseEndpoint, endpoint);
   const result: Record<string, unknown> = {
     tenant_id: tenantId,
     expires_at: expiresAt,
-    endpoint: responseEndpoint,
+    // The endpoint the answer names is where the credential will be sent
+    // from now on. It is used only if checkRegisteredEndpoint accepts it;
+    // otherwise the endpoint that was queried stands.
+    endpoint: adopted.endpoint,
     email,
   };
+  if (adopted.ignoredHost !== undefined) result["ignored_endpoint_host"] = adopted.ignoredHost;
   result["secret"] = secret;
-  if (typeof body["secret_prefix"] === "string") {
-    result["secret_prefix"] = body["secret_prefix"];
-  }
+  // `secret_prefix` in the answer is the first characters of the secret. It
+  // is not copied onto the result, so no caller can print or store it.
   if (typeof body["note"] === "string") {
     result["note"] = body["note"];
   }

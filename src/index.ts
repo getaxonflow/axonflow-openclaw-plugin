@@ -35,10 +35,12 @@ import { createLlmInputHandler, createLlmOutputHandler } from "./llm-audit.js";
 import { sendTelemetryPing } from "./telemetry.js";
 import {
   ALLOW_INSECURE_HTTP_CONFIG_KEY,
-  AxonFlowInsecureTransportError,
   checkTransport,
   endpointForDisplay,
+  sameOrigin,
+  transportRefusalMessage,
 } from "./transport.js";
+import { textForDisplay } from "./sanitize-text.js";
 import { bootstrapCommunitySaas } from "./community-saas-bootstrap.js";
 import { resetMetrics } from "./metrics.js";
 import { runPluginVersionCheck } from "./plugin-version-check.js";
@@ -227,7 +229,7 @@ export function registerAxonFlowGovernance(api: {
     allowInsecureHttp: config.allowInsecureHttpEndpoint === true,
   });
   if (!transport.allowed) {
-    const refusal = new AxonFlowInsecureTransportError(transport.reason ?? "scheme", transport.host).message;
+    const refusal = transportRefusalMessage(transport.reason ?? "scheme", transport.host, true);
     api.logger.error(
       `[AxonFlow] ${refusal.replace(/^AxonFlow request refused/, "Endpoint request refused")} ` +
         "Until this is fixed no request is sent to AxonFlow, and each governed tool call is handled as a failed policy check.",
@@ -308,8 +310,17 @@ export function registerAxonFlowGovernance(api: {
         else api.logger.error(msg);
         return;
       }
-      if (!result || result.source === "failed" || result.source === "rate-limited") {
-        const detail = result?.source === "rate-limited"
+      if (!result) {
+        // The bootstrap could not use the AxonFlow config directory at all.
+        (api.logger.warn ?? api.logger.error)(
+          "[AxonFlow] The AxonFlow config directory could not be used, so no Hosted credential was loaded. " +
+            "It must be a directory owned by the current user with mode 0700 (set AXONFLOW_CONFIG_DIR to choose another). " +
+            "Governed tools and outbound messages stay blocked until the client is linked.",
+        );
+        return;
+      }
+      if (result.source === "failed" || result.source === "rate-limited") {
+        const detail = result.source === "rate-limited"
           ? "rate-limited (will retry)"
           : "failed (network error or non-2xx response)";
         const msg = `AxonFlow Hosted credential load ${detail}. Visit https://getaxonflow.com/saas-pricing/ and run the installed plugin link script (README: Activate Hosted Starter). Governed tools and outbound messages stay blocked until the client is linked.`;
@@ -336,8 +347,35 @@ export function registerAxonFlowGovernance(api: {
         }
         return;
       }
-      const enriched: typeof config = { ...config, endpoint: result.endpoint, clientId: result.clientId };
+      if (result.ignoredEndpointHost !== undefined) {
+        (api.logger.warn ?? api.logger.error)(
+          `[AxonFlow] The saved Hosted credential names an endpoint that is not used: ${textForDisplay(result.ignoredEndpointHost, 200)}. ` +
+            "An endpoint named by the credential file or by a registration answer is used only over https:// on getaxonflow.com or one of its subdomains. " +
+            `Requests go to ${endpointForDisplay(result.endpoint)}. To use your own AxonFlow, set the endpoint in the plugin config.`,
+        );
+      }
+      // The insecure-HTTP opt-in is the operator's statement about the
+      // endpoint THEY configured. It never applies to an endpoint adopted
+      // from the credential file or a registration answer.
+      const adoptedDifferentOrigin = !sameOrigin(result.endpoint, config.endpoint);
+      const enriched: typeof config = {
+        ...config,
+        endpoint: result.endpoint,
+        clientId: result.clientId,
+        allowInsecureHttpEndpoint: adoptedDifferentOrigin ? false : config.allowInsecureHttpEndpoint === true,
+      };
       enriched["clientSecret"] = result.clientSecret;
+      if (adoptedDifferentOrigin) {
+        const adoptedTransport = checkTransport(result.endpoint);
+        if (!adoptedTransport.allowed) {
+          api.logger.error(
+            `[AxonFlow] ${transportRefusalMessage(adoptedTransport.reason ?? "scheme", adoptedTransport.host, false).replace(/^AxonFlow request refused/, "Endpoint request refused")} ` +
+              "No request is sent to it, and each governed tool call is handled as a failed policy check.",
+          );
+        } else {
+          api.logger.info(`[AxonFlow] Hosted credential endpoint in use: ${endpointForDisplay(result.endpoint)}`);
+        }
+      }
       clientRef.current = new AxonFlowClient(enriched);
       clientRef.current.setUpgradePromptLogger(api.logger);
       clientRef.hostedLinkRequired = false;
@@ -361,6 +399,9 @@ export function registerAxonFlowGovernance(api: {
   void clientRef.current.healthCheck().then((healthy) => {
     if (healthy) {
       api.logger.info(`AxonFlow connected: ${endpointForDisplay(config.endpoint)}`);
+    } else if (!transport.allowed) {
+      // Already reported above as a refused transport: the endpoint was not
+      // contacted, so "unreachable" would be the wrong word for it.
     } else {
       const behavior = clientRef.hostedLinkRequired
         ? "stay blocked until the client is linked"

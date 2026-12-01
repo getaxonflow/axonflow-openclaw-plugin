@@ -20,7 +20,7 @@ import {
   carriesOwnAuthNotice,
   isAxonFlowAuthError,
 } from "./governance.js";
-import { noteUngovernedFailOpen } from "./fail-open-notice.js";
+import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice.js";
 import { AxonFlowInsecureTransportError } from "./transport.js";
 
 /**
@@ -71,6 +71,9 @@ export function createMessageSendingHandler(
       }
       // A request the transport rule refused is never a reason to send a
       // message unscanned: neither onError nor failOpenMessages applies.
+      // The reason is logged once per process, since a cancelled message
+      // carries no reason of its own.
+      if (err instanceof AxonFlowInsecureTransportError) noteTransportRefused(err);
       const letThrough =
         err instanceof AxonFlowInsecureTransportError
           ? false

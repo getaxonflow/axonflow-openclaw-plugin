@@ -9,7 +9,7 @@ import { AxonFlowHttpError, type MCPCheckInputResponse } from "./axonflow-client
 import type { ClientRef } from "./client-ref.js";
 import type { AxonFlowPluginConfig } from "./config.js";
 import { POLICY_CHECK_FAILURE_DEFAULT, shouldGovernTool } from "./config.js";
-import { noteUngovernedFailOpen } from "./fail-open-notice.js";
+import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice.js";
 import { AxonFlowInsecureTransportError, safeHttpsUrlForDisplay } from "./transport.js";
 import { textForDisplay } from "./sanitize-text.js";
 import {
@@ -160,10 +160,18 @@ function highRiskApproval(
  */
 function approvalWithoutDecision(
   toolName: string,
+  cause?: unknown,
 ): NonNullable<BeforeToolCallResult["requireApproval"]> {
+  // A refused transport is a local configuration fault. Its message is this
+  // plugin's own text (the host and the fix), not text from a server, so it
+  // is shown: the person approving sees why no check was made.
+  const refused = cause instanceof AxonFlowInsecureTransportError;
+  if (refused) noteTransportRefused(cause);
   return {
     title: `AxonFlow: ${toolName} requires approval`,
-    description: "AxonFlow policy check unavailable; independent approval is required before execution.",
+    description: refused
+      ? `AxonFlow policy check not made: ${cause.message} Independent approval is required before execution.`
+      : "AxonFlow policy check unavailable; independent approval is required before execution.",
     severity: "critical",
     timeoutMs: 60_000,
     timeoutBehavior: "deny",
@@ -285,7 +293,7 @@ export function createBeforeToolCallHandler(
         // failOpenTools.
         if (config.highRiskTools?.includes(event.toolName)) {
           recordToolCallApprovalRequired();
-          return { requireApproval: approvalWithoutDecision(event.toolName) };
+          return { requireApproval: approvalWithoutDecision(event.toolName, err) };
         }
         // resolveConfig already removes highRiskTools names from
         // failOpenTools ignoring case; the same comparison is repeated here
@@ -304,7 +312,7 @@ export function createBeforeToolCallHandler(
           config.failOpenTools?.includes(event.toolName) === true;
         if (!operatorAllowsUngoverned && POLICY_CHECK_FAILURE_DEFAULT === "approval") {
           recordToolCallApprovalRequired();
-          return { requireApproval: approvalWithoutDecision(event.toolName) };
+          return { requireApproval: approvalWithoutDecision(event.toolName, err) };
         }
         // The operator named this tool in failOpenTools: it runs without a
         // policy decision. Announce once per process that this is happening
@@ -327,7 +335,7 @@ export function createBeforeToolCallHandler(
         // unchanged; only the silence is.
         if (config.highRiskTools?.includes(event.toolName)) {
           recordToolCallApprovalRequired();
-          return { requireApproval: approvalWithoutDecision(event.toolName) };
+          return { requireApproval: approvalWithoutDecision(event.toolName, err) };
         }
         if (!carriesOwnAuthNotice(err)) {
           noteUngovernedFailOpen(failedEndpoint, err);

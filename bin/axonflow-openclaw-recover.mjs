@@ -207,6 +207,12 @@ async function runVerify(token, endpoint, timeoutMs) {
   // No part of the secret is printed.
   process.stderr.write('  secret:     (received; it will be saved to the credential file, not shown)\n');
   process.stderr.write(`  endpoint:   ${clean(result.endpoint)}\n`);
+  if (result.ignored_endpoint_host) {
+    process.stderr.write(
+      `  note:       the answer named another endpoint (${clean(result.ignored_endpoint_host)}), which is not used.\n` +
+      '              An endpoint named by the server is used only over https:// on getaxonflow.com or a subdomain.\n',
+    );
+  }
   process.stderr.write(`  expires_at: ${clean(result.expires_at)}\n`);
   if (result.note) {
     process.stderr.write(`  note:       ${clean(result.note)}\n`);
@@ -220,8 +226,7 @@ async function runVerify(token, endpoint, timeoutMs) {
     process.stderr.write(
       "\nCredentials are valid; save them manually and add to your plugin config:\n",
     );
-    const { secret, ...safe } = result;
-    process.stdout.write(JSON.stringify(safe, null, 2) + "\n");
+    process.stdout.write(JSON.stringify(printable(result), null, 2) + "\n");
     process.stderr.write(
       "\n  The secret was NOT printed to stdout. Re-run the recovery flow\n" +
         "  to persist credentials to disk automatically.\n",
@@ -233,9 +238,21 @@ async function runVerify(token, endpoint, timeoutMs) {
     "\n  Reload your OpenClaw runtime — the plugin will pick up the recovered\n" +
       "  registration on next init. No further config change needed.\n",
   );
-  const { secret, ...safe } = result;
-  process.stdout.write(JSON.stringify({ saved_at: savedAt, ...safe }) + "\n");
+  process.stdout.write(JSON.stringify({ saved_at: savedAt, ...printable(result) }) + "\n");
   process.exit(0);
+}
+
+// What the command prints about a recovered credential: a fixed list of
+// fields, each cleaned. The secret, and anything derived from it, is not in
+// the list.
+function printable(result) {
+  return {
+    tenant_id: clean(result.tenant_id),
+    email: clean(result.email),
+    endpoint: clean(result.endpoint),
+    expires_at: clean(result.expires_at),
+    ...(result.note ? { note: clean(result.note) } : {}),
+  };
 }
 
 main().catch((err) => {

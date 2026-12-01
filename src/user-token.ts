@@ -125,9 +125,28 @@ interface ResolveUserTokenOptions {
 function readTokenFile(file: string, warnings: string[]): string | undefined {
   let stat: fs.Stats;
   try {
-    stat = fs.statSync(file);
+    // lstat: a symbolic link is never followed to a credential.
+    stat = fs.lstatSync(file);
   } catch {
     return undefined; // Missing file is the normal case — no warning.
+  }
+  if (!stat.isFile()) {
+    warnings.push(
+      `[AxonFlow] ${file} is not a regular file (a symbolic link or a directory); refusing to use. ` +
+      "Replace it with a regular file with mode 0600 to restore per-user authorization.",
+    );
+    return undefined;
+  }
+  if (
+    process.platform !== "win32" &&
+    typeof process.getuid === "function" &&
+    stat.uid !== process.getuid()
+  ) {
+    warnings.push(
+      `[AxonFlow] ${file} is owned by another user (uid ${stat.uid}); refusing to use. ` +
+      `Make it owned by the user that runs OpenClaw (chown, then chmod 600 '${file}') to restore per-user authorization.`,
+    );
+    return undefined;
   }
   // Same POSIX permission posture as try-registration.json
   // (community-saas-context.ts readRegistrationIfFreshAndSafe): refuse

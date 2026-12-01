@@ -10,6 +10,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { axonflowConfigDir } from "./cache-dir.js";
+import { textForDisplay } from "./sanitize-text.js";
+
+/** Longest `ORG_ID` value sent in the heartbeat, in characters. */
+export const MAX_ORG_ID_LENGTH = 128;
 
 /**
  * Sentinel emitted on the telemetry wire when no `ORG_ID` env and no
@@ -32,8 +36,10 @@ export const ORG_ID_LOCAL_DEV_SENTINEL = "local-dev-org";
  * fires before the async bootstrap has populated config.
  */
 export function telemetryOrgID(): string {
-  const fromEnv = process.env.ORG_ID;
-  if (typeof fromEnv === "string" && fromEnv.length > 0) {
+  // An operator-chosen label: control characters removed and cut at
+  // MAX_ORG_ID_LENGTH characters before it is sent.
+  const fromEnv = textForDisplay(process.env.ORG_ID, MAX_ORG_ID_LENGTH).replace(/…$/, "");
+  if (fromEnv.length > 0) {
     return fromEnv;
   }
   try {

@@ -26,7 +26,11 @@
  * one key, one call site, no env-object capture, no dynamic indexing.
  * The endpoint is not a credential, but keeping every environment read
  * static and named keeps the configuration surface auditable at a glance.
+ * The one import below is the pure hostname predicate from transport.ts; it
+ * reads no environment and makes no request.
  */
+
+import { isLoopbackHostname } from "./transport.js";
 
 /** Raw read of the `AXONFLOW_ENDPOINT` environment variable. */
 export function endpointFromEnv(): string | undefined {
@@ -216,7 +220,72 @@ export function resolveRegisteredEndpoint(
   registeredEndpoint: unknown,
   fallback: string,
 ): string {
+  return checkRegisteredEndpoint(registeredEndpoint, fallback).endpoint;
+}
+
+export interface RegisteredEndpointDecision {
+  /** The endpoint to use: the named one when it is acceptable, else the fallback. */
+  endpoint: string;
+  /**
+   * Set when a named endpoint was NOT used: its host (or a fixed phrase when
+   * it was not a URL), for one log line. Never the path, query or credentials.
+   */
+  ignoredHost?: string;
+}
+
+function isAxonFlowHostedHostname(hostname: string): boolean {
+  // A terminal DNS dot names the same host; URL.hostname keeps it.
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  return host === "getaxonflow.com" || host.endsWith(".getaxonflow.com");
+}
+
+/**
+ * An endpoint named by a registration or recovery answer, or by the
+ * credential file, is where the saved credential will be sent. It is used
+ * only when it is one of:
+ *
+ *   - the same origin as the endpoint that was already resolved;
+ *   - `https://` on `getaxonflow.com` or one of its subdomains (the hostname
+ *     is parsed and compared by exact suffix, never by substring);
+ *   - a loopback URL, and only when the resolved endpoint is itself loopback
+ *     (this package's own tests).
+ *
+ * A URL with a user name or password is never used. Anything else is
+ * ignored: the resolved endpoint stands, and the caller logs the ignored
+ * host once. The insecure-HTTP opt-in plays no part in this decision.
+ */
+export function checkRegisteredEndpoint(
+  registeredEndpoint: unknown,
+  fallback: string,
+): RegisteredEndpointDecision {
   const registered =
     typeof registeredEndpoint === "string" ? registeredEndpoint.trim() : "";
-  return registered !== "" ? registered : fallback;
+  if (registered === "") return { endpoint: fallback };
+  let named: URL;
+  try {
+    named = new URL(registered);
+  } catch {
+    return { endpoint: fallback, ignoredHost: "(not a URL)" };
+  }
+  const ignored: RegisteredEndpointDecision = { endpoint: fallback, ignoredHost: named.host || "(no host)" };
+  if (named.username !== "" || named.password !== "") return ignored;
+  if (named.protocol !== "https:" && named.protocol !== "http:") return ignored;
+  let resolved: URL | null = null;
+  try {
+    resolved = new URL(fallback);
+  } catch {
+    resolved = null;
+  }
+  if (resolved !== null && named.origin === resolved.origin) return { endpoint: registered };
+  if (named.protocol === "https:" && isAxonFlowHostedHostname(named.hostname)) {
+    return { endpoint: registered };
+  }
+  if (
+    resolved !== null &&
+    isLoopbackHostname(named.hostname) &&
+    isLoopbackHostname(resolved.hostname)
+  ) {
+    return { endpoint: registered };
+  }
+  return ignored;
 }

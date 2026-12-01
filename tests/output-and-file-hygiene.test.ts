@@ -25,7 +25,9 @@ import {
 import { resolveConfig } from "../src/config.js";
 import { createBeforeToolCallHandler, formatRicherContext } from "../src/governance.js";
 import { registerAxonFlowGovernance } from "../src/index.js";
-import { verifyRecovery } from "../src/recover.js";
+import { requestRecovery, verifyRecovery } from "../src/recover.js";
+import { resolveUserToken } from "../src/user-token.js";
+import { MAX_ORG_ID_LENGTH, telemetryOrgID } from "../src/telemetry-org-id.js";
 import { textForDisplay } from "../src/sanitize-text.js";
 import { endpointForDisplay, safeHttpsUrlForDisplay } from "../src/transport.js";
 
@@ -86,11 +88,28 @@ describe("recovery: a malformed answer is reported without repeating it", () => 
     await expect(verifyRecovery("t")).resolves.toMatchObject({ tenant_id: "cs_recovered_abc" });
   });
 
-  it("the recovery command prints no part of the secret", () => {
-    const source = fs.readFileSync(path.join(__dirname, "..", "bin", "axonflow-openclaw-recover.mjs"), "utf8");
-    expect(source).not.toMatch(/result\.secret\b(?!_)/);
-    expect(source).not.toMatch(/secret_prefix\s*}/);
-    expect(source).toContain("(received; it will be saved to the credential file, not shown)");
+  // What the recovery COMMAND prints is tested on its real output, by
+  // running it: tests/e2e/recover-cli-output.mjs (part of `npm run scan`).
+  it("the request step reports an unexpected status without repeating the answer", async () => {
+    fetchMock.mockResolvedValueOnce(json(500, { error: "PEERTEXT", echo: "SECRETVALUE" }));
+    const err = await requestRecovery("a@example.com").then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(err!.message).toContain("HTTP 500");
+    expect(err!.message).not.toContain("PEERTEXT");
+    expect(err!.message).not.toContain("SECRETVALUE");
+  });
+
+  it("a verify error repeats the server's reason cleaned and limited, and nothing else", async () => {
+    fetchMock.mockResolvedValueOnce(json(500, { error: `bad ${ESC}[2J${"z".repeat(1000)}`, secret: "SECRETVALUE" }));
+    const err = await verifyRecovery("t").then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(err!.message).not.toContain(ESC);
+    expect(err!.message).not.toContain("SECRETVALUE");
+    expect(err!.message.length).toBeLessThan(300);
   });
 });
 
@@ -363,5 +382,58 @@ describe("test-harness variables accept loopback URLs only", () => {
     delete process.env.AXONFLOW_HARNESS;
     process.env.AXONFLOW_HARNESS_AGENT_ENDPOINT = "http://localhost:9000";
     expect(resolveHarnessInputs().harnessAgentEndpoint).toBe("");
+  });
+});
+
+describe("ORG_ID is cleaned and limited before it is sent", () => {
+  const saved = process.env.ORG_ID;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.ORG_ID;
+    else process.env.ORG_ID = saved;
+  });
+
+  it("control: an ordinary value is sent unchanged", () => {
+    process.env.ORG_ID = "acme-corp";
+    expect(telemetryOrgID()).toBe("acme-corp");
+  });
+
+  it("control characters are removed", () => {
+    process.env.ORG_ID = `acme${ESC}[2J-corp`;
+    expect(telemetryOrgID()).toBe("acme[2J-corp");
+  });
+
+  it("a long value is cut at the limit", () => {
+    process.env.ORG_ID = "o".repeat(5000);
+    expect(telemetryOrgID()).toBe("o".repeat(MAX_ORG_ID_LENGTH));
+  });
+});
+
+(posix ? describe : describe.skip)("the per-user token file", () => {
+  let home: string;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "axonflow-usertoken-"));
+    fs.mkdirSync(path.join(home, ".config", "axonflow"), { recursive: true, mode: 0o700 });
+  });
+  afterEach(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const tokenFile = () => path.join(home, ".config", "axonflow", "user-token.json");
+  const TOKEN = "header.payload.signature-0123456789abcdef";
+
+  it("control: a 0600 regular file owned by this user is read", () => {
+    fs.writeFileSync(tokenFile(), JSON.stringify({ token: TOKEN }), { mode: 0o600 });
+    const resolved = resolveUserToken(undefined, { homedir: home, userTokenEnvValue: "" });
+    expect(resolved.source).toBe("file");
+    expect(resolved.warnings).toEqual([]);
+  });
+
+  it("a symbolic link to a valid token file is not followed, and the warning says why", () => {
+    const real = path.join(home, "real.json");
+    fs.writeFileSync(real, JSON.stringify({ token: TOKEN }), { mode: 0o600 });
+    fs.symlinkSync(real, tokenFile());
+    const resolved = resolveUserToken(undefined, { homedir: home, userTokenEnvValue: "" });
+    expect(resolved.token).toBeUndefined();
+    expect(resolved.warnings.join("\n")).toContain("not a regular file");
+    expect(resolved.warnings.join("\n")).not.toContain(TOKEN);
   });
 });

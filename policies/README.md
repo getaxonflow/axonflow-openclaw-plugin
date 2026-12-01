@@ -93,7 +93,7 @@ VALUES
 
 For security-sensitive deployments, configure `pluginConfig` for the `@axonflow/openclaw` plugin with:
 
-- `endpoint` — your AxonFlow agent gateway URL (for example `http://your-axonflow:8080`).
+- `endpoint` — your AxonFlow agent gateway URL (for example `https://axonflow.example.com`; plain `http://` is accepted only for `localhost`, `127.0.0.0/8` and `[::1]` unless `allowInsecureHttpEndpoint` is set).
 - `clientId` — your AxonFlow tenant identifier.
 - `clientSecret` — the matching secret. **Resolve at runtime from your secret store** (Vault, AWS Secrets Manager, GCP Secret Manager, etc.); never embed the value in a config file checked into source control.
 - `highRiskTools` — list the tools that should always require human approval. A reasonable starting point for security-sensitive deployments is `exec`, `process`, `browser`, `web_fetch`, and `message`.

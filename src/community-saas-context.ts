@@ -102,6 +102,14 @@ export interface PersistedRegistration {
  * `refreshWindowMs` lets the caller decide how aggressively to refresh —
  * passing the same window ensures cached + fresh paths agree on lifetime.
  */
+function warnUnusable(message: string): void {
+  try {
+    process.stderr.write(`[AxonFlow] ${message}\n`);
+  } catch {
+    // stderr unavailable: the file is still not used.
+  }
+}
+
 export function readRegistrationIfFreshAndSafe(
   file: string,
   now: () => Date,
@@ -114,12 +122,16 @@ export function readRegistrationIfFreshAndSafe(
   } catch {
     return null;
   }
-  if (!stat.isFile()) return null;
+  if (!stat.isFile()) {
+    warnUnusable(`${file} is not a regular file (a symbolic link or a directory); refusing to use. Replace it with a regular file with mode 0600, or run the installed plugin link script (README: Activate Hosted Starter).`);
+    return null;
+  }
   if (
     process.platform !== "win32" &&
     typeof process.getuid === "function" &&
     stat.uid !== process.getuid()
   ) {
+    warnUnusable(`${file} is owned by another user (uid ${stat.uid}); refusing to use. Make it owned by the user that runs OpenClaw (chown, then chmod 600), or set AXONFLOW_CONFIG_DIR to a directory that user owns.`);
     return null;
   }
   if (process.platform !== "win32") {
