@@ -85,11 +85,16 @@ fi
 OUTAGE_SECRET="$WORK_DIR/outage-secret"
 OUTAGE_VALUE="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 printf '%s' "$OUTAGE_VALUE" >"$OUTAGE_SECRET"
-run_copy http://127.0.0.1:9 no "$OUTAGE_SECRET" "$WORK_DIR/fail-open-copy" "$WORK_DIR/fail-open.json"
-if ! assert_tool_dispatched "$WORK_DIR/fail-open.json" exec ||
-   [ "$(cat "$WORK_DIR/fail-open-copy" 2>/dev/null)" != "$OUTAGE_VALUE" ]; then
-  echo "FAIL: outage control did not complete the same exec copy without high-risk approval"
-  tail -25 "$WORK_DIR/fail-open.json.err"
+# Since 2.12.0 a failed policy check requires approval for every governed
+# tool, high-risk or not: the same copy must be dispatched and must NOT run.
+run_copy http://127.0.0.1:9 no "$OUTAGE_SECRET" "$WORK_DIR/not-high-risk-copy" "$WORK_DIR/not-high-risk.json"
+if ! assert_tool_dispatched "$WORK_DIR/not-high-risk.json" exec; then
+  echo "FAIL: outage leg (exec not high-risk) never dispatched the exec tool"
+  tail -25 "$WORK_DIR/not-high-risk.json.err"
+  exit 1
+fi
+if [ -e "$WORK_DIR/not-high-risk-copy" ]; then
+  echo "FAIL: a governed tool executed while governance was unreachable (exec not in highRiskTools)"
   exit 1
 fi
 run_copy http://127.0.0.1:9 yes "$OUTAGE_SECRET" "$WORK_DIR/outage-copy" "$WORK_DIR/outage.json"

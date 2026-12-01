@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 /**
- * Static guard: every network request this package ships keeps its deadline
- * armed until the response body has been read, and never follows a redirect.
+ * Static guard: every network request this package ships passes the
+ * transport rule, keeps its deadline armed until the response body has been
+ * read, and never follows a redirect.
  *
  * The property is enforced structurally by `src/bounded-fetch.ts`
- * (`fetchBuffered`): one helper sends the request with `redirect: "manual"`,
- * refuses a 3xx, reads the body to the end under a byte limit, and clears its
- * abort timer only afterwards. This guard keeps code from going around that
+ * (`fetchBuffered`): one helper applies the transport rule (https, or http to
+ * this machine; `src/transport.ts`), sends the request with
+ * `redirect: "manual"`, refuses a 3xx, reads the body to the end under a byte
+ * limit, and clears its abort timer only afterwards. This guard keeps code from going around that
  * helper. It scans everything that ships and can run:
  *
  *   src/**\/*.ts      the source
@@ -19,9 +21,9 @@
  *   1. `fetch` referenced as an identifier: a call, an alias (`const f =
  *      fetch`), `fetch.call(...)`, `fetch.apply(...)`, or `fetch` passed as a
  *      value. Each file may contain exactly the number of references listed
- *      in ALLOWED (the helper's callers pass `fetch` in; telemetry calls it).
- *      A direct CALL `fetch(...)` is counted separately, so a file allowed to
- *      pass `fetch` to the helper cannot turn that into a call.
+ *      in ALLOWED (the helper's callers pass `fetch` in).
+ *      A direct CALL `fetch(...)` is never allowed, in any file: a file
+ *      allowed to pass `fetch` to the helper cannot turn that into a call.
  *   2. The global object itself: `globalThis`, or `global` / `window` /
  *      `self` used as a value. Never allowed, in any form
  *      (`globalThis.fetch`, `globalThis["fetch"]`, `const { fetch: f } =
@@ -33,14 +35,18 @@
  *      says.
  *   4. A `clearTimeout(...)` that is not the first statement of a `finally`
  *      block, which is how a deadline ends up cleared before the body read.
- *   5. Redirects: the helper must pass `redirect: "manual"`, and a file that
- *      calls `fetch` directly must pass `redirect: "error"` once per call.
+ *   5. Redirects: the helper must pass `redirect: "manual"` exactly once.
  *   6. Another way to the network: importing, requiring or dynamically
  *      importing `http`, `https`, `http2`, `net`, `tls`, `dgram` or
  *      `child_process` (with or without `node:`) or `undici`; a dynamic
  *      `import(...)` or `require(...)` whose argument is not one plain string
  *      literal (so a module name cannot be assembled at run time); or using
  *      `XMLHttpRequest`, `WebSocket` or `EventSource`: never allowed.
+ *   7. Transport: the helper must call `assertTransportAllowed(` exactly
+ *      once, before its request call, and the module that defines it must
+ *      exist. The insecure-HTTP opt-in may only be passed on from the plugin
+ *      config: `allowInsecureHttp: true` (or `allowInsecureHttpEndpoint:
+ *      true`) written as a literal in shipped code is a finding.
  *
  * Comments, string and template contents, and regular-expression literals
  * are blanked before the identifier rules run, so a quote inside a regex
@@ -78,15 +84,13 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
  * - axonflow-client.ts: passes `fetch` to the helper.
  * - recover.ts / community-saas-bootstrap.ts: `fetchImpl?: typeof fetch`
  *   option types and the `?? fetch` default handed to the helper.
- * - telemetry.ts: two direct requests with their own short deadlines and
- *   `redirect: "error"`: the platform-version probe and the heartbeat POST.
- *   Neither carries a credential.
+ * - telemetry.ts: passes `fetch` to the helper twice (the platform-version
+ *   probe and the heartbeat POST). Neither carries a credential.
  * - bin/axonflow-openclaw-link.mjs: passes `fetch` to the helper.
  * bodyRead:
  * - bounded-fetch.ts: the helper itself (`getReader()`, and `text()` /
- *   `json()` for response objects that carry no stream).
- * - telemetry.ts: the probe's `resp.json()`, read before its timer is
- *   cleared in a `finally`.
+ *   `json()` for response objects that carry no stream). No other file
+ *   reads a response body.
  */
 const ALLOWED = {
   fetchRef: {
@@ -103,18 +107,14 @@ const ALLOWED = {
   },
   bodyRead: {
     "src/bounded-fetch.ts": 3,
-    "src/telemetry.ts": 1,
     "dist/bounded-fetch.js": 3,
-    "dist/telemetry.js": 1,
-  },
-  /** Files that call fetch directly: each call must pass redirect: "error". */
-  directFetchCalls: {
-    "src/telemetry.ts": 2,
-    "dist/telemetry.js": 2,
   },
   /** Files that must pass redirect: "manual" exactly once (the helper). */
   helper: ["src/bounded-fetch.ts"],
   helperDist: ["dist/bounded-fetch.js"],
+  /** The module that defines the transport rule the helper calls. */
+  transport: ["src/transport.ts"],
+  transportDist: ["dist/transport.js"],
 };
 
 const SCAN = [
@@ -253,11 +253,13 @@ function scan(root, allowed, { requireDist = false } = {}) {
 
       // 1b. direct CALLS of fetch, counted on their own: a file allowed to pass `fetch` as a value may not call it.
       const calls = count(code, /(?<![.\w$])fetch\s*(?:\(|\.\s*(?:call|apply|bind)\b)/g);
-      const callBudget = allowed.directFetchCalls[rel] ?? 0;
-      if (calls.length > callBudget) {
-        for (const hit of calls) {
-          findings.push(`${rel}:${lineOf(code, hit.index)}: direct call of fetch [${calls.length} found, ${callBudget} allowed]; use fetchBuffered`);
-        }
+      for (const hit of calls) {
+        findings.push(`${rel}:${lineOf(code, hit.index)}: direct call of fetch (never allowed, ${calls.length} found); use fetchBuffered`);
+      }
+
+      // 7. the insecure-HTTP opt-in is passed on from config, never written as a literal.
+      for (const hit of count(code, /\ballowInsecureHttp(?:Endpoint)?["'`]?\s*\]?\s*[:=]\s*(?:true\b|!0\b|!\s*false\b)/g)) {
+        findings.push(`${rel}:${lineOf(code, hit.index)}: the insecure-HTTP opt-in is set by a literal; it may only be passed on from the plugin config`);
       }
 
       // 2. the global object, in any form: member access, destructuring, or an alias.
@@ -289,13 +291,6 @@ function scan(root, allowed, { requireDist = false } = {}) {
         }
       });
 
-      // 5. redirects.
-      const direct = allowed.directFetchCalls[rel] ?? 0;
-      if (direct > 0) {
-        const errors = count(text, /redirect:\s*["'`]error["'`]/g).length;
-        if (errors < direct) findings.push(`${rel}: ${direct} direct fetch() call(s) allowed but only ${errors} pass redirect: "error"`);
-      }
-
       // 6. other ways to the network.
       const moduleUse = new RegExp(
         `(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*|\\brequire\\s*\\(\\s*|\\bimport\\s+)["'\`](?:${NETWORK_MODULES})["'\`]`,
@@ -326,6 +321,18 @@ function scan(root, allowed, { requireDist = false } = {}) {
     if (count(text, /redirect:\s*["'`]manual["'`]/g).length !== 1) {
       findings.push(`${rel}: must pass redirect: "manual" exactly once, so no request follows a redirect`);
     }
+    // 7. The helper applies the transport rule before it builds a request.
+    const code = strip(readFileSync(path, "utf8"), { strings: true });
+    const asserts = count(code, /(?<![.\w$])assertTransportAllowed\s*\(/g);
+    const firstRequest = code.search(/(?<![.\w$])fetchImpl\s*\(/);
+    if (asserts.length !== 1) {
+      findings.push(`${rel}: must call assertTransportAllowed( exactly once [${asserts.length} found], so every request passes the transport rule`);
+    } else if (firstRequest !== -1 && asserts[0].index > firstRequest) {
+      findings.push(`${rel}: assertTransportAllowed( is called after the request; the transport rule must run before a request is built`);
+    }
+  }
+  for (const rel of [...(allowed.transport ?? []), ...(distPresent ? (allowed.transportDist ?? []) : [])]) {
+    if (!existsSync(join(root, rel))) findings.push(`${rel}: missing; it defines the transport rule the helper calls`);
   }
 
   // A stale allowance is a failure too (dist allowances only when dist was scanned).
@@ -348,13 +355,15 @@ function selfTest() {
     if (!ok) failures += 1;
     console.log(`  ${ok ? "ok  " : "FAIL"} ${name}`);
   };
-  const HELPER = 'export async function fetchBuffered(fetchImpl, url, init) {\n  return fetchImpl(url, { ...init, redirect: "manual" });\n}\n';
-  const base = { fetchRef: {}, bodyRead: {}, directFetchCalls: {}, helper: ["src/bounded-fetch.ts"], helperDist: ["dist/bounded-fetch.js"] };
+  const HELPER = 'export async function fetchBuffered(fetchImpl, url, init, options) {\n  assertTransportAllowed(url, { allowInsecureHttp: options.allowInsecureHttp });\n  return fetchImpl(url, { ...init, redirect: "manual" });\n}\n';
+  const TRANSPORT = "export function assertTransportAllowed(url, opts) {}\n";
+  const base = { fetchRef: {}, bodyRead: {}, helper: ["src/bounded-fetch.ts"], helperDist: ["dist/bounded-fetch.js"], transport: ["src/transport.ts"], transportDist: ["dist/transport.js"] };
   const tree = (files) => {
     const root = mkdtempSync(join(dir, "case-"));
     mkdirSync(join(root, "src"), { recursive: true });
     mkdirSync(join(root, "bin"), { recursive: true });
     writeFileSync(join(root, "src", "bounded-fetch.ts"), HELPER);
+    writeFileSync(join(root, "src", "transport.ts"), TRANSPORT);
     for (const [name, body] of Object.entries(files)) {
       mkdirSync(dirname(join(root, name)), { recursive: true });
       writeFileSync(join(root, name), body);
@@ -415,11 +424,24 @@ function selfTest() {
     expect("clearTimeout in a catch block is caught", n({ "src/a.ts": "try {\n  await f();\n} catch {\n  clearTimeout(t);\n}\n" }) === 1);
 
     // 5. redirects
-    const direct = { ...base, fetchRef: { "src/t.ts": 1 }, directFetchCalls: { "src/t.ts": 1 } };
-    expect("an allowed direct fetch with redirect: error passes", n({ "src/t.ts": 'await fetch(u, { redirect: "error" });\n' }, direct) === 0);
-    expect("an allowed direct fetch without redirect: error fails", n({ "src/t.ts": "await fetch(u, { method: 'GET' });\n" }, direct) === 1);
-    expect("a helper that does not pass redirect: manual fails", n({ "src/bounded-fetch.ts": "export const fetchBuffered = (f, u, i) => f(u, i);\n" }) === 1);
-    expect("redirect: manual only in a comment does not count", n({ "src/bounded-fetch.ts": '// redirect: "manual"\nexport const fetchBuffered = (f, u, i) => f(u, i);\n' }) === 1);
+    expect("there is no allowance for a direct call: fetch(u, { redirect: 'error' }) fails even with a reference allowance", n({ "src/t.ts": 'await fetch(u, { redirect: "error" });\n' }, { ...base, fetchRef: { "src/t.ts": 1 } }) === 1);
+    expect("a helper that does not pass redirect: manual fails", n({ "src/bounded-fetch.ts": "export const fetchBuffered = (f, u, i) => { assertTransportAllowed(u); return f(u, i); };\n" }) === 1);
+    expect("redirect: manual only in a comment does not count", n({ "src/bounded-fetch.ts": '// redirect: "manual"\nexport const fetchBuffered = (f, u, i) => { assertTransportAllowed(u); return f(u, i); };\n' }) === 1);
+
+    // 7. transport
+    const helperWith = (body) => ({ "src/bounded-fetch.ts": `export async function fetchBuffered(fetchImpl, url, init, options) {\n${body}}\n` });
+    expect("a helper that never applies the transport rule fails", n(helperWith('  return fetchImpl(url, { ...init, redirect: "manual" });\n')) === 1);
+    expect("the transport rule only in a comment does not count", n(helperWith('  // assertTransportAllowed(url);\n  return fetchImpl(url, { ...init, redirect: "manual" });\n')) === 1);
+    expect("the transport rule applied AFTER the request fails", n(helperWith('  const r = await fetchImpl(url, { ...init, redirect: "manual" });\n  assertTransportAllowed(url);\n  return r;\n')) === 1);
+    expect("the transport rule applied twice fails (one call site, one rule)", n(helperWith('  assertTransportAllowed(url);\n  assertTransportAllowed(url);\n  return fetchImpl(url, { ...init, redirect: "manual" });\n')) === 1);
+    expect("a missing transport module fails", scan((() => { const root = tree({}); rmSync(join(root, "src", "transport.ts")); return root; })(), base).findings.length === 1);
+    expect("a dist tree without dist/transport.js fails", n({ "dist/bounded-fetch.js": HELPER }) === 1);
+    expect("a complete dist tree passes", n({ "dist/bounded-fetch.js": HELPER, "dist/transport.js": TRANSPORT }) === 0);
+    expect("allowInsecureHttp: true as a literal is caught", n({ "src/a.ts": "fetchBuffered(f, u, i, { timeoutMs: 1, allowInsecureHttp: true });\n" }) === 1);
+    expect("allowInsecureHttpEndpoint: true as a literal is caught", n({ "src/a.ts": "const c = { allowInsecureHttpEndpoint: true };\n" }) === 1);
+    expect("allowInsecureHttp = true and the minified !0 are caught", n({ "src/a.ts": "o.allowInsecureHttp = true;\n", "bin/b.mjs": "x({allowInsecureHttp:!0});\n" }) === 2);
+    expect("the opt-in passed on from config passes", n({ "src/a.ts": "fetchBuffered(f, u, i, { allowInsecureHttp: config.allowInsecureHttpEndpoint === true });\nconst c = { allowInsecureHttpEndpoint: safe.x === true };\ninterface O { allowInsecureHttp?: boolean }\n" }) === 0);
+    expect("the opt-in named in a message string is not a literal opt-in", n({ "src/a.ts": 'const m = "set allowInsecureHttpEndpoint: true in the plugin config";\n' }) === 0);
 
     // 6. other ways to the network
     expect('import ... from "node:https" is caught', n({ "src/a.ts": 'import { request } from "node:https";\n' }) === 1);
@@ -440,8 +462,8 @@ function selfTest() {
     // bin/ and dist/ are scanned
     expect("a direct fetch in bin/*.mjs is caught", n({ "bin/tool.mjs": "const r = await fetch(u);\n" }) >= 1);
     expect("a body read in bin/*.mjs is caught", n({ "bin/tool.mjs": "const b = await r.json();\n" }) === 1);
-    expect("a direct fetch in dist/*.js is caught", n({ "dist/x.js": "await fetch(u);\n", "dist/bounded-fetch.js": HELPER }) >= 1);
-    expect("a dist helper that lost redirect: manual is caught", n({ "dist/bounded-fetch.js": "export const fetchBuffered = (f, u, i) => f(u, i);\n" }) === 1);
+    expect("a direct fetch in dist/*.js is caught", n({ "dist/x.js": "await fetch(u);\n", "dist/bounded-fetch.js": HELPER, "dist/transport.js": TRANSPORT }) >= 1);
+    expect("a dist helper that lost redirect: manual is caught", n({ "dist/bounded-fetch.js": "export const fetchBuffered = (f, u, i) => { assertTransportAllowed(u); return f(u, i); };\n", "dist/transport.js": TRANSPORT }) === 1);
     expect("--require-dist turns a missing dist/ into a setup error", run({ "src/a.ts": "export {};\n" }, base, { requireDist: true }).setupError !== undefined);
     expect("without --require-dist a missing dist/ is not an error", n({ "src/a.ts": "export {};\n" }) === 0);
 
@@ -469,13 +491,15 @@ if (result.findings.length > 0) {
   for (const finding of result.findings) console.error(`  ${finding}`);
   console.error(
     "\nEvery request must go through fetchBuffered (src/bounded-fetch.ts), which keeps the deadline armed\n" +
-      "until the response body has been read and never follows a redirect. See the header of this script.",
+      "until the response body has been read, never follows a redirect, and applies the transport rule first.\n" +
+      "See the header of this script.",
   );
   process.exit(1);
 }
 console.log(
   `check-request-discipline: PASS — ${result.fileCount} files in src/, bin/${result.distPresent ? " and dist/" : " (dist/ not built, not scanned)"}; ` +
     "no request, body read or network module outside the bounded helper beyond the listed allowances, " +
-    "every clearTimeout() sits in a finally block, and no request follows a redirect.",
+    "every clearTimeout() sits in a finally block, no request follows a redirect, " +
+    "and the helper applies the transport rule before every request.",
 );
 process.exit(0);

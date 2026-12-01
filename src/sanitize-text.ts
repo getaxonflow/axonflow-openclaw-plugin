@@ -39,3 +39,14 @@ const CONTROL_CHARACTERS = /[\u0000-\u0008\u000E-\u001F\u007F\u0080-\u009F]/g;
 export function stripControlCharacters(value: string): string {
   return value.replace(CONTROL_CHARACTERS, "");
 }
+
+/**
+ * Server-supplied text, made safe to show to a person or hand to the model:
+ * control characters removed, runs of whitespace collapsed to one space, and
+ * cut at `maxLength` characters.
+ */
+export function textForDisplay(value: unknown, maxLength: number): string {
+  if (typeof value !== "string") return "";
+  const collapsed = stripControlCharacters(value).replace(/\s+/g, " ").trim();
+  return collapsed.length > maxLength ? `${collapsed.slice(0, maxLength)}…` : collapsed;
+}

@@ -618,8 +618,10 @@ describe("plugin runtime-state record", () => {
 
 describe("resolveRegisteredEndpoint", () => {
   it("prefers a registered endpoint and ignores blank / non-string values", () => {
-    expect(resolveRegisteredEndpoint("https://eu.example", "fallback")).toBe("https://eu.example");
-    expect(resolveRegisteredEndpoint("  https://eu.example  ", "fallback")).toBe("https://eu.example");
+    expect(resolveRegisteredEndpoint("https://eu.getaxonflow.com", "fallback")).toBe("https://eu.getaxonflow.com");
+    expect(resolveRegisteredEndpoint("  https://eu.getaxonflow.com  ", "fallback")).toBe("https://eu.getaxonflow.com");
+    // A host outside getaxonflow.com is not adopted (tests/endpoint-adoption.test.ts).
+    expect(resolveRegisteredEndpoint("https://eu.example", "fallback")).toBe("fallback");
     expect(resolveRegisteredEndpoint("", "fallback")).toBe("fallback");
     expect(resolveRegisteredEndpoint("   ", "fallback")).toBe("fallback");
     expect(resolveRegisteredEndpoint(undefined, "fallback")).toBe("fallback");

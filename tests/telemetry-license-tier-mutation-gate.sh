@@ -93,7 +93,7 @@ expect_mutant() {
 
   if [ "$want" = "killed" ]; then
     if [ "$rc" -ne 0 ]; then
-      pass "[$label] mutant killed ($(printf '%s' "$out" | grep -cE '^\s+✕') test(s) went red)"
+      pass "[$label] mutant killed ($(printf '%s\n' "$out" | grep -E '^\s+● .+ › ' | sort -u | wc -l | tr -d ' ') test(s) went red)"
     else
       fail "[$label] MUTANT SURVIVED — the suite does not actually protect this property"
     fi
@@ -163,9 +163,13 @@ expect_mutant killed "client-side normalization introduced" \
 # M7 — a second /health request, which would make this a new data collection
 # rather than a new field on an existing probe.
 expect_mutant killed "second /health request introduced" \
-  '    const resp = await fetch(`${endpoint}/health`, {' \
-  '    await fetch(`${endpoint}/health`, { method: "GET" });
-    const resp = await fetch(`${endpoint}/health`, {'
+  '    const resp = await fetchBuffered(
+      fetch,
+      `${endpoint}/health`,' \
+  '    await fetch(`${endpoint}/health`, { method: "GET", redirect: "manual" });
+    const resp = await fetchBuffered(
+      fetch,
+      `${endpoint}/health`,'
 
 # C1 — control. Equivalent rewrite of the emptiness test at the exact site the
 # other mutants attack. Identical behaviour for every string, so the suite must
@@ -211,17 +215,57 @@ expect_mutant killed "platform mode written over the local classification" \
   '    deployment_mode: deploymentMode,' \
   '    deployment_mode: platformInfo.platformDeploymentMode ?? deploymentMode,'
 
-# Redirect following restored, one leg at a time. fetch follows by DEFAULT, so
-# removing the option is the real-world regression rather than an exotic one.
-expect_mutant killed "redirect following restored on the /health probe" \
-  '      // which is the same fail-open path as any other probe failure.
-      redirect: "error",' \
-  '      redirect: "follow",'
+# The request helper bypassed, one leg at a time. A direct `fetch` follows
+# redirects by DEFAULT, has no body size limit and skips the transport rule,
+# so going around the helper is the real-world regression.
+expect_mutant killed "request helper bypassed on the /health probe" \
+  '    const resp = await fetchBuffered(
+      fetch,
+      `${endpoint}/health`,
+      { method: "GET" },
+      {
+        timeoutMs: PLATFORM_PROBE_TIMEOUT_MS,
+        maxBodyBytes: PLATFORM_PROBE_MAX_BODY_BYTES,
+        allowInsecureHttp,
+      },
+    );' \
+  '    void allowInsecureHttp;
+    const direct = await fetch(`${endpoint}/health`, { method: "GET" });
+    const directBody: unknown = await direct.json();
+    const resp = { ok: direct.ok, parsedJson: (): unknown => directBody };'
 
-expect_mutant killed "redirect following restored on the checkpoint POST" \
-  '      // week (sdk-rust#89). "error" throws instead, and the stamp stays put.
-      redirect: "error",' \
-  '      redirect: "follow",'
+expect_mutant killed "request helper bypassed on the checkpoint POST" \
+  '    const resp = await fetchBuffered(
+      fetch,
+      config.checkpointUrl,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      { timeoutMs: TELEMETRY_TIMEOUT_MS, maxBodyBytes: HEARTBEAT_MAX_BODY_BYTES },
+    );' \
+  '    const resp = await fetch(config.checkpointUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });'
+
+# The /health body size limit raised out of reach: the probe would buffer
+# whatever the endpoint streams inside the deadline.
+expect_mutant killed "/health body size limit removed" \
+  '        maxBodyBytes: PLATFORM_PROBE_MAX_BODY_BYTES,
+' \
+  ''
+
+# The opt-in forced on for the probe: plain http:// to a remote host would be
+# probed without the operator having asked for it.
+expect_mutant killed "insecure-http opt-in forced on for the /health probe" \
+  '        allowInsecureHttp,
+      },' \
+  '        allowInsecureHttp: true,
+      },'
+
 
 echo ""
 echo "--- Source integrity ---"

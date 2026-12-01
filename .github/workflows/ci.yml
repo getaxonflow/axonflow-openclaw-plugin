@@ -61,3 +61,9 @@ jobs:
       # the file hashes identical to how it started.
       - name: "license_tier mutation gate (the suite must be able to fail, #3619)"
         run: bash tests/telemetry-license-tier-mutation-gate.sh
+
+      # The same for the transport rule (https, or http to this machine only):
+      # each planted defect in the rule, its one call site, the config key,
+      # the hooks and the startup lines must turn tests/transport.test.ts red.
+      - name: "transport rule mutation gate (the suite must be able to fail)"
+        run: bash tests/transport-mutation-gate.sh

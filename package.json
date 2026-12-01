@@ -37,7 +37,8 @@
     "check:request-discipline": "node scripts/check-request-discipline.mjs --self-test && node scripts/check-request-discipline.mjs",
     "check:request-discipline:dist": "node scripts/check-request-discipline.mjs --require-dist",
     "test:cli-redirects": "npm run build && node tests/e2e/cli-redirect-two-server.mjs",
-    "scan": "npm run build && npm run check:publish-bait && npm run check:request-discipline && npm run check:request-discipline:dist && node tests/e2e/cli-redirect-two-server.mjs && node scripts/scan-tarball.mjs --no-build",
+    "test:recover-output": "npm run build && node tests/e2e/recover-cli-output.mjs",
+    "scan": "npm run build && npm run check:publish-bait && npm run check:request-discipline && npm run check:request-discipline:dist && node tests/e2e/cli-redirect-two-server.mjs && node tests/e2e/recover-cli-output.mjs && node scripts/scan-tarball.mjs --no-build",
     "prepublishOnly": "npm run build"
   },
   "keywords": [

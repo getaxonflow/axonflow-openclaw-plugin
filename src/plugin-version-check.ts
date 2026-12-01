@@ -17,6 +17,7 @@
  */
 
 import type { AxonFlowClient } from "./axonflow-client.js";
+import { textForDisplay } from "./sanitize-text.js";
 
 export const PLUGIN_ID = "openclaw";
 
@@ -77,8 +78,10 @@ export async function runPluginVersionCheck(
   }
   if (!compat) return;
 
-  const min = compat.minPluginVersion[PLUGIN_ID];
-  const recommended = compat.recommendedPluginVersion[PLUGIN_ID];
+  // Version strings from the platform's answer are shown in a log line:
+  // control characters removed, length limited.
+  const min = textForDisplay(compat.minPluginVersion[PLUGIN_ID], 40);
+  const recommended = textForDisplay(compat.recommendedPluginVersion[PLUGIN_ID], 40);
 
   if (min && compareVersions(pluginVersion, min) < 0) {
     const msg =
