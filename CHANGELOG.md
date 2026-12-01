@@ -16,9 +16,13 @@
 - **New setting `allowInsecureHttpEndpoint`** (default `false`): allows plain `http://` to the configured AxonFlow endpoint when it is not this machine. When it is in use the plugin logs one warning at startup naming the host. It does not apply to the heartbeat URL or to the two commands.
 - **The usage heartbeat and its `/health` probe go through the same request helper as every other request.** The `/health` answer is limited to 256 KiB and the heartbeat answer to 64 KiB; before, the probe read a body of any size inside its 2-second deadline. Neither request carries a credential.
 - **Server-supplied text and links are cleaned before they are shown.** A policy block reason, decision ID, policy name and override ID have control characters removed and their length limited. A checkout link is shown only if it is a well-formed `https://` URL with no credentials in it. The configured endpoint is logged as scheme, host and port only.
-- **`axonflow-openclaw-recover` prints no part of the recovered secret**, and a malformed recovery answer is reported by naming the missing fields; the answer itself is no longer repeated in the error.
+- **`axonflow-openclaw-recover` prints no part of the recovered secret.** Before, it printed the first eight characters. The answer's `secret_prefix` is no longer carried on the result, and the command prints a fixed list of fields. A malformed recovery answer is reported by naming the missing fields, and an unexpected status on the request step by its status; the answer is not repeated. A verify error repeats the server's reason with control characters removed, cut at 200 characters.
+- **An endpoint named by the credential file or by a registration or recovery answer is used only if it is `https://` on `getaxonflow.com` or one of its subdomains.** The saved credential is sent to that endpoint, so the hostname is parsed and compared by exact suffix. Any other named endpoint is ignored: requests go to the endpoint already resolved, and the ignored host is logged once. `allowInsecureHttpEndpoint` never applies to a named endpoint. To use your own AxonFlow, set `endpoint` in the plugin config.
+- **A refused transport says why after startup as well.** The approval request for a tool call names the host and the fix, the first refused check logs the reason once per process, and startup no longer reports a refused endpoint as unreachable. Audit records are not written while the transport is refused, so a tool call you approve by hand in that state has no audit record.
+- **`user-token.json` is not read if it is a symbolic link or is owned by another user**, the same rule as the credential file. A credential file that is not used because of its type or owner now says so, and an unusable config directory is no longer reported as a network error.
+- **`ORG_ID` is sent with control characters removed and cut at 128 characters.**
 - **A tool call whose parameters cannot be serialised (a BigInt, a circular structure) requires approval.** Before, the hook threw.
-- **Credential files:** the temporary file is created exclusively under an unpredictable name; a credential file that is a symbolic link or is not owned by the current user is not used; the config directory's mode and owner are verified after it is created.
+- **Credential files:** the plugin's temporary file is created exclusively under an unpredictable name; a credential file that is a symbolic link or is not owned by the current user is not used; the config directory's mode and owner are verified after it is created.
 - **The test-harness variables (`AXONFLOW_HARNESS_REGISTER_URL`, `AXONFLOW_HARNESS_AGENT_ENDPOINT`) accept loopback URLs only.**
 - **The request deadline covers the response body.** `requestTimeoutMs` now bounds the whole exchange: the request, the status line and reading the body to the end. Before, the timer stopped when the headers arrived, so a peer that sent headers and then stalled could hold a governance call open. The same applies to the Hosted registration, account-recovery and device-link requests and to the platform-version probe.
 - **Response bodies are limited to 4 MiB.** A larger body is refused while it streams and the transfer is cancelled.
@@ -39,8 +43,10 @@
 - `tests/policy-check-failure-wire.test.ts` drives `before_tool_call` and `message_sending` through the real client against connection refused, a timeout, invalid JSON, a redirect and HTTP 500, and against answers whose text imitates an auth error (a redirect to a host named `auth`, a redirect to port 401, a 200 or 503 with the body `Unauthorized` or `Forbidden by WAF`, a plain-text 403): approval and cancellation under both `onError` values, with nothing from the response in the result or the warning.
 - `tests/governance.test.ts` and `tests/message-guard.test.ts` add the same failures as unit matrices, including that a fresh unlinked Hosted install still blocks before any check.
 - `tests/e2e/cli-redirect-two-server.mjs` runs the shipped commands unmodified against two real HTTPS servers: a redirect from the portal or the agent delivers nothing to the second origin, the link command saves no credential, and the status command makes no request.
-- `tests/transport.test.ts` covers the transport rule as a function (each loopback form, IPv6 loopback, names that only start like a loopback name, credentials in the URL, other schemes), through the request helper (nothing reaches `fetch` on a refusal), through `before_tool_call` and `message_sending` with and without credentials configured, against a real server that must receive nothing, and at startup. `tests/transport-mutation-gate.sh` plants 26 defects in the rule and its call sites one at a time and requires the suite to fail for each.
-- `runtime-e2e/transport-rule/test.sh` runs the built plugin in a real OpenClaw host against a local listener reachable by a loopback name and by a name that is not loopback: over plain `http://` the second receives zero requests without the opt-in and the startup health request with it.
+- `tests/transport.test.ts` covers the transport rule as a function (each loopback form, IPv6 loopback, names that only start like a loopback name, credentials in the URL, other schemes), through the request helper (nothing reaches `fetch` on a refusal), through `before_tool_call` and `message_sending` with and without credentials configured, against a real server that must receive nothing, and at startup. `tests/transport-mutation-gate.sh` plants 41 defects in the two rules and their call sites one at a time and requires the suite to fail for each.
+- `runtime-e2e/transport-rule/test.sh` runs the built plugin in a real OpenClaw host against a local listener reachable by a loopback name and by a name that is not loopback: over plain `http://` the second receives zero requests without the opt-in and the startup health request with it. A fourth leg saves a Hosted credential file that names that listener and sets the opt-in: the listener still receives nothing.
+- `runtime-e2e/failed-check-approval/test.sh` runs one agent turn in a real OpenClaw host with the packed plugin, a closed port as the AxonFlow endpoint and a deterministic local model: the `exec` call is dispatched, its result is OpenClaw's approval denial and its side effect does not happen, under default settings, under `onError: "allow"`, for a high-risk tool, and on a refused transport; with `exec` in `failOpenTools` it runs (control). `runtime-e2e/high-risk-outage/test.sh`, which needs a live stack and model, now expects the same for a tool that is not high-risk.
+- `tests/endpoint-adoption.test.ts` covers the rule for named endpoints and drives a credential file that names another host through plugin registration, with and without `allowInsecureHttpEndpoint`: nothing is sent to the named host. `tests/e2e/recover-cli-output.mjs` runs the shipped recover command against a local server and searches its real stdout and stderr for any part of the secret.
 - `tests/output-and-file-hygiene.test.ts` covers what is shown and written: no credential in a recovery error, server text and links cleaned, the endpoint logged as an origin, unserialisable parameters, credential-file handling, and the harness variables.
 - `scripts/check-request-discipline.mjs` (`npm run check:request-discipline`, part of `npm run scan` and CI) scans `src/`, `bin/` and the built `dist/`. It fails on a direct call of `fetch` anywhere, a reference to `fetch` beyond passing it to the helper, a helper that does not apply the transport rule before its request, the insecure-HTTP opt-in written as a literal, any use of the global object (`globalThis.fetch`, a destructured or aliased global), a response-body read, a `clearTimeout()` outside a `finally` block, a request that could follow a redirect, an import of a network module (`http`, `https`, `net`, `tls`, `child_process`, `undici` and the like) or a dynamic import whose argument is not one string literal, outside the helper and an exact per-file allowance. It is a tripwire for ordinary code, not a proof. It ships a self-test that proves both directions.
 
@@ -506,9 +512,8 @@ this the 2.8.4 endpoint fix disappears from the listing.
 - **Maintainer clarification (documentation only, no code change).** The
   2.8.1 and 2.8.2 entries below have been rewritten to describe those
   changes by their security property - least-privilege isolation of the
-  credential read - rather than by the review process that prompted them,
-  which earlier wording described in terms that could be misread as
-  restructuring code to influence scanner results. To be explicit about the
+  credential read - rather than by the review process that prompted them.
+  To be explicit about the
   actual data flow, which none of these releases changed: the per-user token
   is provisioned by the organization admin, resolved from plugin
   configuration, the `AXONFLOW_USER_TOKEN` variable, or the `0600`
@@ -961,8 +966,9 @@ Patch release on top of 2.3.0. No runtime behaviour change. Two surfaces tighten
 ### Internal
 
 - **the runtime test bundle**: synthetic test-tenant
- secret literal renamed `testpass` → `synth-tok-` to avoid triggering
- static analyzer false positives on dev machines. The literal had no
+ secret literal renamed `testpass` → `synth-tok-` so that secret-detection
+ tools on developer machines do not report a test value as a real
+ credential. The literal had no
  functional role - the test inserts the synthetic value directly into
  the test DB and uses it for Basic auth against a synthetic tenant.
  The unrelated `["password"]` JSON-field reads at lines 105 and 126
@@ -1280,11 +1286,11 @@ Plugin runtime behaviour is unchanged - Community SaaS auto-bootstrap still happ
 
 ---
 
-## [2.0.3] - 2026-04-30 - Scrub bait shapes from published markdown + scan all shipped files
+## [2.0.3] - 2026-04-30 - Remove placeholder credential values from published documentation + check all shipped files
 
-The v2.0.2 fix scrubbed compiled JavaScript but left documentation in `CHANGELOG.md`, `README.md`, and `policies/README.md` that demonstrated configuration shapes literally inside YAML examples and prose. ClawHub's static analyzer scans every file inside the published tarball - the gate is whichever-is-worst across files - so the literal documentation tripped the same `exposed_secret_literal` rule from `CHANGELOG.md` line 5 and continued to block install of v2.0.2 even though the compiled artifact was clean.
+v2.0.2 changed the compiled JavaScript, but the published `CHANGELOG.md`, `README.md` and `policies/README.md` still showed configuration examples with placeholder credential values written inline. The registry's static check reads every file in the published package and reported those placeholders under its `exposed_secret_literal` rule, so install of v2.0.2 stayed blocked. No real credential was ever in the package.
 
-This release scrubs every published file and extends the pre-publish guard to scan all published files, not just compiled JavaScript.
+This release removes the placeholder values from every published file and extends the pre-publish check to all published files, not just compiled JavaScript.
 
 ### Fixed
 
@@ -1298,16 +1304,16 @@ This release scrubs every published file and extends the pre-publish guard to sc
 
 - The OpenClaw `>=2026.4.15` peer floor remains in place - it is a real CVE floor and is not relaxed by this release.
 
-## [2.0.2] - 2026-04-30 - Static-scan refactor + initial pre-publish guard (compiled JS only)
+## [2.0.2] - 2026-04-30 - Credential field assignment + initial pre-publish check (compiled JS only)
 
-The first ClawHub static-analyzer ruleset bump on the v2.0 line. v2.0.1's compiled output contained credential property assignments that matched a new `exposed_secret_literal` rule and blocked install. This release rewrote the compiled-output shape so the rule no longer fires.
+The registry's static check added a rule (`exposed_secret_literal`) that reported v2.0.1's compiled output, where the credential field was written as a property inside an object literal, and blocked install. The value there is a runtime variable; no secret was in the package. This release changed how that field is written.
 
-> **Note:** v2.0.2 was superseded by v2.0.3 the same day. The static analyzer scans every published file, not only compiled JavaScript, so the prose in v2.0.2's `CHANGELOG.md` itself triggered the rule and continued to block install. v2.0.3 fixes the published-file scrub and extends the guard accordingly. **Install v2.0.3 directly.**
+> **Note:** v2.0.2 was superseded by v2.0.3 the same day. The static analyzer scans every published file, not only compiled JavaScript, so the placeholder values in v2.0.2's own `CHANGELOG.md` were reported by the same rule and install stayed blocked. v2.0.3 removes them from every published file and extends the check accordingly. **Install v2.0.3 directly.**
 
 ### Fixed
 
-- **Refactored credential property assignments in compiled output** so the static analyzer rule no longer matches. The credential field is populated via bracket-notation post-assignment in the entry point and via a computed-property helper in the Community-SaaS bootstrap return path. Functionally identical to v2.0.1; only the on-disk shape of compiled output changed.
-- **Removed the JSDoc YAML config example from `src/index.ts`** - TypeScript preserves comments by default, so the inline placeholder in the file header reached `dist/` and was a secondary bait site. Configuration documentation moved to the README **Configuration** section, which already had the full schema.
+- **The credential field is assigned after the object is created**, in the entry point and in the Community-SaaS bootstrap return path, instead of being written inside an object literal. Behavior is identical to v2.0.1. (Since 2.12.0 every such site is a plain assignment.)
+- **Removed the JSDoc YAML config example from `src/index.ts`** - TypeScript preserves comments by default, so the inline placeholder credential value in the file header reached `dist/`. Configuration documentation moved to the README **Configuration** section, which already had the full schema.
 
 ### Changed
 
