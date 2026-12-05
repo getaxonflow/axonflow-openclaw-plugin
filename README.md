@@ -22,7 +22,7 @@
 
 **AxonFlow Agent Guardrails** is AxonFlow's hosted MCP connector at `https://mcp.getaxonflow.com/mcp`. Add it to your assistant and sign in with your email address. You do not need an AxonFlow deployment, policies or agents first; your first connection creates a Hosted organization with a monthly trial, and no card is needed.
 
-**[Add to Claude](https://claude.ai/directory/connectors/axonflow)** · **[Add to Cursor](https://cursor.com/install-mcp?name=axonflow&config=eyJ1cmwiOiJodHRwczovL21jcC5nZXRheG9uZmxvdy5jb20vbWNwIn0%3D)**
+**[Add to Claude](https://claude.ai/directory/axonflow)** · **[Add to Cursor](https://cursor.com/install-mcp?name=axonflow&config=eyJ1cmwiOiJodHRwczovL21jcC5nZXRheG9uZmxvdy5jb20vbWNwIn0%3D)**
 
 It gives your assistant four read-only checks: review an MCP or agent setup for risky tools and secrets written into the configuration, mask personal data and secrets in text, check whether an agent action would be allowed, blocked or need approval (with the rule that decided it), and list the rule sets it checks against.
 
@@ -32,6 +32,8 @@ In OpenClaw, add it as a remote MCP server and sign in:
 openclaw mcp add axonflow --url https://mcp.getaxonflow.com/mcp --transport streamable-http --auth oauth
 openclaw mcp login axonflow
 ```
+
+After you sign in, the browser may land on an error page at `127.0.0.1`. Copy the `code` value from that page's URL and run `openclaw mcp login axonflow --code <code>` within 60 seconds.
 
 Every answer from the connector is **advisory**: it says what AxonFlow's built-in rules would decide. To enforce policy on every OpenClaw tool call as it happens, install this plugin against an AxonFlow deployment, as described below. See the [connector reference](https://docs.getaxonflow.com/docs/mcp/public-connector/).
 
