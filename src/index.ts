@@ -305,7 +305,7 @@ export function registerAxonFlowGovernance(api: {
       },
     }).then((result) => {
       if (result?.source === "link-required") {
-        const msg = "AxonFlow Hosted account required. New and existing Hosted users: visit https://getaxonflow.com/saas-pricing/, sign in or verify your email, then run the installed plugin link script (README: Activate Hosted Starter) and approve its device code in the Portal. AXONFLOW_LEGACY_AUTO_REGISTER=1 no longer creates Hosted tenants. Governed tools and outbound messages stay blocked until the client is linked.";
+        const msg = "AxonFlow Hosted account required. New and existing Hosted users: visit https://getaxonflow.com/saas-pricing/, sign in or verify your email, then run the installed plugin link script (README: Activate Hosted Starter) and approve its device code in the Portal. AXONFLOW_LEGACY_AUTO_REGISTER=1 no longer creates Hosted tenants. Until the client is linked, governance is OFF: tool calls and outbound messages run unchecked (a local catastrophic-command check stays on) and are logged locally.";
         if (api.logger.warn) api.logger.warn(msg);
         else api.logger.error(msg);
         return;
@@ -315,7 +315,7 @@ export function registerAxonFlowGovernance(api: {
         (api.logger.warn ?? api.logger.error)(
           "[AxonFlow] The AxonFlow config directory could not be used, so no Hosted credential was loaded. " +
             "It must be a directory owned by the current user with mode 0700 (set AXONFLOW_CONFIG_DIR to choose another). " +
-            "Governed tools and outbound messages stay blocked until the client is linked.",
+            "Until the client is linked, governance is OFF: tool calls and outbound messages run unchecked (a local catastrophic-command check stays on) and are logged locally.",
         );
         return;
       }
@@ -323,7 +323,7 @@ export function registerAxonFlowGovernance(api: {
         const detail = result.source === "rate-limited"
           ? "rate-limited (will retry)"
           : "failed (network error or non-2xx response)";
-        const msg = `AxonFlow Hosted credential load ${detail}. Visit https://getaxonflow.com/saas-pricing/ and run the installed plugin link script (README: Activate Hosted Starter). Governed tools and outbound messages stay blocked until the client is linked.`;
+        const msg = `AxonFlow Hosted credential load ${detail}. Visit https://getaxonflow.com/saas-pricing/ and run the installed plugin link script (README: Activate Hosted Starter). Until the client is linked, governance is OFF: tool calls and outbound messages run unchecked (a local catastrophic-command check stays on) and are logged locally.`;
         if (api.logger.warn) {
           api.logger.warn(msg);
         } else {
@@ -333,11 +333,12 @@ export function registerAxonFlowGovernance(api: {
       }
       if (result.source === "opted-out") {
         // Operator set AXONFLOW_COMMUNITY_SAAS=0. The plugin loaded but
-        // is not linked to Hosted. Keep the Hosted link gate closed even
-        // under onError=allow until an explicit self-hosted endpoint is set.
+        // is not linked to Hosted: calls run degraded (warned, logged
+        // locally) until an explicit self-hosted endpoint is set or the
+        // client is linked.
         const msg =
           "AxonFlow Community SaaS auto-bootstrap skipped (AXONFLOW_COMMUNITY_SAAS=0). " +
-          "Governed tools and outbound messages stay blocked until the client is linked. " +
+          "Until the client is linked, governance is OFF: tool calls and outbound messages run unchecked (a local catastrophic-command check stays on) and are logged locally. " +
           "Set AXONFLOW_ENDPOINT or pluginConfig.endpoint to a self-hosted AxonFlow " +
           "instance, or unset the opt-out env var and link a verified Hosted account through the website.";
         if (api.logger.warn) {
@@ -404,7 +405,7 @@ export function registerAxonFlowGovernance(api: {
       // contacted, so "unreachable" would be the wrong word for it.
     } else {
       const behavior = clientRef.hostedLinkRequired
-        ? "stay blocked until the client is linked"
+        ? "let calls run unchecked (governance OFF, logged locally) until the client is linked"
         : "require native approval for governed tool calls until it answers" +
           ((config.failOpenTools ?? []).length > 0
             ? ` (except the ${(config.failOpenTools ?? []).length} tool(s) in failOpenTools, which run ungoverned)`

@@ -17,11 +17,40 @@ import {
 import {
   isAxonFlowHostedLimitReached,
   isAxonFlowPaymentRequired,
+  isAxonFlowRequestLimit,
+  requestLimitType,
   carriesOwnAuthNotice,
   isAxonFlowAuthError,
 } from "./governance.js";
 import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice.js";
-import { AxonFlowInsecureTransportError } from "./transport.js";
+import { AxonFlowInsecureTransportError, safeHttpsUrlForDisplay } from "./transport.js";
+import {
+  limitMessage,
+  limitReminder,
+  noteDegraded,
+  paymentMessage,
+  paymentReminder,
+  plausibleDeadline,
+  unlinkedMessage,
+  unlinkedReminder,
+} from "./degraded-mode.js";
+import { readThrottleStamp } from "./upgrade-prompt.js";
+
+/** An outbound message sent unscanned over a request limit: warned once, logged every time. */
+function sendOverLimit(content: string, limitType: string): undefined {
+  // The stamp only words the warning; it never decides anything.
+  const type = limitType || "rate_limited";
+  const deadline = plausibleDeadline(type, readThrottleStamp());
+  noteDegraded({
+    kind: "limit",
+    detail: type,
+    toolName: "message_sending",
+    statement: content,
+    full: limitMessage(type, deadline),
+    short: limitReminder(type, deadline),
+  });
+  return undefined;
+}
 
 /**
  * Create the message_sending hook handler.
@@ -29,9 +58,13 @@ import { AxonFlowInsecureTransportError } from "./transport.js";
  * Evaluates outbound message content against AxonFlow output policies.
  * Can cancel (prevent sending) or redact (modify content) before delivery.
  *
- * When the check itself fails there is no decision, and the message is
- * cancelled:
- * - payment required / Hosted allowance reached: cancel
+ * Not linked, or (Hosted) over a request limit (any 429, or a limit
+ * envelope) or without an active plan (402): the message goes out unscanned, with a warning and a local log (operator ruling
+ * 2026-12-06: degrade, never brick a session).
+ *
+ * When the check itself fails otherwise there is no decision, and the message
+ * is cancelled:
+ * - (self-hosted) payment required: cancel
  * - auth failure (a 401 from the endpoint): `onError` decides, cancel by default
  * - any other failure (unreachable, timeout, 5xx, redirect, malformed
  *   answer): cancel, unless the operator set `failOpenMessages: true`.
@@ -52,9 +85,19 @@ export function createMessageSendingHandler(
 
     recordMessageScanned();
 
+    // Not linked: the message goes out unscanned, with a warning that names
+    // the link command (operator ruling 2026-12-06: degrade, never brick a
+    // session). Nothing is sent to AxonFlow.
     if (clientRef.hostedLinkRequired) {
-      recordMessageCancelled();
-      return { cancel: true };
+      noteDegraded({
+        kind: "unlinked",
+        detail: "no linked Hosted credential",
+        toolName: "message_sending",
+        statement: event.content,
+        full: unlinkedMessage(),
+        short: unlinkedReminder(),
+      });
+      return undefined;
     }
 
     let check;
@@ -65,6 +108,26 @@ export function createMessageSendingHandler(
       );
     } catch (err) {
       recordGovernanceError();
+      // Hosted, over a request limit (any 429): the message goes out
+      // unscanned, warned and logged locally (operator ruling 2026-12-06). A
+      // self-hosted operator's own limit keeps its earlier handling.
+      if (config.mode === "community-saas" && isAxonFlowRequestLimit(err)) {
+        return sendOverLimit(event.content, requestLimitType(err));
+      }
+      // Hosted, no active plan (402): sent unscanned, warned and logged, like
+      // a limit. Self-hosted keeps the cancel.
+      if (config.mode === "community-saas" && isAxonFlowPaymentRequired(err)) {
+        const checkoutUrl = safeHttpsUrlForDisplay((err as { checkoutUrl?: unknown }).checkoutUrl);
+        noteDegraded({
+          kind: "limit",
+          detail: "payment_required",
+          toolName: "message_sending",
+          statement: event.content,
+          full: paymentMessage(checkoutUrl),
+          short: paymentReminder(),
+        });
+        return undefined;
+      }
       if (isAxonFlowPaymentRequired(err) || isAxonFlowHostedLimitReached(err)) {
         recordMessageCancelled();
         return { cancel: true };
@@ -91,6 +154,12 @@ export function createMessageSendingHandler(
       }
       recordMessageCancelled();
       return { cancel: true };
+    }
+
+    // The plugin's own answer for a recognised limit envelope is not a
+    // decision: the message goes out unscanned, warned and logged.
+    if (config.mode === "community-saas" && check.governed_limit === true) {
+      return sendOverLimit(event.content, "");
     }
 
     if (!check.allowed) {

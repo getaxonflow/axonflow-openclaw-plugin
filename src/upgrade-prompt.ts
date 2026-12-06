@@ -213,6 +213,26 @@ export function isThrottleActive(
   return true;
 }
 
+/** The throttle stamp's deadline (epoch ms) and limit type, or null when there
+ * is no readable future stamp. Read-only: used to word the degraded-mode
+ * warning, never to skip a governed check. */
+export function readThrottleStamp(
+  cacheDir: string = axonflowCacheDir(),
+  now: number = Date.now(),
+): { deadlineMs: number; limitType: string } | null {
+  if (!cacheDir) return null;
+  let raw: string;
+  try {
+    raw = fs.readFileSync(path.join(cacheDir, "throttle-until"), "utf8");
+  } catch {
+    return null;
+  }
+  const [epochRaw = "", limitType = ""] = (raw.split(/\r?\n/, 1)[0] ?? "").split(/\s+/);
+  const epochSeconds = parseInt(epochRaw, 10);
+  if (Number.isNaN(epochSeconds) || epochSeconds * 1000 <= now) return null;
+  return { deadlineMs: epochSeconds * 1000, limitType };
+}
+
 /** Stamp the throttle deadline file. Format: `<epoch-seconds> <limit_type>\n`. */
 export function stampThrottle(
   cacheDir: string,

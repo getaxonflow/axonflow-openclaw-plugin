@@ -200,7 +200,7 @@ describe("before_tool_call when the policy check fails", () => {
         throwingClientRef(new Error("The operation was aborted")),
         baseConfig({ onError }),
       );
-      const result = await handler({ toolName: "bash", params: { command: "rm -rf /" } });
+      const result = await handler({ toolName: "bash", params: { command: "git status" } });
       expect(result?.block).toBeUndefined();
       expect(result?.requireApproval?.timeoutBehavior).toBe("deny");
       expect(result?.requireApproval?.description).toContain("policy check unavailable");
@@ -216,7 +216,7 @@ describe("before_tool_call when the policy check fails", () => {
     );
 
     const first = await handler({ toolName: "bash", params: { command: "DROP TABLE users;" } });
-    const second = await handler({ toolName: "bash", params: { command: "rm -rf /" } });
+    const second = await handler({ toolName: "bash", params: { command: "git status" } });
 
     // The operator's opt-in: both calls proceed. No block, no approval gate.
     expect(first).toBeUndefined();
