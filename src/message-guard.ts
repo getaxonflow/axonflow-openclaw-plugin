@@ -24,7 +24,7 @@ import {
 } from "./governance.js";
 import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice.js";
 import { AxonFlowInsecureTransportError } from "./transport.js";
-import { installWasLinked, relinkMessage } from "./linked-install.js";
+import { installWasLinked, relinkMessage } from "./install-linked.js";
 import {
   limitMessage,
   limitReminder,

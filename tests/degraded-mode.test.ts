@@ -670,10 +670,10 @@ describe("protected paths are matched case-insensitively and include the cache d
     "rm -rf $HOME/.CACHE",
     "cp x ~/.CONFIG/AXONFLOW/TRY-REGISTRATION.JSON",
     "echo 0 > throttle-until",
-    "rm linked-install",
+    "rm install-linked",
     "cat ~/.config/axonflow/trusted-env",
     "mv CACHEDIR /tmp/x",
-    "rm CACHEDIR/linked-install",
+    "rm CACHEDIR/install-linked",
     "echo $AXONFLOW_CACHE_DIR",
   ])("asks: %s", (cmd) => {
     const text = cmd.replace("CACHEDIR", (process.env["AXONFLOW_CACHE_DIR"] as string).toUpperCase());

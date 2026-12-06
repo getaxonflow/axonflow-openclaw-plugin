@@ -12,7 +12,7 @@ import type { AxonFlowClient } from "../src/axonflow-client.js";
 import type { AxonFlowPluginConfig } from "../src/config.js";
 import { resetInjectedEnvCacheForTests } from "../src/env-injection.js";
 import { createBeforeToolCallHandler } from "../src/governance.js";
-import { installMarkers, installWasLinked, markLinkedInstall } from "../src/linked-install.js";
+import { installMarkers, installWasLinked, markLinkedInstall } from "../src/install-linked.js";
 import { createMessageSendingHandler } from "../src/message-guard.js";
 
 let tmp: string;
@@ -47,11 +47,11 @@ function client() {
   } as unknown as AxonFlowClient;
 }
 
-describe("linked-install marker", () => {
+describe("install-linked marker", () => {
   it("is written in the config and the cache directory", () => {
     expect(installWasLinked()).toBe(false);
     markLinkedInstall();
-    expect(installMarkers()).toEqual([path.join(tmp, "config", "linked-install"), path.join(tmp, "cache", "linked-install")]);
+    expect(installMarkers()).toEqual([path.join(tmp, "config", "install-linked"), path.join(tmp, "cache", "install-linked")]);
     for (const m of installMarkers()) expect(fs.existsSync(m)).toBe(true);
     expect(installWasLinked()).toBe(true);
   });
@@ -89,7 +89,7 @@ describe("an unlinked Hosted call", () => {
 
 describe("axonflow-openclaw-link --unlink (the person's command)", () => {
   const bin = path.join(__dirname, "..", "bin", "axonflow-openclaw-link.mjs");
-  const dist = path.join(__dirname, "..", "dist", "linked-install.js");
+  const dist = path.join(__dirname, "..", "dist", "install-linked.js");
   (fs.existsSync(dist) ? it : it.skip)("removes the credential and both markers", () => {
     markLinkedInstall();
     fs.writeFileSync(path.join(tmp, "config", "try-registration.json"), "{}", { mode: 0o600 });

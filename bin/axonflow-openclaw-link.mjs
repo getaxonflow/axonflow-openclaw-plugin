@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, writeFileSync, chmodSync, linkSync, unlinkSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { axonflowConfigDir } from '../dist/cache-dir.js';
-import { installMarkers } from '../dist/linked-install.js';
+import { installMarkers } from '../dist/install-linked.js';
 import { fetchBuffered } from '../dist/bounded-fetch.js';
 
 const defaultPortal = 'https://portal.try.getaxonflow.com';
@@ -61,7 +61,7 @@ async function main() {
   if (!configDir) throw new Error('No secure AxonFlow config directory is available');
   const destination = join(configDir, 'try-registration.json');
   // Once this installation ran linked, a missing credential blocks every
-  // call (dist/linked-install.js). Unlinking on purpose is the person's step.
+  // call (dist/install-linked.js). Unlinking on purpose is the person's step.
   if (unlink) {
     if (args.length !== 1) throw new Error('--unlink takes no other option');
     for (const target of [destination, ...installMarkers()]) rmSync(target, { force: true });

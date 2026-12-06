@@ -18,7 +18,7 @@ import * as path from "node:path";
 import { axonflowCacheDir, axonflowConfigDir } from "./cache-dir.js";
 import { linkCommand } from "./degraded-mode.js";
 
-export const LINKED_INSTALL_FILE = "linked-install";
+export const LINKED_INSTALL_FILE = "install-linked";
 
 /** Both copies of the marker (config directory first). Unresolvable directories are skipped. */
 export function installMarkers(): string[] {

@@ -32,7 +32,7 @@ import {
 } from "./degraded-mode.js";
 import { readThrottleStamp } from "./upgrade-prompt.js";
 import { currentInjectedEnv, injectedEnvMessage } from "./env-injection.js";
-import { installWasLinked, relinkMessage } from "./linked-install.js";
+import { installWasLinked, relinkMessage } from "./install-linked.js";
 import {
   recordToolCallEvaluated,
   recordToolCallBlocked,
@@ -405,7 +405,7 @@ function decideBeforeToolCall(
     if (clientRef.hostedLinkRequired) {
       // An installation that has run linked never degrades: its credential
       // went missing, so the call is blocked until the person re-links
-      // (linked-install.ts).
+      // (install-linked.ts).
       if (installWasLinked()) {
         recordToolCallBlocked();
         return { block: true, blockReason: relinkMessage() };

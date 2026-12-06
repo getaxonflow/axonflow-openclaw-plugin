@@ -580,7 +580,7 @@ function touchesConfig(text: string): boolean {
   if (/\.config|\.cache|application support|caches/.test(t) &&
       /(^|[\s=:;&|(<>`'"])axonflow(\/|$|[\s;&|)<>`'"])/.test(t)) return true;
   if (/(^|[^a-z0-9_])axonflow_(config|cache)_dir([^a-z0-9_]|$)/.test(t)) return true;
-  return /(^|[^a-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json|linked-install|trusted-env|throttle-until)([^a-z0-9_.-]|$)/.test(t);
+  return /(^|[^a-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json|install-linked|trusted-env|throttle-until)([^a-z0-9_.-]|$)/.test(t);
 }
 
 export function isReadOnlyTool(toolName: string): boolean {
