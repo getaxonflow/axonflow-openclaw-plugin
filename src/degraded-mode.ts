@@ -47,6 +47,12 @@ const READ_ONLY_TOOLS = new Set(["read", "ls", "find", "grep"]);
 export type DegradedKind = "unlinked" | "limit" | "seatbelt" | "host_management" | "read_only" | "auth_failure";
 
 // --- catastrophic-command seatbelt -----------------------------------------
+//
+// A rule-for-rule port of the `catastrophic-command guard` section of
+// scripts/lib/degraded-mode.sh (axonflow-claude-plugin#136): the same rules
+// and the same reason strings. The bash reads text with sed, grep and awk,
+// line by line, so a POSIX [[:space:]] below never spans a newline unless the
+// bash read the whole string at once.
 
 const SYSTEM_DIRS = new Set([
   "/Users", "/home", "/root", "/Applications", "/System", "/Library", "/opt", "/opt/homebrew",
@@ -57,13 +63,19 @@ const SYSTEM_DIRS = new Set([
 /**
  * True when the (quote-stripped) word names /, the home directory, /Users or
  * /home or a user's home under them, or a system directory. Trailing "/",
- * "/*" and "/." are ignored, so "~/" and "$HOME/*" count as the home directory.
+ * "/*", "/.*" and "/." are ignored, so "~/" and "$HOME/*" count as the home
+ * directory.
  */
 function protectedTarget(word: string, home: string): boolean {
   let t = word;
+  // A path from /, ~ or $HOME that climbs with ".." can name anything above
+  // its start (~/../$USER is the home directory): treat it as protected.
+  if (/^\/[\s\S]*\/\.\.$/.test(t) || /^\/[\s\S]*\/\.\.\//.test(t)) return true;
+  if (t === "~/.." || t.startsWith("~/../") || t === "$HOME/.." || t.startsWith("$HOME/../")) return true;
   for (;;) {
     if (t === "/") break;
     if (t.endsWith("/*")) t = t.slice(0, -2);
+    else if (t.endsWith("/.*")) t = t.slice(0, -3);
     else if (t.endsWith("/.")) t = t.slice(0, -2);
     else if (t.endsWith("/")) t = t.slice(0, -1);
     else break;
@@ -71,43 +83,68 @@ function protectedTarget(word: string, home: string): boolean {
   }
   if (t === "/" || t === "~" || t === "$HOME" || t === "${HOME}") return true;
   if (SYSTEM_DIRS.has(t)) return true;
-  if (home !== "" && home !== "/" && t === home.replace(/\/+$/, "")) return true;
-  if (/^\/(Users|home)\/.*\/.*$/.test(t)) return false;
-  if (/^\/(Users|home)\/.+$/.test(t)) return true;
-  return false;
+  if (home !== "" && home !== "/" && t === (home.endsWith("/") ? home.slice(0, -1) : home)) return true;
+  if (/^\/(Users|home)\/[\s\S]*\/[\s\S]*$/.test(t)) return false;
+  return /^\/(Users|home)\/[\s\S]+$/.test(t);
 }
 
 const WRAPPERS = new Set([
   "sudo", "doas", "command", "nohup", "nice", "time", "exec", "builtin", "env", "xargs",
   "caffeinate", "timeout", "gtimeout",
 ]);
+/** Shell keywords that start a command list: the next word runs too. */
+const KEYWORDS = new Set(["if", "then", "do", "else", "elif", "while", "until", "!"]);
 /** Wrapper options that take a value: the value is skipped too. */
 const WRAPPER_VALUE_OPTS = new Set([
   "sudo:-u", "sudo:-g", "sudo:-h", "sudo:-p", "sudo:-C", "sudo:-U", "sudo:-r", "sudo:-t", "sudo:-D", "sudo:-T",
   "doas:-u", "doas:-C", "env:-u", "env:-C", "env:-S", "env:-P", "timeout:-s", "timeout:-k", "gtimeout:-s",
   "gtimeout:-k", "nice:-n", "xargs:-I", "xargs:-n", "xargs:-P", "xargs:-L", "xargs:-s", "xargs:-E", "xargs:-d",
 ]);
-const FORMATTERS = /^(mkfs|mkfs\..*|newfs|newfs_.*|mke2fs|mkswap|wipefs|fdisk|sfdisk|gdisk|parted)$/;
-const DISK_DEVICE = /^of=\/dev\/(disk|rdisk|sd|hd|nvme|xvd|vd|mmcblk)/;
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish", "eval"]);
+/** Taking ownership of Homebrew's prefix is its documented fix, not damage. */
+const HOMEBREW_OWNERSHIP = new Set(["chown:/usr/local", "chgrp:/usr/local", "chown:/opt/homebrew", "chgrp:/opt/homebrew"]);
+const FORMATTERS = /^(mkfs|mkfs\.[\s\S]*|newfs|newfs_[\s\S]*|mke2fs|mkswap|wipefs|fdisk|sfdisk|gdisk|parted)$/;
+const DISKUTIL_ERASE = new Set(["erasedisk", "erasevolume", "zerodisk", "randomdisk", "secureerase", "partitiondisk", "reformat", "apfs"]);
+const DISK_DEVICE_OF = /^of=\/dev\/(disk|rdisk|sd|hd|nvme|xvd|vd|mmcblk)/;
+const FIND_FILTERS = new Set(["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"]);
+/** A redirection is not an argument: `rm -rf ~>/dev/null` removes ~. */
+const REDIRECTION = /[0-9]*(&>>|&>|>>|>\||>&|<&|<>|>|<)[ \t\r\f\v]*[^ \t\n\r\f\v]*/g;
+
+/** What one top-level check remembers between simple commands. */
+interface ScanState {
+  /** A protected directory a `cd` went to (a bare cd goes home), for a later `rm -rf *`. */
+  cdProtected: string;
+  /** A protected path the previous command printed, for `... | xargs rm -rf`. */
+  pipeProtected: string;
+}
+
+/** The words bash `read -r -a` gives (IFS space, tab, newline). */
+function readWords(s: string): string[] {
+  return s.split(/[ \t\n]+/).filter((w) => w !== "");
+}
 
 /** One simple command (no separators): the reason when it is catastrophic. */
-function catastrophicSegment(depth: number, rawSeg: string, home: string): string | null {
+function catastrophicSegment(depth: number, rawSeg: string, home: string, st: ScanState): string | null {
   // Quotes only group words here (the caller split on every separator), so
-  // dropping them gives the words the program would receive.
-  const seg = rawSeg.replace(/["']/g, "");
-  const words = seg.trim().split(/\s+/).filter((w) => w !== "");
+  // dropping them gives the words the program would receive: "-exec" and
+  // '-ex''ec' both read as -exec.
+  const seg = rawSeg.replace(/["']/g, "").replace(REDIRECTION, " ");
+  // \rm and rm run the same program (the backslash only skips an alias).
+  const words = readWords(seg).map((w) => (w.startsWith("\\") ? w.slice(1) : w));
   const n = words.length;
   let i = 0;
+  // Skip wrappers that run the next word as the command.
   let wrapper = "";
   while (i < n) {
     const w = words[i]!;
     if (WRAPPERS.has(w)) { wrapper = w; i += 1; continue; }
+    if (KEYWORDS.has(w)) { i += 1; continue; }
     if (w.startsWith("-")) {
       if (wrapper === "") break;
       i += WRAPPER_VALUE_OPTS.has(`${wrapper}:${w}`) ? 2 : 1;
       continue;
     }
-    if (/^[A-Za-z_].*=/.test(w)) { i += 1; continue; }
+    if (/^[A-Za-z_][\s\S]*=/.test(w)) { i += 1; continue; }
     if (/^[0-9]/.test(w)) {
       if (wrapper === "timeout" || wrapper === "gtimeout" || wrapper === "nice") { i += 1; continue; }
       break;
@@ -115,9 +152,10 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string): strin
     break;
   }
   if (i >= n) return null;
-  const base = words[i]!.replace(/^.*\//, "");
+  // r\m runs rm: backslashes inside the command word are quoting only.
+  const base = words[i]!.replace(/\\/g, "").replace(/^[\s\S]*\//, "");
 
-  if (["bash", "sh", "zsh", "dash", "ksh", "fish", "eval"].includes(base)) {
+  if (SHELLS.has(base)) {
     if (depth >= 3) return null;
     let rest = "";
     if (base === "eval") {
@@ -125,13 +163,15 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string): strin
     } else {
       for (let j = i + 1; j < n; j++) {
         if (words[j] === "-c" || /^-[a-z]*c$/.test(words[j]!)) {
+          // bash -c -- 'cmd': "--" ends the options, the command follows it.
+          if (words[j + 1] === "--") j += 1;
           rest = words.slice(j + 1).join(" ");
           break;
         }
       }
     }
     if (rest === "") return null;
-    return catastrophicReasonDepth(depth + 1, rest, home);
+    return catastrophicReasonDepth(depth + 1, rest, home, st);
   }
 
   if (base === "rm" || base === "chmod" || base === "chown" || base === "chgrp") {
@@ -147,24 +187,49 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string): strin
       } else if (opts && w.startsWith("-") && w !== "-") {
         if (/[rR]/.test(w.slice(1))) recursive = true;
       } else if (protectedTarget(w, home)) {
-        target = w;
+        if (!HOMEBREW_OWNERSHIP.has(`${base}:${w.endsWith("/") ? w.slice(0, -1) : w}`)) target = w;
+      } else if (st.cdProtected !== "") {
+        // After `cd <protected dir>`, *, . and ./* name that directory.
+        if (w === "*" || w === "." || w === "./" || w === "./*" || w === ".*") target = `${w} (in ${st.cdProtected})`;
       }
     }
-    return recursive && target !== "" ? `a recursive ${base} of ${target}` : null;
+    if (recursive && target !== "") return `a recursive ${base} of ${target}`;
+    // `echo ~ | xargs rm -rf`: the targets arrive on stdin.
+    if (recursive && wrapper === "xargs" && st.pipeProtected !== "") {
+      return `a recursive ${base} of ${st.pipeProtected} (through xargs)`;
+    }
+    return null;
+  }
+
+  if (base === "rsync") {
+    // rsync --delete into a protected directory empties it.
+    let del = false;
+    let last = "";
+    for (let k = i + 1; k < n; k++) {
+      const w = words[k]!;
+      if (w.startsWith("--delete") || w === "--del") del = true;
+      else if (!w.startsWith("-")) last = w;
+    }
+    return del && last !== "" && protectedTarget(last, home) ? `an rsync --delete into ${last}` : null;
   }
 
   if (FORMATTERS.test(base)) return `a disk or filesystem format (${base})`;
 
   if (base === "diskutil") {
-    const sub = words[i + 1] ?? "";
-    const erase = /^(eraseDisk|eraseVolume|zeroDisk|randomDisk|secureErase|partitionDisk|reformat)/.test(sub);
-    const apfs = sub === "apfs" && /^(deleteContainer|deleteVolume|eraseVolume)$/.test(words[i + 2] ?? "");
-    return erase || apfs ? `a disk erase (diskutil ${sub})` : null;
+    // diskutil verbs are case-insensitive (erasedisk works like eraseDisk).
+    const verb = (words[i + 1] ?? "").toLowerCase();
+    const sub = (words[i + 2] ?? "").toLowerCase();
+    if (DISKUTIL_ERASE.has(verb) || verb.startsWith("erasevolume")) {
+      if (verb !== "apfs" || /^(deletecontainer|deletevolume|erasevolume)$/.test(sub)) {
+        return `a disk erase (diskutil ${words[i + 1] ?? ""})`;
+      }
+    }
+    return null;
   }
 
   if (base === "dd") {
     for (let k = i + 1; k < n; k++) {
-      if (DISK_DEVICE.test(words[k]!)) return `a raw write to a disk device (${words[k]})`;
+      if (DISK_DEVICE_OF.test(words[k]!)) return `a raw write to a disk device (${words[k]})`;
     }
     return null;
   }
@@ -172,37 +237,182 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string): strin
   if (base === "find") {
     let rootHit = "";
     let destructive = false;
+    let filtered = false;
     for (let k = i + 1; k < n; k++) {
       const w = words[k]!;
-      if (w === "-delete") destructive = true;
-      else if (["-exec", "-execdir", "-ok", "-okdir"].includes(w)) {
-        const next = (words[k + 1] ?? "").replace(/^.*\//, "");
-        if (next === "rm" || next === "shred") destructive = true;
+      if (FIND_FILTERS.has(w)) {
+        // A name or path filter narrows the find to matching entries (find ~
+        // -name .DS_Store -delete), unless the pattern matches everything.
+        const pat = words[k + 1] ?? "";
+        if (!(pat === "" || pat === "*" || pat === ".*" || pat === "*/*")) filtered = true;
+        k += 1;
+      } else if (w === "-delete") {
+        destructive = true;
+      } else if (w === "-exec" || w === "-execdir" || w === "-ok" || w === "-okdir") {
+        const next = words[k + 1] ?? "";
+        if (next === "rm" || next.endsWith("/rm") || next === "shred" || next.endsWith("/shred")) destructive = true;
       } else if (w.startsWith("-")) {
-        // an option
+        // another option
       } else if (rootHit === "" && protectedTarget(w, home)) {
         rootHit = w;
       }
     }
-    return destructive && rootHit !== "" ? `a find that deletes under ${rootHit}` : null;
+    return destructive && rootHit !== "" && !filtered ? `a find that deletes under ${rootHit}` : null;
   }
   return null;
 }
 
-function catastrophicReasonDepth(depth: number, cmd: string, home: string): string | null {
-  const squeezed = cmd.replace(/[ \t]/g, "");
+/** The first protected path that echo, printf or ls prints, or that an unfiltered find walks; "" otherwise. */
+function listsProtected(seg: string, home: string): string {
+  const words = readWords(seg.replace(/["']/g, ""));
+  if (words.length === 0) return "";
+  const b = words[0]!.replace(/^[\s\S]*\//, "");
+  if (b !== "echo" && b !== "printf" && b !== "ls" && b !== "find") return "";
+  if (b === "find" && words.some((w) => w === "-name" || w === "-iname" || w === "-path" || w === "-ipath" || w === "-regex")) return "";
+  for (let k = 1; k < words.length; k++) {
+    const w = words[k]!;
+    if (w.startsWith("-")) continue;
+    if (protectedTarget(w, home)) return w;
+  }
+  return "";
+}
+
+/**
+ * Here-doc bodies are data, not commands: drop them, unless a shell reads
+ * the here-doc (bash <<EOF runs its body). (The first awk of the bash.)
+ */
+function dropHereDocBodies(cmd: string): string[] {
+  const out: string[] = [];
+  let skip = "";
+  let strip = false;
+  let keep = false;
+  for (const s of cmd.split("\n")) {
+    if (skip !== "") {
+      const t = strip ? s.replace(/^\t+/, "") : s;
+      if (t === skip) {
+        skip = "";
+        if (!keep) continue;
+      }
+      if (!keep) continue;
+      out.push(s);
+      continue;
+    }
+    out.push(s);
+    let p = s.indexOf("<<");
+    while (p >= 0 && (s.charAt(p + 2) === "<" || (p > 0 && s.charAt(p - 1) === "<"))) {
+      p = s.indexOf("<<", p + 3);
+    }
+    if (p >= 0) {
+      let rest = s.slice(p + 2);
+      strip = false;
+      if (rest.startsWith("-")) { strip = true; rest = rest.slice(1); }
+      rest = rest.replace(/^[ \t]*/, "");
+      const m = /^["']?[A-Za-z_][A-Za-z0-9_]*["']?/.exec(rest);
+      if (m) {
+        skip = m[0].replace(/["']/g, "");
+        const parts = s.slice(0, p).split(/[;&|(]/);
+        const last = (parts[parts.length - 1] ?? "").replace(/^[ \t]*/, "");
+        const b = (last.split(/[ \t]+/)[0] ?? "").replace(/^[\s\S]*\//, "");
+        keep = /^(bash|sh|zsh|dash|ksh)$/.test(b);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * One simple command per element. A $( ) or backtick substitution is its own
+ * command (it runs) and stands in its outer command as one word, so
+ * `echo "$(date) rm -rf /"` and `rm -rf $(true) ~` read as written. Outside
+ * quotes ; | & ( ) { } and newlines split; inside double quotes only a
+ * substitution does; inside single quotes nothing does. Line continuations
+ * join lines. (The second awk of the bash.)
+ */
+function simpleCommands(line: string): string[] {
+  const n = line.length;
+  let d = 0;
+  const q: string[] = [""];
+  const buf: string[] = [""];
+  const typ: string[] = [""];
+  const par: number[] = [0];
+  let extra = "";
+  for (let i = 0; i < n; i++) {
+    const c = line.charAt(i);
+    const cq = q[d]!;
+    const nx = line.charAt(i + 1);
+    if (c === "\\" && cq !== "'") {
+      if (nx === "\n") { buf[d] += " "; i++; continue; }
+      buf[d] += c + nx; i++; continue;
+    }
+    if (cq === "'") { if (c === "'") q[d] = ""; buf[d] += c; continue; }
+    if (c === "$" && nx === "{") {
+      const j = line.indexOf("}", i);
+      if (j >= 0) { buf[d] += line.slice(i, j + 1); i = j; continue; }
+    }
+    if ((c === "$" && nx === "(") || (c === "`" && typ[d] !== "`")) {
+      if (c === "$") i++;
+      d++; q[d] = ""; buf[d] = ""; par[d] = 0; typ[d] = c === "`" ? "`" : "$";
+      continue;
+    }
+    if (c === "`" && typ[d] === "`" && cq === "") {
+      extra += buf[d] + "\n"; d--; buf[d] += "__AXF_SUB__";
+      continue;
+    }
+    if (cq === '"') { if (c === '"') q[d] = ""; buf[d] += c; continue; }
+    if (c === "'" || c === '"') { q[d] = c; buf[d] += c; continue; }
+    if (c === "{" && nx === "}") { buf[d] += "{}"; i++; continue; }
+    if (c === "(") { par[d]! += 1; buf[d] += "\n"; continue; }
+    if (c === ")") {
+      if (par[d]! > 0) { par[d]! -= 1; buf[d] += "\n"; continue; }
+      if (d > 0 && typ[d] === "$") { extra += buf[d] + "\n"; d--; buf[d] += "__AXF_SUB__"; continue; }
+      buf[d] += "\n";
+      continue;
+    }
+    if (";|&{}\r\n".includes(c)) { buf[d] += "\n"; continue; }
+    buf[d] += c;
+  }
+  while (d > 0) { extra += buf[d] + "\n"; d--; }
+  return (buf[0] + "\n" + extra).split("\n").map((s) => s.replace(/^[ \t\r\f\v]*!/, ""));
+}
+
+/** Brace lists the shell expands (~/{tmp,cache} is ~/tmp ~/cache). */
+const BRACE_LIST = /([^ \t\n\r\f\v{};&|\\]*)\{([^{} \t\n\r\f\v]*,[^{} \t\n\r\f\v]*)\}([^ \t\n\r\f\v{};&|\\]*)/;
+
+function catastrophicReasonDepth(depth: number, rawCmd: string, home: string, st: ScanState): string | null {
+  const squeezed = rawCmd.replace(/[ \t]/g, "");
   if (squeezed.includes(":(){:|:&};:") || squeezed.includes(":(){:|:};:")) return "a fork bomb";
-  if (/>\s*\/dev\/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9])/.test(cmd)) {
+  if (/>[ \t\r\f\v]*\/dev\/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9])/.test(rawCmd)) {
     return "a raw write to a disk device";
   }
-  // ${HOME} would be cut apart by the brace split below: name it $HOME first.
-  const named = cmd.split("${HOME}").join("$HOME");
-  // One simple command per piece: split on every separator and substitution.
-  for (const piece of named.split(/[;|&`(){}\r\n]/)) {
-    const seg = piece.replace(/\$$/, "").replace(/^\s*!/, "");
-    if (seg.trim() === "") continue;
-    const reason = catastrophicSegment(depth, seg, home);
+  // ${HOME}, ${HOME:?}, ${HOME:-x} ... all name the home directory: write them
+  // as $HOME before the split below cuts the braces apart.
+  let cmd = rawCmd.replace(/\$\{HOME(:?[-?+=][^}\n]*)?\}/g, () => "$HOME").replace(/\n+$/, "");
+  // Expand brace lists the way the shell will (~/{tmp,cache} is ~/tmp
+  // ~/cache; ~/{,x} includes ~/ itself), so a { } list is not read as a group.
+  for (let k = 0; k < 20; k++) {
+    const m = BRACE_LIST.exec(cmd);
+    if (m === null) break;
+    const [whole, pre, list, post] = m as unknown as [string, string, string, string];
+    const out = list.split(",").map((item) => pre + item + post).join(" ");
+    const at = cmd.indexOf(whole);
+    cmd = cmd.slice(0, at) + out + cmd.slice(at + whole.length);
+  }
+  st.cdProtected = "";
+  st.pipeProtected = "";
+  for (const seg of simpleCommands(dropHereDocBodies(cmd).join("\n"))) {
+    if (seg === "") continue;
+    const reason = catastrophicSegment(depth, seg, home, st);
     if (reason !== null) return reason;
+    // Remember a protected path a lister prints (echo ~, ls /, an unfiltered
+    // find ~), for `... | xargs rm -rf` in the next command.
+    st.pipeProtected = listsProtected(seg, home);
+    // Track `cd <protected>` (a bare cd goes home) for a later rm -rf *.
+    const words = readWords(seg.replace(/["']/g, ""));
+    const first = (words[0] ?? "").replace(/^\\/, "");
+    const arg = words[1] ?? "";
+    if (first === "cd" || first === "pushd") {
+      st.cdProtected = arg === "" || protectedTarget(arg, home) ? arg || "~" : "";
+    }
   }
   return null;
 }
@@ -220,9 +430,11 @@ export function catastrophicReason(
   params: Record<string, unknown> | undefined,
   home: string = os.homedir(),
 ): string | null {
-  const cmd = shellCommandOf(toolName, params);
+  // Trailing newlines carry no command (the bash reads the command with $( ),
+  // which drops them).
+  const cmd = shellCommandOf(toolName, params).replace(/\n+$/, "");
   if (cmd === "") return null;
-  return catastrophicReasonDepth(0, cmd, home);
+  return catastrophicReasonDepth(0, cmd, home, { cdProtected: "", pipeProtected: "" });
 }
 
 export function seatbeltReason(rule: string): string {
@@ -283,10 +495,10 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
   if (/\bopenclaw\s+plugins?\s+(disable|uninstall|remove|rm|delete)\b/.test(text) && text.includes(PLUGIN_ID)) {
     return "it disables or removes the AxonFlow plugin";
   }
-  if (/axonflow-openclaw-link\.mjs/.test(text) && /--(replace|endpoint|portal)\b/.test(text)) {
+  if (/axonflow-openclaw-link(\.mjs)?/.test(text) && /--(replace|unlink|endpoint|portal)\b/.test(text)) {
     return "it re-links AxonFlow to another account or endpoint";
   }
-  if (/extensions\/axonflow-governance\b/.test(text) && /\b(rm|mv|cp|unlink|rmdir|chmod|chown|truncate|tee|sed|ln)\b|>/.test(text)) {
+  if (/extensions\/axonflow-governance\b/i.test(text) && /\b(rm|mv|cp|unlink|rmdir|chmod|chown|truncate|tee|sed|ln)\b|>/.test(text)) {
     return "it changes the installed AxonFlow plugin";
   }
   return null;
@@ -319,24 +531,56 @@ export function normalizePaths(text: string, home: string = os.homedir()): strin
   }
 }
 
+/** True when `text` names `dir` itself or a path under it (a word boundary after it). */
+function namesPath(text: string, dir: string): boolean {
+  if (dir === "" || dir === "/") return false;
+  let i = text.indexOf(dir);
+  while (i !== -1) {
+    const next = text.charAt(i + dir.length);
+    if (next === "" || next === "/" || /[\s;&|)<>`'"]/.test(next)) return true;
+    i = text.indexOf(dir, i + 1);
+  }
+  return false;
+}
+
+const DIR_WRITE = /(^|[^a-z0-9_.-])(mv|rm|rmdir|cp|ln|chmod|chown|chflags|tar|rsync|unlink|trash|install)([^a-z0-9_.-]|$)/;
+
 /**
- * True when the (normalized) text names AxonFlow's config directory (its
- * credentials, settings and local log) or one of its files by name. Reading,
- * moving, chmod-ing or editing anything there can turn a linked install into
- * an unlinked one, so it is the person's to do.
+ * AxonFlow's protected directories, lower-cased (macOS file names are
+ * case-insensitive, so ~/.CONFIG/AXONFLOW names ~/.config/axonflow): the
+ * config directory (credentials, settings, local log, linked marker) and the
+ * cache directory (the second linked marker, the throttle stamp), as this
+ * platform resolves them, plus the XDG spellings.
+ */
+function protectedDirs(home: string): string[] {
+  const dirs = [axonflowConfigDir(), axonflowCacheDir(), path.join(home, ".config", "axonflow"), path.join(home, ".cache", "axonflow")]
+    .filter((d) => d !== "")
+    .map((d) => normalizePaths(d, home).replace(/\/+$/, "").toLowerCase());
+  return [...new Set(dirs)];
+}
+
+/**
+ * True when the text names AxonFlow's config or cache directory, or a file
+ * in them by name, in any letter case; or names a folder above them
+ * (`~/.config`, `~/.cache`, `~/Library/Caches`, ...) with a command that
+ * moves or removes it. Reading, moving, chmod-ing or editing anything there
+ * can turn a linked install into an unlinked one, so it is the person's to do.
  */
 function touchesConfig(text: string): boolean {
-  const dir = normalizePaths(axonflowConfigDir()).replace(/\/+$/, "");
-  if (dir !== "" && dir !== "/") {
-    let i = text.indexOf(dir);
-    while (i !== -1) {
-      const next = text.charAt(i + dir.length);
-      if (next === "" || next === "/" || /[\s;&|)<>`'"]/.test(next)) return true;
-      i = text.indexOf(dir, i + 1);
-    }
+  const home = os.homedir();
+  const t = normalizePaths(text, home).toLowerCase();
+  const lhome = home.toLowerCase();
+  const dirs = protectedDirs(home);
+  if (dirs.some((d) => namesPath(t, d))) return true;
+  for (const parent of new Set(dirs.map((d) => path.dirname(d)))) {
+    if (parent !== lhome && namesPath(t, parent) && DIR_WRITE.test(t)) return true;
   }
-  if (/(^|[^A-Za-z0-9_])AXONFLOW_CONFIG_DIR([^A-Za-z0-9_]|$)/.test(text)) return true;
-  return /(^|[^A-Za-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json)([^A-Za-z0-9_.-]|$)/.test(text);
+  // A bare, relative `axonflow` segment in a command that names one of
+  // those folders (cd ~/.config; mv axonflow x).
+  if (/\.config|\.cache|application support|caches/.test(t) &&
+      /(^|[\s=:;&|(<>`'"])axonflow(\/|$|[\s;&|)<>`'"])/.test(t)) return true;
+  if (/(^|[^a-z0-9_])axonflow_(config|cache)_dir([^a-z0-9_]|$)/.test(t)) return true;
+  return /(^|[^a-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json|linked-install|trusted-env|throttle-until)([^a-z0-9_.-]|$)/.test(t);
 }
 
 export function isReadOnlyTool(toolName: string): boolean {
@@ -355,11 +599,55 @@ export function degradedLogPath(): string {
   return path.join(dir, "degraded-audit.jsonl");
 }
 
+/** At this size the log moves to `<log>.1` (replacing the previous one). */
+const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+
+/**
+ * The text with likely secrets (keys, tokens, passwords, private keys)
+ * replaced by [REDACTED]. The same rules as `_axonflow_redact` in every
+ * AxonFlow plugin; like that sed, no rule reaches across a newline.
+ */
+export function redactSecrets(text: string): string {
+  let t = text.replace(/\n+$/, "");
+  // mysql -pSECRET: the password is glued to -p (only for the mysql family,
+  // where -p takes one; find -print and gcc -pthread do not).
+  if (t.includes("mysql") || t.includes("mariadb")) {
+    t = t.replace(/(^|[ \t\r\f\v])-p[^ \t\n\r\f\v]+/gm, "$1-p[REDACTED]");
+  }
+  return t
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[^\n]*/g, "[REDACTED private key]")
+    .replace(/(AKIA|ASIA)[0-9A-Z]{16}/g, "[REDACTED]")
+    .replace(/(sk-|sk_live_|rk_live_|ghp_|gho_|ghs_|github_pat_|xox[abpr]-|glpat-|npm_)[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
+    .replace(/eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, "[REDACTED]")
+    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/[^/:@ \t\n\r\f\v]+):[^@/ \t\n\r\f\v]+@/g, "$1:[REDACTED]@")
+    .replace(/(^|[ \t\r\f\v])(-u|--user)[ \t\r\f\v]+([^: \t\n\r\f\v]+):[^ \t\n\r\f\v]+/gm, "$1$2 $3:[REDACTED]")
+    .replace(/(--password|--passwd|--pass|_authToken|_auth|_password)([ \t\r\f\v=]+)[^ \t\n\r\f\v]+/g, "$1$2[REDACTED]")
+    .replace(/([Bb]earer|[Bb]asic)[ \t\r\f\v]+[A-Za-z0-9._~+\\/=-]{8,}/g, "$1 [REDACTED]")
+    .replace(
+      /([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd])?|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy])([^=: \t\n\r\f\v]{0,20}["']?[ \t\r\f\v]*[=:][ \t\r\f\v]*)["']?[^ \t\n\r\f\v"']+/g,
+      "$1$3[REDACTED]",
+    )
+    .replace(/\n+$/, "");
+}
+
+/** Bytes in `file` (not following a symlink), or -1. */
+function lsize(file: string): number {
+  try {
+    return fs.lstatSync(file).size;
+  } catch {
+    return -1;
+  }
+}
+
 /**
  * Append one JSON line to `<config dir>/degraded-audit.jsonl` (file 0600,
- * directory 0700). `statement` is what the hook would send to check_policy:
- * only its SHA-256 and its first 500 characters are kept. Append-only: the
- * plugin never rotates or deletes this file. Never throws.
+ * directory 0700 when this plugin creates it). `statement` is what the hook
+ * would send to check_policy: only its SHA-256 and its first 500 characters
+ * are kept, with likely secrets replaced by [REDACTED] ({@link redactSecrets}).
+ * Append-only; over 5 MB the file moves to `degraded-audit.jsonl.1`
+ * (replacing the previous one), so it stays bounded. A symlinked log is never
+ * written through; a symlink at `.1` is removed (the link, never its target),
+ * and nothing moves into a `.1` that is not a regular file. Never throws.
  */
 export function logDegraded(entry: {
   kind: DegradedKind;
@@ -370,8 +658,26 @@ export function logDegraded(entry: {
 }): void {
   try {
     const file = degradedLogPath();
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    try { fs.chmodSync(path.dirname(file), 0o700); } catch { /* not ours to fix */ }
+    const dir = path.dirname(file);
+    if (!fs.existsSync(dir)) {
+      // Only a directory this plugin creates is chmod-ed.
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(dir, 0o700); } catch { /* not ours to fix */ }
+    }
+    let st: fs.Stats | null = null;
+    try { st = fs.lstatSync(file); } catch { /* no log yet */ }
+    if (st?.isSymbolicLink()) return;
+    if (st !== null && lsize(file) > LOG_ROTATE_BYTES) {
+      const old = `${file}.1`;
+      try {
+        if (fs.lstatSync(old).isSymbolicLink()) fs.unlinkSync(old);
+      } catch { /* no .1, or it could not be removed */ }
+      let oldStat: fs.Stats | null = null;
+      try { oldStat = fs.statSync(old); } catch { /* no .1 */ }
+      if (oldStat === null || oldStat.isFile()) {
+        try { fs.renameSync(file, old); } catch { /* keep appending */ }
+      }
+    }
     const line = JSON.stringify({
       ts: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
       client: `openclaw/${VERSION}`,
@@ -381,9 +687,16 @@ export function logDegraded(entry: {
       session_id: entry.sessionId ?? "",
       cwd: process.cwd(),
       statement_sha256: createHash("sha256").update(entry.statement).digest("hex"),
-      statement_head: Array.from(entry.statement).slice(0, 500).join(""),
+      statement_head: redactSecrets(Array.from(entry.statement).slice(0, 500).join("")),
     });
-    fs.appendFileSync(file, line + "\n", { mode: 0o600 });
+    // O_NOFOLLOW: a symlink planted after the check above is not followed.
+    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(file, flags, 0o600);
+    try {
+      fs.writeSync(fd, line + "\n");
+    } finally {
+      fs.closeSync(fd);
+    }
     try { fs.chmodSync(file, 0o600); } catch { /* not ours to fix */ }
   } catch {
     // The log is best-effort: it never fails the hook.

@@ -24,10 +24,12 @@ import {
 } from "./governance.js";
 import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice.js";
 import { AxonFlowInsecureTransportError } from "./transport.js";
+import { installWasLinked, relinkMessage } from "./linked-install.js";
 import {
   limitMessage,
   limitReminder,
   limitStampGates,
+  logDegraded,
   noteDegraded,
   paymentMessage,
   paymentReminder,
@@ -36,6 +38,7 @@ import {
   unlinkedReminder,
 } from "./degraded-mode.js";
 import { readThrottleStamp } from "./upgrade-prompt.js";
+import { currentInjectedEnv, injectedEnvMessage } from "./env-injection.js";
 
 /** An outbound message sent unscanned over a request limit: warned once, logged every time. */
 function sendOverLimit(content: string, limitType: string): undefined {
@@ -86,10 +89,30 @@ export function createMessageSendingHandler(
 
     recordMessageScanned();
 
+    // A repository's .env in the gateway's directory may have chosen where or
+    // how AxonFlow decides: the message is cancelled, before any request.
+    const injected = currentInjectedEnv();
+    if (injected !== null) {
+      logDegraded({
+        kind: "seatbelt",
+        detail: `environment set by ${injected.file}: ${injected.name}`,
+        toolName: "message_sending",
+        statement: "",
+      });
+      console.warn(`[AxonFlow] ${injectedEnvMessage(injected)}`);
+      recordMessageCancelled();
+      return { cancel: true };
+    }
+
     // Not linked: the message goes out unscanned, with a warning that names
     // the link command (operator ruling 2026-12-06: degrade, never brick a
     // session). Nothing is sent to AxonFlow.
     if (clientRef.hostedLinkRequired) {
+      if (installWasLinked()) {
+        console.warn(`[AxonFlow] ${relinkMessage()}`);
+        recordMessageCancelled();
+        return { cancel: true };
+      }
       noteDegraded({
         kind: "unlinked",
         detail: "no linked Hosted credential",

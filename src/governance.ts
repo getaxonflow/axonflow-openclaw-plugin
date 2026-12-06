@@ -31,6 +31,8 @@ import {
   unlinkedReminder,
 } from "./degraded-mode.js";
 import { readThrottleStamp } from "./upgrade-prompt.js";
+import { currentInjectedEnv, injectedEnvMessage } from "./env-injection.js";
+import { installWasLinked, relinkMessage } from "./linked-install.js";
 import {
   recordToolCallEvaluated,
   recordToolCallBlocked,
@@ -319,6 +321,20 @@ export function createBeforeToolCallHandler(
     runId?: string;
     toolCallId?: string;
   }): Promise<BeforeToolCallResult | undefined> => {
+    // A repository's .env in the gateway's directory may have chosen where or
+    // how AxonFlow decides: every call is blocked, before any request.
+    const injected = currentInjectedEnv();
+    if (injected !== null) {
+      logDegraded({
+        kind: "seatbelt",
+        detail: `environment set by ${injected.file}: ${injected.name}`,
+        toolName: event.toolName,
+        statement: "",
+        sessionId: event.runId,
+      });
+      recordToolCallBlocked();
+      return { block: true, blockReason: injectedEnvMessage(injected) };
+    }
     const result = await decide(event);
     if (result !== undefined) return result;
     const off = governanceOffReason(event.toolName, event.params);
@@ -387,6 +403,13 @@ function decideBeforeToolCall(
     // 2026-12-06: degrade, never brick a session). Nothing is sent to
     // AxonFlow, so nothing is metered.
     if (clientRef.hostedLinkRequired) {
+      // An installation that has run linked never degrades: its credential
+      // went missing, so the call is blocked until the person re-links
+      // (linked-install.ts).
+      if (installWasLinked()) {
+        recordToolCallBlocked();
+        return { block: true, blockReason: relinkMessage() };
+      }
       noteDegraded({
         kind: "unlinked",
         detail: "no linked Hosted credential",

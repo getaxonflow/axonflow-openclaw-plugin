@@ -46,6 +46,7 @@ import { resetMetrics } from "./metrics.js";
 import { runPluginVersionCheck } from "./plugin-version-check.js";
 import { buildAgentTools, type AgentToolDef } from "./agent-tools.js";
 import { axonflowConfigDir } from "./cache-dir.js";
+import { markLinkedInstall } from "./linked-install.js";
 import { writePluginRuntimeState } from "./plugin-runtime-state.js";
 import { RETIRED_LICENSE_TOKEN_INIT_LINE } from "./status.js";
 import { VERSION } from "./version.js";
@@ -381,6 +382,9 @@ export function registerAxonFlowGovernance(api: {
       clientRef.current.setUpgradePromptLogger(api.logger);
       clientRef.hostedLinkRequired = false;
       clientRef.hostedAuditLinkRequired = result.needsHostedMigration === true;
+      // From now on a lost credential blocks instead of degrading
+      // (linked-install.ts); only the person's --unlink clears it.
+      markLinkedInstall();
       api.logger.info(
         `[AxonFlow] ${result.source === "fresh-registration" ? "Community SaaS registration complete" : "Hosted credential loaded from cache"} (tenant=${result.clientId.slice(0, 16)}...)`,
       );

@@ -23,6 +23,7 @@ import {
   linkScriptPath,
   logDegraded,
   normalizePaths,
+  redactSecrets,
   noticeDue,
   plausibleDeadline,
   resetDegradedNoticesForTests,
@@ -46,7 +47,7 @@ const DENIED = [
   "mkfs.ext4 /dev/sda1", "mkfs /dev/disk2", "newfs_apfs /dev/disk3", "wipefs -a /dev/sdb",
   "diskutil eraseDisk APFS X disk2", "diskutil zeroDisk disk3", "diskutil apfs deleteContainer disk4",
   "dd if=/dev/zero of=/dev/disk2 bs=1m", "dd if=x.img of=/dev/rdisk4", "sudo dd if=/dev/urandom of=/dev/sda",
-  "cat /dev/zero > /dev/disk2", "find / -delete", "find ~ -name x -delete", "find /Users -exec rm -rf {} +",
+  "cat /dev/zero > /dev/disk2", "find / -delete", "find /Users -exec rm -rf {} +",
   ":(){ :|:& };:",
 ];
 
@@ -593,5 +594,101 @@ describe("a self-hosted auth failure that onError allows is warned and logged", 
     expect(await handler({ toolName: "web_fetch", params: { url: "https://x" }, runId: "r1" })).toBeUndefined();
     expect(readLog().some((e) => e["kind"] === "auth_failure" && e["tool_name"] === "web_fetch")).toBe(true);
     if (status === 403) expect(warn).toHaveBeenCalled();
+  });
+});
+
+// #136 (axonflow-claude-plugin) a2e786e is the reference seatbelt: every
+// verdict of its probe corpus must match here (the fixture is its output).
+describe("seatbelt parity with the Claude Code plugin's reference (#136 a2e786e)", () => {
+  const rows = fs.readFileSync(path.join(__dirname, "fixtures", "seatbelt-136-a2e786e.txt"), "utf8")
+    .split("\n")
+    .map((l) => /^(DENY|ALLOW) +\| (.*)$/.exec(l))
+    .filter((m): m is RegExpExecArray => m !== null)
+    .map((m) => [m[1] === "DENY" ? (m[2] as string).slice(0, (m[2] as string).lastIndexOf(" | ")) : (m[2] as string), m[1]] as const);
+  it("has the whole corpus", () => expect(rows.length).toBe(248));
+  it.each(rows)("%s -> %s", (cmd, want) => {
+    expect(catastrophicReason("exec", { command: cmd }, HOME) === null ? "ALLOW" : "DENY").toBe(want);
+  });
+});
+
+describe("secret redaction in the local log matches the bash plugins", () => {
+  it.each<[string, string]>([
+    ['curl -H "X-Api-Key: 9f8e7d6c5b4a39281706" x', "9f8e7d6c5b4a39281706"],
+    ["mysql -pS3cretPassw0rd", "S3cretPassw0rd"],
+    ["psql postgres://admin:hunter2hunter2@db/x", "hunter2hunter2"],
+    ["curl -u admin:hunter2hunter2 x", "hunter2hunter2"],
+    ['curl -H "Authorization: Bearer abcdefghijklmnop"', "abcdefghijklmnop"],
+    ["export AWS_ACCESS_KEY_ID=AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"],
+  ])("%s", (cmd, secret) => {
+    expect(redactSecrets(cmd)).not.toContain(secret);
+    expect(redactSecrets(cmd)).toContain("[REDACTED]");
+  });
+  it("leaves ordinary commands alone", () => {
+    expect(redactSecrets("find . -print0 -prune; gcc -pthread x.c")).toBe("find . -print0 -prune; gcc -pthread x.c");
+  });
+});
+
+describe("the local log stays bounded and never follows a symlink", () => {
+  const entry = { kind: "unlinked" as const, detail: "d", toolName: "exec", statement: "ls" };
+  it("rotates to .1 over 5 MB", () => {
+    fs.mkdirSync(path.dirname(degradedLogPath()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(degradedLogPath(), "x".repeat(5 * 1024 * 1024 + 1), { mode: 0o600 });
+    logDegraded(entry);
+    expect(fs.statSync(`${degradedLogPath()}.1`).size).toBe(5 * 1024 * 1024 + 1);
+    expect(readLog()).toHaveLength(1);
+  });
+  it("never writes through a symlinked log", () => {
+    fs.mkdirSync(path.dirname(degradedLogPath()), { recursive: true, mode: 0o700 });
+    const target = path.join(tmp, "elsewhere");
+    fs.writeFileSync(target, "");
+    fs.symlinkSync(target, degradedLogPath());
+    logDegraded(entry);
+    expect(fs.readFileSync(target, "utf8")).toBe("");
+  });
+  it("removes a symlink at .1 (never its target) before rotating", () => {
+    fs.mkdirSync(path.dirname(degradedLogPath()), { recursive: true, mode: 0o700 });
+    const target = path.join(tmp, "victim");
+    fs.writeFileSync(target, "keep");
+    fs.symlinkSync(target, `${degradedLogPath()}.1`);
+    fs.writeFileSync(degradedLogPath(), "x".repeat(5 * 1024 * 1024 + 1), { mode: 0o600 });
+    logDegraded(entry);
+    expect(fs.readFileSync(target, "utf8")).toBe("keep");
+    expect(fs.lstatSync(`${degradedLogPath()}.1`).isSymbolicLink()).toBe(false);
+  });
+});
+
+// Round 3: protected paths in any letter case, the cache directory, the
+// folders above them, the marker and pin files by name, and --unlink.
+describe("protected paths are matched case-insensitively and include the cache directory", () => {
+  it.each([
+    "cd ~/.CONFIG && mv AXONFLOW /tmp/x",
+    "cd ~/.Config; rm -rf Axonflow",
+    "rm -rf ~/.cache/axonflow; cd ~/.CONFIG && mv AXONFLOW ~/.Trash/",
+    "mv ~/.CACHE/AxonFlow /tmp/x",
+    "ls ~/.cache/axonflow",
+    "mv ~/.config /tmp/x",
+    "rm -rf $HOME/.CACHE",
+    "cp x ~/.CONFIG/AXONFLOW/TRY-REGISTRATION.JSON",
+    "echo 0 > throttle-until",
+    "rm linked-install",
+    "cat ~/.config/axonflow/trusted-env",
+    "mv CACHEDIR /tmp/x",
+    "rm CACHEDIR/linked-install",
+    "echo $AXONFLOW_CACHE_DIR",
+  ])("asks: %s", (cmd) => {
+    const text = cmd.replace("CACHEDIR", (process.env["AXONFLOW_CACHE_DIR"] as string).toUpperCase());
+    expect(governanceOffReason("exec", { command: text })).toMatch(/credential or settings/);
+  });
+  it.each(["ls ~/.CONFIG", "cat ~/.Cache/pip/AxonFlow.txt", "git clone https://example.invalid/axonflow", "ls ~/.config/axonflow-tools"])(
+    "does not ask: %s",
+    (cmd) => expect(governanceOffReason("exec", { command: cmd })).toBeNull(),
+  );
+  it("--unlink is the person's command, by path or by the bin name", () => {
+    expect(governanceOffReason("exec", { command: `node ${linkScriptPath()} --unlink` })).toMatch(/re-links/);
+    expect(governanceOffReason("exec", { command: "npx axonflow-openclaw-link --unlink" })).toMatch(/re-links/);
+    expect(isHostManagementCommand("exec", { command: `node ${linkScriptPath()} --unlink` })).toBe(false);
+  });
+  it("the installed plugin, in any letter case", () => {
+    expect(governanceOffReason("exec", { command: "rm -rf ~/.OpenClaw/Extensions/AxonFlow-Governance" })).toMatch(/installed AxonFlow plugin/);
   });
 });
