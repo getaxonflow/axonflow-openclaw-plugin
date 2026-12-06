@@ -210,6 +210,24 @@ export function isThrottleActive(
     safeUnlink(file);
     return false;
   }
+  // A stamp is a file anything on the machine can write: one further away
+  // than its limit can be, or (for the auth-failure cooldown) older than
+  // the cooldown, is ignored, so a forged one cannot hold calls off forever.
+  const limitType = firstLine.split(/\s+/)[1] ?? "";
+  const aheadMs = epochSeconds * 1000 - now;
+  if (limitType === "auth_failure") {
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(file).mtimeMs;
+    } catch {
+      return false;
+    }
+    if (mtimeMs > now || now - mtimeMs > 300_000 || aheadMs > 300_000) return false;
+  } else if (limitType === "per_minute" || limitType === "rate_limited") {
+    if (aheadMs > 120_000) return false;
+  } else if (aheadMs > 32 * 24 * 3600_000) {
+    return false;
+  }
   return true;
 }
 

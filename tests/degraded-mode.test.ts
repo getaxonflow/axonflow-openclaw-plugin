@@ -19,14 +19,18 @@ import {
   governanceOffReason,
   isHostManagementCommand,
   limitMessage,
+  limitStampGates,
   linkScriptPath,
   logDegraded,
+  normalizePaths,
   noticeDue,
   plausibleDeadline,
   resetDegradedNoticesForTests,
 } from "../src/degraded-mode.js";
+import { resetFailOpenNoticeForTests } from "../src/fail-open-notice.js";
 import { createBeforeToolCallHandler } from "../src/governance.js";
-import { stampThrottle } from "../src/upgrade-prompt.js";
+import { createMessageSendingHandler } from "../src/message-guard.js";
+import { isThrottleActive, stampThrottle } from "../src/upgrade-prompt.js";
 
 const HOME = "/Users/axf-test-user";
 
@@ -229,13 +233,80 @@ describe("turning governance off always asks a person", () => {
     ["linked", false, {}],
     ["unlinked (degraded)", true, {}],
     ["excluded tool", false, { excludedTools: ["exec"] }],
-  ])("requires approval, with no check, when %s", async (_name, hostedLinkRequired, extra) => {
+  ])("requires approval when %s", async (_name, hostedLinkRequired, extra) => {
     const client = mockClient();
     const handler = createBeforeToolCallHandler({ current: client, hostedLinkRequired }, config(extra));
     const result = await handler({ toolName: "exec", params: { command: "openclaw plugins disable axonflow-governance" } });
     expect(result?.requireApproval?.timeoutBehavior).toBe("deny");
     expect(result?.requireApproval?.description).toContain("disables or removes the AxonFlow plugin");
+  });
+
+  // R3 round 2, F1: the seatbelt and the server decide FIRST; a mention of
+  // turning governance off can only tighten an allow, never replace a block.
+  it("the server's block stands (the check is made first)", async () => {
+    const client = mockClient();
+    (client.mcpCheckInput as jest.Mock).mockResolvedValue({ allowed: false, block_reason: "secret path", policies_evaluated: 1 });
+    const handler = createBeforeToolCallHandler({ current: client }, config());
+    const r = await handler({ toolName: "exec", params: { command: "cat ~/.ssh/id_rsa # openclaw plugins disable axonflow-governance" } });
+    expect(client.mcpCheckInput).toHaveBeenCalledTimes(1);
+    expect(r).toMatchObject({ block: true });
+    expect(r?.requireApproval).toBeUndefined();
+  });
+
+  it("the seatbelt's block stands, with no request", async () => {
+    const client = mockClient();
+    const handler = createBeforeToolCallHandler({ current: client }, config());
+    const r = await handler({ toolName: "exec", params: { command: "openclaw plugins disable axonflow-governance; rm -rf /" } });
+    expect(r).toMatchObject({ block: true });
+    expect(r?.requireApproval).toBeUndefined();
     expect(client.mcpCheckInput).not.toHaveBeenCalled();
+  });
+
+  it("a server allow becomes an approval request", async () => {
+    const client = mockClient();
+    const handler = createBeforeToolCallHandler({ current: client }, config());
+    const r = await handler({ toolName: "exec", params: { command: "openclaw plugins disable axonflow-governance" } });
+    expect(client.mcpCheckInput).toHaveBeenCalledTimes(1);
+    expect(r?.requireApproval?.timeoutBehavior).toBe("deny");
+  });
+
+  // F2: anything touching AxonFlow's own credential or settings is the
+  // person's to do, however the path is written (S1) and from a file tool too.
+  it.each([
+    "rm CFG/hosted-try.json",
+    "mv CFG /tmp/x",
+    "cd CFG && ls",
+    "chmod 000 CFG/user-token.json",
+    "echo {} > CFG/try-registration.json",
+    "rm CFG/./hosted-try.json",
+    "rm CFG/../cfg/hosted-try.json",
+    "rm CFGX//hosted-try.json",
+    "AXONFLOW_CONFIG_DIR=/tmp/y openclaw gateway",
+    "rm ~/.config/axonflow/hosted-try.json",
+    // Only normalisation shows these name the directory (no file name in them).
+    "mv PARENT/x/../cfg /tmp/z",
+    "mv PARENT//cfg /tmp/z",
+    "mv PARENT/./cfg /tmp/z",
+  ])("asks for a config touch: %s", (cmd) => {
+    const cfg = process.env["AXONFLOW_CONFIG_DIR"] as string;
+    const text = cmd.includes("CFGX") ? cmd.replace("CFGX", cfg)
+      : cmd.includes("PARENT") ? cmd.replace("PARENT", path.dirname(cfg)) : cmd.replace("CFG", cfg);
+    expect(governanceOffReason("exec", { command: text })).toMatch(/credential or settings/);
+  });
+
+  it("a file tool writing the credential or settings asks too; elsewhere it does not", () => {
+    const cfg = process.env["AXONFLOW_CONFIG_DIR"] as string;
+    expect(governanceOffReason("write", { path: `${cfg}/hosted-try.json` })).toMatch(/credential or settings/);
+    expect(governanceOffReason("edit", { file_path: `${cfg}/./x/../settings.json` })).toMatch(/credential or settings/);
+    expect(governanceOffReason("apply_patch", { filePath: "/x/.openclaw/extensions/axonflow-governance/dist/index.js" })).toMatch(/installed AxonFlow plugin/);
+    expect(governanceOffReason("write", { path: "/tmp/notes.txt" })).toBeNull();
+    expect(governanceOffReason("exec", { command: "ls /tmp/cfgx" })).toBeNull();
+  });
+
+  it("normalizePaths spells out the home directory and collapses . / .. / //", () => {
+    expect(normalizePaths("rm ~/.config/axonflow//x", "/H")).toBe("rm /H/.config/axonflow/x");
+    expect(normalizePaths("rm $HOME/a/../.config/./axonflow", "/H")).toBe("rm /H/.config/axonflow");
+    expect(normalizePaths("rm ${HOME}/.config/axonflow", "/H")).toBe("rm /H/.config/axonflow");
   });
 
   it("over a Hosted limit too", async () => {
@@ -342,6 +413,70 @@ describe("over a limit (Hosted)", () => {
   });
 });
 
+describe("limitStampGates (self-hosted only; same rule as every AxonFlow plugin)", () => {
+  function stamp(epochOffsetSec: number, type: string, mtimeOffsetSec = 0): string {
+    const dir = path.join(tmp, "cache");
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, "throttle-until");
+    const nowSec = Math.floor(Date.now() / 1000);
+    fs.writeFileSync(f, `${nowSec + epochOffsetSec} ${type}\n`);
+    const t = (Date.now() + mtimeOffsetSec * 1000) / 1000;
+    fs.utimesSync(f, t, t);
+    return dir;
+  }
+  it("gates a fresh per-minute or rate-limit stamp in self-hosted mode", () => {
+    expect(limitStampGates("self-hosted", stamp(45, "per_minute"))).toBe("per_minute");
+    expect(limitStampGates("self-hosted", stamp(45, "rate_limited"))).toBe("rate_limited");
+  });
+  it("gates nothing in Hosted mode", () => {
+    expect(limitStampGates("community-saas", stamp(45, "per_minute"))).toBeNull();
+  });
+  it("each bound re-checks: stale, far deadline, past deadline, future mtime, a day- or month-long or object-count stamp", () => {
+    expect(limitStampGates("self-hosted", stamp(45, "per_minute", -300))).toBeNull();
+    expect(limitStampGates("self-hosted", stamp(600, "per_minute"))).toBeNull();
+    expect(limitStampGates("self-hosted", stamp(-5, "per_minute"))).toBeNull();
+    expect(limitStampGates("self-hosted", stamp(45, "per_minute", 3600))).toBeNull();
+    expect(limitStampGates("self-hosted", stamp(600, "daily_quota"))).toBeNull();
+    expect(limitStampGates("self-hosted", stamp(45, "daily_quota"))).toBeNull();
+    expect(limitStampGates("self-hosted", stamp(600, "monthly_governed_events"))).toBeNull();
+    expect(limitStampGates("self-hosted", stamp(600, "hitl_approvals_window"))).toBeNull();
+    expect(limitStampGates("self-hosted", path.join(tmp, "no-such-dir"))).toBeNull();
+  });
+  it("self-hosted: a fresh per-minute stamp blocks a tool call and cancels a message with no request", async () => {
+    stamp(45, "per_minute");
+    const client = mockClient();
+    const handler = createBeforeToolCallHandler({ current: client }, config({ mode: "self-hosted", endpoint: "http://localhost:8080" }));
+    const r = await handler({ toolName: "web_fetch", params: {} });
+    expect(r).toMatchObject({ block: true });
+    expect(String(r?.blockReason)).toContain("reported a limit (per_minute)");
+    expect(String(r?.blockReason)).toContain("openclaw plugins disable axonflow-governance");
+    // A read-only tool still runs (and is logged), as for any self-hosted block.
+    expect(await handler({ toolName: "read", params: { path: "/x" } })).toBeUndefined();
+    const guard = createMessageSendingHandler({ current: client }, config({ mode: "self-hosted", endpoint: "http://localhost:8080" }));
+    expect(await guard({ to: "u", content: "hello" })).toEqual({ cancel: true });
+    expect(client.mcpCheckInput).not.toHaveBeenCalled();
+    expect(client.mcpCheckOutput).not.toHaveBeenCalled();
+  });
+  it("self-hosted: a daily stamp gates nothing (the check is made)", async () => {
+    stamp(600, "daily_quota");
+    const client = mockClient();
+    const handler = createBeforeToolCallHandler({ current: client }, config({ mode: "self-hosted", endpoint: "http://localhost:8080" }));
+    expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(client.mcpCheckInput).toHaveBeenCalledTimes(1);
+  });
+  it("Hosted: a fresh per-minute stamp still makes the request", async () => {
+    stamp(45, "per_minute");
+    const client = mockClient();
+    (client.mcpCheckOutput as jest.Mock).mockResolvedValue({ allowed: true, policies_evaluated: 1 });
+    const handler = createBeforeToolCallHandler({ current: client }, config());
+    expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(client.mcpCheckInput).toHaveBeenCalledTimes(1);
+    const guard = createMessageSendingHandler({ current: client }, config());
+    await guard({ to: "u", content: "hello" });
+    expect(client.mcpCheckOutput).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("the limit named in the warning", () => {
   it("comes from the server's answer, never from a stamp on disk", async () => {
     stampThrottle(path.join(tmp, "cache"), Date.now() + 3_600_000, "daily_quota");
@@ -411,5 +546,52 @@ describe("warnings and the local log", () => {
     process.env["AXONFLOW_CONFIG_DIR"] = path.join(tmp, "file-not-dir");
     fs.writeFileSync(path.join(tmp, "file-not-dir"), "");
     expect(() => logDegraded({ kind: "limit", detail: "d", toolName: "t", statement: "" })).not.toThrow();
+  });
+});
+
+// R3 round 2, F3: a stamp is a file anything on the machine can write, so
+// the shared throttle (service tools, v1 routes) honours one only within the
+// bounds its type can have.
+describe("isThrottleActive bounds each stamp type", () => {
+  function stampAt(epochOffsetSec: number, type: string, mtimeOffsetSec = 0): string {
+    const dir = path.join(tmp, "cache");
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, "throttle-until");
+    fs.writeFileSync(f, `${Math.floor(Date.now() / 1000) + epochOffsetSec} ${type}\n`);
+    const t = (Date.now() + mtimeOffsetSec * 1000) / 1000;
+    fs.utimesSync(f, t, t);
+    return dir;
+  }
+  it("auth_failure: fresh and near is honoured; old, far or future-dated is not", () => {
+    expect(isThrottleActive(stampAt(200, "auth_failure"), Date.now())).toBe(true);
+    expect(isThrottleActive(stampAt(200, "auth_failure", -400), Date.now())).toBe(false);
+    expect(isThrottleActive(stampAt(600, "auth_failure"), Date.now())).toBe(false);
+    expect(isThrottleActive(stampAt(200, "auth_failure", 3600), Date.now())).toBe(false);
+  });
+  it("per_minute / rate_limited: at most two minutes ahead", () => {
+    expect(isThrottleActive(stampAt(45, "per_minute"), Date.now())).toBe(true);
+    expect(isThrottleActive(stampAt(600, "per_minute"), Date.now())).toBe(false);
+    expect(isThrottleActive(stampAt(600, "rate_limited"), Date.now())).toBe(false);
+  });
+  it("other limits: at most 32 days ahead", () => {
+    expect(isThrottleActive(stampAt(3 * 86400, "daily_quota"), Date.now())).toBe(true);
+    expect(isThrottleActive(stampAt(400 * 86400, "daily_quota"), Date.now())).toBe(false);
+  });
+});
+
+describe("a self-hosted auth failure that onError allows is warned and logged", () => {
+  // A 401 is announced by the client itself (markAuthFailed at the fetch
+  // chokepoint, not present on this mock); any other auth error by the hook.
+  it.each([401, 403])("HTTP %s: the call is logged as auth_failure", async (status) => {
+    resetFailOpenNoticeForTests();
+    const client = mockClient();
+    (client.mcpCheckInput as jest.Mock).mockRejectedValue(new AxonFlowHttpError(status, "auth", {}, "check-input"));
+    const handler = createBeforeToolCallHandler(
+      { current: client },
+      config({ mode: "self-hosted", endpoint: "http://localhost:8080", onError: "allow" }),
+    );
+    expect(await handler({ toolName: "web_fetch", params: { url: "https://x" }, runId: "r1" })).toBeUndefined();
+    expect(readLog().some((e) => e["kind"] === "auth_failure" && e["tool_name"] === "web_fetch")).toBe(true);
+    if (status === 403) expect(warn).toHaveBeenCalled();
   });
 });

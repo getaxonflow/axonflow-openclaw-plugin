@@ -71,7 +71,7 @@ describe("Hosted refusal wire responses", () => {
       });
     }
 
-    it(`${hook} runs degraded on a plain-text 402, with a warning that names the checkout`, async () => {
+    it(`${hook} runs degraded on a plain-text 402, with a warning that names the Hosted Portal`, async () => {
       const fetchMock = jest.fn()
         .mockResolvedValueOnce(response(402, "Payment Required"))
         .mockResolvedValueOnce(response(200, '{"checkout_url":"https://checkout.stripe.com/test"}'));
@@ -89,7 +89,8 @@ describe("Hosted refusal wire responses", () => {
         }
         const text = String(warn.mock.calls[0]?.[0]);
         expect(text).toContain("no active plan");
-        expect(text).toContain("complete checkout: https://checkout.stripe.com/test");
+        expect(text).toContain("complete checkout in the Hosted Portal: https://portal.try.getaxonflow.com/hosted/start");
+        expect(text).not.toContain("checkout.stripe.com");
       } finally {
         warn.mockRestore();
       }

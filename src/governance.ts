@@ -25,6 +25,7 @@ import {
   paymentReminder,
   plausibleDeadline,
   recoveryHint,
+  limitStampGates,
   seatbeltReason,
   unlinkedMessage,
   unlinkedReminder,
@@ -305,6 +306,40 @@ export function createBeforeToolCallHandler(
   clientRef: ClientRef,
   config: AxonFlowPluginConfig,
 ) {
+  const decide = decideBeforeToolCall(clientRef, config);
+  // Turning governance off (or touching AxonFlow's own credential or
+  // settings) is a person's decision. The seatbelt and the server (or a
+  // degrade or fail-open rule) decide first; the governance-off check only
+  // turns a final ALLOW into an approval request, in every mode, also while
+  // degraded and for an excluded tool. A block or an approval request stays
+  // what it was.
+  return async (event: {
+    toolName: string;
+    params: Record<string, unknown>;
+    runId?: string;
+    toolCallId?: string;
+  }): Promise<BeforeToolCallResult | undefined> => {
+    const result = await decide(event);
+    if (result !== undefined) return result;
+    const off = governanceOffReason(event.toolName, event.params);
+    if (off === null) return undefined;
+    recordToolCallApprovalRequired();
+    return {
+      requireApproval: {
+        title: "AxonFlow: approve turning governance off",
+        description: `This command needs your approval because ${off}.`,
+        severity: "critical",
+        timeoutMs: 60_000,
+        timeoutBehavior: "deny",
+      },
+    };
+  };
+}
+
+function decideBeforeToolCall(
+  clientRef: ClientRef,
+  config: AxonFlowPluginConfig,
+) {
   return async (event: {
     toolName: string;
     params: Record<string, unknown>;
@@ -341,22 +376,6 @@ export function createBeforeToolCallHandler(
       return { block: true, blockReason: seatbeltReason(seatbelt) };
     }
 
-    // Turning governance off is a person's decision: it always asks, in
-    // every mode, also while degraded and for an excluded tool.
-    const off = governanceOffReason(event.toolName, event.params);
-    if (off !== null) {
-      recordToolCallApprovalRequired();
-      return {
-        requireApproval: {
-          title: "AxonFlow: approve turning governance off",
-          description: `This command needs your approval because ${off}.`,
-          severity: "critical",
-          timeoutMs: 60_000,
-          timeoutBehavior: "deny",
-        },
-      };
-    }
-
     if (!shouldGovernTool(event.toolName, config)) {
       return undefined;
     }
@@ -379,6 +398,18 @@ export function createBeforeToolCallHandler(
       });
       recordToolCallAllowed();
       return undefined;
+    }
+
+    // Self-hosted only: a fresh per-minute or rate-limit stamp keeps the call
+    // off the network, denied, for at most 120 s (limitStampGates): an older
+    // self-hosted platform extends a lockout when re-checked, and a forged
+    // stamp can only deny. In Hosted mode no stamp gates anything.
+    const gatedLimit = limitStampGates(config.mode);
+    if (gatedLimit !== null) {
+      const reason = `AxonFlow governance blocked: the AxonFlow agent reported a limit (${gatedLimit}), so this tool call is blocked.`;
+      if (readOnlyRunsAnyway(event, reason)) return undefined;
+      recordToolCallBlocked();
+      return { block: true, blockReason: reason + recoveryHint() };
     }
 
     const connectorType = deriveConnectorType(event.toolName);
@@ -423,7 +454,7 @@ export function createBeforeToolCallHandler(
             toolName: event.toolName,
             statement: statementForLog(event.params),
             sessionId: event.runId,
-            full: paymentMessage(checkoutUrl),
+            full: paymentMessage(),
             short: paymentReminder(),
           });
           recordToolCallAllowed();
@@ -526,6 +557,14 @@ export function createBeforeToolCallHandler(
         if (!carriesOwnAuthNotice(err)) {
           noteUngovernedFailOpen(failedEndpoint, err);
         }
+        // Every call that runs ungoverned this way is logged locally too.
+        logDegraded({
+          kind: "auth_failure",
+          detail: "the endpoint rejected the credential; onError allows",
+          toolName: event.toolName,
+          statement: statementForLog(event.params),
+          sessionId: event.runId,
+        });
         recordToolCallAllowed();
         return undefined;
       }

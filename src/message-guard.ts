@@ -23,10 +23,11 @@ import {
   isAxonFlowAuthError,
 } from "./governance.js";
 import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice.js";
-import { AxonFlowInsecureTransportError, safeHttpsUrlForDisplay } from "./transport.js";
+import { AxonFlowInsecureTransportError } from "./transport.js";
 import {
   limitMessage,
   limitReminder,
+  limitStampGates,
   noteDegraded,
   paymentMessage,
   paymentReminder,
@@ -100,6 +101,14 @@ export function createMessageSendingHandler(
       return undefined;
     }
 
+    // Self-hosted only: a fresh per-minute or rate-limit stamp keeps the scan
+    // off the network for at most 120 s, and the message is cancelled
+    // (limitStampGates). In Hosted mode no stamp gates anything.
+    if (limitStampGates(config.mode) !== null) {
+      recordMessageCancelled();
+      return { cancel: true };
+    }
+
     let check;
     try {
       check = await clientRef.current.mcpCheckOutput(
@@ -117,13 +126,12 @@ export function createMessageSendingHandler(
       // Hosted, no active plan (402): sent unscanned, warned and logged, like
       // a limit. Self-hosted keeps the cancel.
       if (config.mode === "community-saas" && isAxonFlowPaymentRequired(err)) {
-        const checkoutUrl = safeHttpsUrlForDisplay((err as { checkoutUrl?: unknown }).checkoutUrl);
         noteDegraded({
           kind: "limit",
           detail: "payment_required",
           toolName: "message_sending",
           statement: event.content,
-          full: paymentMessage(checkoutUrl),
+          full: paymentMessage(),
           short: paymentReminder(),
         });
         return undefined;

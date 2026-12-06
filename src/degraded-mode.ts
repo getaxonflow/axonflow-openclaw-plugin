@@ -28,7 +28,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { axonflowConfigDir } from "./cache-dir.js";
+import { axonflowCacheDir, axonflowConfigDir } from "./cache-dir.js";
 import { VERSION } from "./version.js";
 
 /** This plugin's id, as `openclaw plugins disable` names it. */
@@ -44,7 +44,7 @@ const SHELL_TOOLS = new Set(["exec", "bash", "shell"]);
  */
 const READ_ONLY_TOOLS = new Set(["read", "ls", "find", "grep"]);
 
-export type DegradedKind = "unlinked" | "limit" | "seatbelt" | "host_management" | "read_only";
+export type DegradedKind = "unlinked" | "limit" | "seatbelt" | "host_management" | "read_only" | "auth_failure";
 
 // --- catastrophic-command seatbelt -----------------------------------------
 
@@ -269,9 +269,17 @@ export function isHostManagementCommand(toolName: string, params: Record<string,
  * found inside `bash -c`, `eval` or a chain; a false match only asks.
  */
 export function governanceOffReason(toolName: string, params: Record<string, unknown> | undefined): string | null {
+  const filePath = FILE_WRITE_TOOLS.has(toolName.trim().toLowerCase()) ? fileToolPath(params) : "";
+  if (filePath !== "") {
+    const p = normalizePaths(filePath);
+    if (touchesConfig(p)) return "it changes AxonFlow's saved credential or settings";
+    if (p.includes(`/extensions/${PLUGIN_ID}/`) || p.endsWith(`/extensions/${PLUGIN_ID}`)) return "it changes the installed AxonFlow plugin";
+    return null;
+  }
   const cmd = shellCommandOf(toolName, params);
   if (cmd === "") return null;
-  const text = cmd.replace(/["'\\]/g, "");
+  const text = normalizePaths(cmd.replace(/["'\\]/g, ""));
+  if (touchesConfig(text)) return "it touches AxonFlow's saved credential or settings";
   if (/\bopenclaw\s+plugins?\s+(disable|uninstall|remove|rm|delete)\b/.test(text) && text.includes(PLUGIN_ID)) {
     return "it disables or removes the AxonFlow plugin";
   }
@@ -282,6 +290,53 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
     return "it changes the installed AxonFlow plugin";
   }
   return null;
+}
+
+/** OpenClaw's file-writing tools, whose target path is checked like a command. */
+const FILE_WRITE_TOOLS = new Set(["write", "edit", "apply_patch", "multiedit", "multi_edit"]);
+
+function fileToolPath(params: Record<string, unknown> | undefined): string {
+  for (const k of ["path", "file_path", "filePath", "file"]) {
+    const v = params?.[k];
+    if (typeof v === "string" && v !== "") return v;
+  }
+  return "";
+}
+
+/**
+ * The text with the home directory spelled out (`~/`, `$HOME`, `${HOME}`)
+ * and every path's `//`, `/./` and `x/../` collapsed, so a protected path is
+ * matched however it is written.
+ */
+export function normalizePaths(text: string, home: string = os.homedir()): string {
+  let t = text.split("${HOME}").join(home).split("$HOME").join(home);
+  t = t.replace(/(^|[\s=:'"])~\//g, (_m, pre: string) => `${pre}${home}/`);
+  for (;;) {
+    const prev = t;
+    t = t.replace(/\/\/+/g, "/").replace(/\/\.\//g, "/").replace(/\/\.$/, "/")
+      .replace(/\/[^/\s]+\/\.\.\//, "/").replace(/\/[^/\s]+\/\.\.(\s|$)/, "/$1");
+    if (t === prev) return t;
+  }
+}
+
+/**
+ * True when the (normalized) text names AxonFlow's config directory (its
+ * credentials, settings and local log) or one of its files by name. Reading,
+ * moving, chmod-ing or editing anything there can turn a linked install into
+ * an unlinked one, so it is the person's to do.
+ */
+function touchesConfig(text: string): boolean {
+  const dir = normalizePaths(axonflowConfigDir()).replace(/\/+$/, "");
+  if (dir !== "" && dir !== "/") {
+    let i = text.indexOf(dir);
+    while (i !== -1) {
+      const next = text.charAt(i + dir.length);
+      if (next === "" || next === "/" || /[\s;&|)<>`'"]/.test(next)) return true;
+      i = text.indexOf(dir, i + 1);
+    }
+  }
+  if (/(^|[^A-Za-z0-9_])AXONFLOW_CONFIG_DIR([^A-Za-z0-9_]|$)/.test(text)) return true;
+  return /(^|[^A-Za-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json)([^A-Za-z0-9_.-]|$)/.test(text);
 }
 
 export function isReadOnlyTool(toolName: string): boolean {
@@ -370,13 +425,12 @@ export function unlinkedReminder(): string {
 export const HOSTED_PORTAL_URL = "https://portal.try.getaxonflow.com/hosted/start";
 
 /**
- * Hosted answered 402 (no active plan). `checkoutUrl` is shown only when the
- * caller has already checked it is a well-formed https URL with no
- * credentials in it; otherwise the Portal is named.
+ * Hosted answered 402 (no active plan). The warning names the Hosted Portal,
+ * never a URL from the server's answer (the same text as every AxonFlow
+ * plugin).
  */
-export function paymentMessage(checkoutUrl: string | null): string {
-  const fix = checkoutUrl !== null ? `complete checkout: ${checkoutUrl}` : `complete checkout in the Hosted Portal: ${HOSTED_PORTAL_URL}`;
-  return `AxonFlow governance is OFF: this Hosted account has no active plan. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ${degradedLogPath()}. To turn governance on, ${fix}.`;
+export function paymentMessage(): string {
+  return `AxonFlow governance is OFF: this Hosted account has no active plan. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ${degradedLogPath()}. To turn governance on, complete checkout in the Hosted Portal: ${HOSTED_PORTAL_URL}.`;
 }
 
 export function paymentReminder(): string {
@@ -427,6 +481,43 @@ export function plausibleDeadline(
   const maxAheadMs = limitType === "per_minute" ? 120_000 : 32 * 24 * 3600_000;
   if (stamp.deadlineMs <= nowMs || stamp.deadlineMs - nowMs > maxAheadMs) return null;
   return stamp.deadlineMs;
+}
+
+/**
+ * Self-hosted only: the limit type when the throttle stamp should keep this
+ * call off the network, else null. In Hosted mode no stamp gates (every call
+ * is checked, and only the server's answer to it degrades it). Only a
+ * per-minute or plain rate limit gates, so a real per-minute back-off is not
+ * re-sent into the limiter, and only for at most 120 s: from when the stamp
+ * was written AND before its own deadline. Every other stamp (a day- or
+ * month-long limit, a feature or object-count limit) gates nothing. A gated
+ * self-hosted call is denied, so a stamp written by hand can only deny, for
+ * two minutes at most. (Same rule as every AxonFlow plugin's
+ * axonflow_limit_stamp_gates.)
+ */
+export function limitStampGates(
+  mode: string | undefined,
+  cacheDir: string = axonflowCacheDir(),
+  nowMs: number = Date.now(),
+): string | null {
+  if (mode === "community-saas" || !cacheDir) return null;
+  const file = path.join(cacheDir, "throttle-until");
+  let raw: string;
+  let mtimeMs: number;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+    mtimeMs = fs.statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
+  const [epochRaw = "", limitType = ""] = (raw.split(/\r?\n/, 1)[0] ?? "").split(/\s+/);
+  if (limitType !== "per_minute" && limitType !== "rate_limited") return null;
+  const windowMs = 120_000;
+  if (!Number.isFinite(mtimeMs) || mtimeMs > nowMs || nowMs - mtimeMs > windowMs) return null;
+  if (!/^[0-9]{1,12}$/.test(epochRaw)) return null;
+  const deadlineMs = parseInt(epochRaw, 10) * 1000;
+  if (deadlineMs <= nowMs || deadlineMs > nowMs + windowMs) return null;
+  return limitType;
 }
 
 export function limitMessage(limitType: string, deadlineMs: number | null): string {

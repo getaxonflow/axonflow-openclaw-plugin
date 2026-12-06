@@ -275,9 +275,12 @@ describe("upgrade-prompt", () => {
           "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets. It resets at 2099-12-31T23:59:59Z.",
         ]);
         expect(infos.join("\n")).not.toMatch(/Pro|2,000|payments\.example\.invalid/);
-        // Throttle stamp present + future-dated.
+        // Throttle stamp present + future-dated. The fixture resets in 2099,
+        // further ahead than any real limit (32 days), so the bounded read
+        // ignores it and the next call re-checks over the network.
         expect(fs.existsSync(path.join(cache, "throttle-until"))).toBe(true);
-        expect(isThrottleActive(cache, Date.now())).toBe(true);
+        expect(fs.readFileSync(path.join(cache, "throttle-until"), "utf8")).toMatch(/^\d+ daily_quota/);
+        expect(isThrottleActive(cache, Date.now())).toBe(false);
       } finally {
         rmCacheDir(cache);
       }
