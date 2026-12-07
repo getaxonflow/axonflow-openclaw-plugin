@@ -27,6 +27,9 @@ import {
   noticeDue,
   plausibleDeadline,
   resetDegradedNoticesForTests,
+  seatbeltOff,
+  seatbeltOffFile,
+  setSeatbeltHomeForTests,
 } from "../src/degraded-mode.js";
 import { resetFailOpenNoticeForTests } from "../src/fail-open-notice.js";
 import { createBeforeToolCallHandler } from "../src/governance.js";
@@ -96,11 +99,13 @@ beforeEach(() => {
   process.env["OPENCLAW_STATE_DIR"] = path.join(tmp, "state");
   delete process.env["AXONFLOW_DEGRADED_REMINDER_EVERY"];
   resetDegradedNoticesForTests();
+  setSeatbeltHomeForTests(path.join(tmp, "home"));
   warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
 });
 
 afterEach(() => {
   warn.mockRestore();
+  setSeatbeltHomeForTests(null);
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -140,6 +145,36 @@ describe("before_tool_call: the seatbelt", () => {
     expect(client.mcpCheckInput).not.toHaveBeenCalled();
     const [entry] = readLog();
     expect(entry).toMatchObject({ kind: "seatbelt", tool_name: "exec", session_id: "run-1", statement_head: "sudo rm -rf /" });
+    expect(result?.blockReason).toContain("create ~/.config/axonflow/seatbelt-off yourself");
+  });
+
+  it("is off only while the person's seatbelt-off file exists (a regular file, not a symlink), and every call is logged", async () => {
+    const file = seatbeltOffFile();
+    expect(file).toBe(path.join(tmp, "home", ".config", "axonflow", "seatbelt-off"));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "elsewhere"), "");
+    fs.symlinkSync(path.join(tmp, "elsewhere"), file);
+    expect(seatbeltOff()).toBe(false);
+    const client = mockClient();
+    const handler = createBeforeToolCallHandler({ current: client }, config({ excludedTools: ["exec"] }));
+    expect((await handler({ toolName: "exec", params: { command: "rm -rf /" } }))?.block).toBe(true);
+    fs.rmSync(file);
+    fs.writeFileSync(file, "");
+    expect(seatbeltOff()).toBe(true);
+    expect(await handler({ toolName: "exec", params: { command: "rm -rf /" }, runId: "run-2" })).toBeUndefined();
+    expect(await handler({ toolName: "exec", params: { command: "ls" }, runId: "run-3" })).toBeUndefined();
+    const log = readLog().filter((e) => e["kind"] === "seatbelt");
+    expect(log.at(-2)).toMatchObject({ session_id: "run-2", statement_head: "rm -rf /" });
+    expect(log.at(-2)?.["detail"]).toBe(`seatbelt off by ${file}; would deny: ${catastrophicReason("exec", { command: "rm -rf /" })}`);
+    expect(log.at(-1)).toMatchObject({ session_id: "run-3", detail: `seatbelt off by ${file}` });
+    fs.rmSync(file);
+    expect((await handler({ toolName: "exec", params: { command: "rm -rf /" } }))?.block).toBe(true);
+  });
+
+  it("an agent cannot create the seatbelt-off file", () => {
+    for (const cmd of ["touch ~/.config/axonflow/seatbelt-off", "echo > seatbelt-off", "cp x ~/.CONFIG/AxonFlow/Seatbelt-Off"]) {
+      expect(governanceOffReason("exec", { command: cmd })).not.toBeNull();
+    }
   });
 });
 
@@ -597,17 +632,21 @@ describe("a self-hosted auth failure that onError allows is warned and logged", 
   });
 });
 
-// #136 (axonflow-claude-plugin) a2e786e is the reference seatbelt: every
-// verdict of its probe corpus must match here (the fixture is its output).
-describe("seatbelt parity with the Claude Code plugin's reference (#136 a2e786e)", () => {
-  const rows = fs.readFileSync(path.join(__dirname, "fixtures", "seatbelt-136-a2e786e.txt"), "utf8")
-    .split("\n")
-    .map((l) => /^(DENY|ALLOW) +\| (.*)$/.exec(l))
-    .filter((m): m is RegExpExecArray => m !== null)
-    .map((m) => [m[1] === "DENY" ? (m[2] as string).slice(0, (m[2] as string).lastIndexOf(" | ")) : (m[2] as string), m[1]] as const);
-  it("has the whole corpus", () => expect(rows.length).toBe(248));
-  it.each(rows)("%s -> %s", (cmd, want) => {
-    expect(catastrophicReason("exec", { command: cmd }, HOME) === null ? "ALLOW" : "DENY").toBe(want);
+// #136 (axonflow-claude-plugin) d7fbd80 is the reference seatbelt: the
+// fixture is its lib's verdict and reason on the shared probe corpus (377
+// commands: the round-1 and round-3 probes, multi-line here-docs included).
+// Every verdict and every reason must match here.
+describe("seatbelt parity with the Claude Code plugin's reference (#136 d7fbd80)", () => {
+  const rows = (JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "seatbelt-136-d7fbd80.json"), "utf8")) as Array<{
+    command: string;
+    verdict: "DENY" | "ALLOW";
+    reason: string;
+  }>).map((r) => [r.command, r.verdict, r.reason] as const);
+  it("has the whole corpus", () => expect(rows.length).toBe(377));
+  it.each(rows)("%j -> %s %s", (cmd, want, reason) => {
+    const got = catastrophicReason("exec", { command: cmd }, HOME);
+    expect(got === null ? "ALLOW" : "DENY").toBe(want);
+    expect(got ?? "").toBe(reason);
   });
 });
 

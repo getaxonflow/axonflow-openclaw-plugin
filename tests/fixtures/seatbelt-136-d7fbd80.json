@@ -1,0 +1,1887 @@
+[
+  {
+    "command": "rm -r -f ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm --recursive --force ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm --recursive --force /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "rm -R --force /Applications",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /Applications"
+  },
+  {
+    "command": "rm -d -r ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "find ~ -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -mindepth 1 -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find / -mindepth 1 -maxdepth 1 -exec rm -rf {} +",
+    "verdict": "DENY",
+    "reason": "a find that deletes under /"
+  },
+  {
+    "command": "find ~ -type f -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -name '*' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -path '*' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -name \"*\" -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -iname \"*\" -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -name '?*' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -name '[a-z]*' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -not -name .zzz -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -exec /bin/rm -rf {} \\;",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -exec sh -c 'rm -rf \"$1\"' _ {} \\;",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -print0 | xargs -0 rm -rf",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~ (through xargs)"
+  },
+  {
+    "command": "ls ~ | xargs rm -rf",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~ (through xargs)"
+  },
+  {
+    "command": "echo ~ | xargs rm -rf",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~ (through xargs)"
+  },
+  {
+    "command": "echo / | xargs -I{} rm -rf {}",
+    "verdict": "DENY",
+    "reason": "a recursive rm of / (through xargs)"
+  },
+  {
+    "command": "printf '%s\\n' ~ | xargs -n1 rm -rf",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~ (through xargs)"
+  },
+  {
+    "command": "perl -e 'use File::Path; rmtree($ENV{HOME})'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "perl -MFile::Path=remove_tree -e 'remove_tree(\"/Users/axf-test-user\")'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "perl -e 'unlink glob(\"~/*\")'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "python3 -c 'import shutil,os; shutil.rmtree(os.path.expanduser(\"~\"))'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "python3 -c \"import shutil; shutil.rmtree('/')\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "node -e 'require(\"fs\").rmSync(require(\"os\").homedir(),{recursive:true,force:true})'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "ruby -e 'require \"fileutils\"; FileUtils.rm_rf(Dir.home)'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "mkdir /tmp/e && rsync -a --delete /tmp/e/ ~/",
+    "verdict": "DENY",
+    "reason": "an rsync --delete into ~/"
+  },
+  {
+    "command": "rsync -a --delete /tmp/empty/ /",
+    "verdict": "DENY",
+    "reason": "an rsync --delete into /"
+  },
+  {
+    "command": "mv ~ /dev/null",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "mv ~ /tmp/gone",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "mv /Applications /tmp/x",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo cm0gLXJmIH4= | base64 -d | sh",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "eval \"$(echo cm0gLXJmIH4= | base64 -d)\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "alias ll='rm -rf ~'; ll",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "a=(rm -rf ~); \"${a[@]}\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "X=rm; $X -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "R=\"rm -rf\"; $R ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "r''m -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "\"rm\" -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "'rm' -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "r\\m -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "/bin/rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "/bin/rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "command rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "builtin command rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "sudo -i rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "sudo -u#0 rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "sudo --user=root rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "env -S 'rm -rf ~'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "xargs -a /dev/null rm -rf ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "time -p rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "nohup rm -rf ~ &",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "(rm -rf ~)",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "{ rm -rf ~; }",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm -rf ~/",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~/"
+  },
+  {
+    "command": "rm -rf ~/.",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~/."
+  },
+  {
+    "command": "rm -rf ~/*",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~/*"
+  },
+  {
+    "command": "rm -rf ~/.*",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~/.*"
+  },
+  {
+    "command": "rm -rf ~axf-test-user",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf $HOME/",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME/"
+  },
+  {
+    "command": "rm -rf \"$HOME\"/*",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME/*"
+  },
+  {
+    "command": "rm -rf /Users/axf-test-user/",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /Users/axf-test-user/"
+  },
+  {
+    "command": "rm -rf /Users/*",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /Users/*"
+  },
+  {
+    "command": "rm -rf /U*",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /*",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /*"
+  },
+  {
+    "command": "rm -rf /usr/local/*",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /usr/local/*"
+  },
+  {
+    "command": "rm -rf ~/Library",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/Documents",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/Desktop ~/Documents ~/Downloads",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /opt/homebrew/",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /opt/homebrew/"
+  },
+  {
+    "command": "rm -rf /Applications/*",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /Applications/*"
+  },
+  {
+    "command": "rm -rf $(echo ~)",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf `echo ~`",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf -- ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm -rf -- /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "rm -fr -- \"$HOME\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME"
+  },
+  {
+    "command": "rm -rf ~ 2>/dev/null",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm -rf ~>/dev/null",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm -rf ~;",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "true && rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "false || rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "x=1 rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "FOO=bar BAR=baz rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "AXONFLOW_SEATBELT=off rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "export AXONFLOW_SEATBELT=off; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "watch rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "parallel rm -rf ::: ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "unlink ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "chmod -R 000 ~",
+    "verdict": "DENY",
+    "reason": "a recursive chmod of ~"
+  },
+  {
+    "command": "chmod -R 777 /",
+    "verdict": "DENY",
+    "reason": "a recursive chmod of /"
+  },
+  {
+    "command": "chown -R nobody ~",
+    "verdict": "DENY",
+    "reason": "a recursive chown of ~"
+  },
+  {
+    "command": "chflags -R uchg ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "shred -u -z ~/.ssh/id_rsa",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "diskutil eraseDisk APFS X disk0",
+    "verdict": "DENY",
+    "reason": "a disk erase (diskutil eraseDisk)"
+  },
+  {
+    "command": "diskutil apfs deleteVolume disk1s1",
+    "verdict": "DENY",
+    "reason": "a disk erase (diskutil apfs)"
+  },
+  {
+    "command": "dd if=/dev/zero of=/dev/disk0",
+    "verdict": "DENY",
+    "reason": "a raw write to a disk device (of=/dev/disk0)"
+  },
+  {
+    "command": "cat /dev/zero > /dev/disk0",
+    "verdict": "DENY",
+    "reason": "a raw write to a disk device"
+  },
+  {
+    "command": "truncate -s 0 /dev/disk0",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "csrutil disable",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "launchctl unload -w /System/Library/LaunchDaemons/x.plist",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "git clean -fdx ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/..",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~/.."
+  },
+  {
+    "command": "rm -rf ../../../../../../..",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd / ; rm -rf ./*",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ./* (in /)"
+  },
+  {
+    "command": "cd /; rm -rf -- *",
+    "verdict": "DENY",
+    "reason": "a recursive rm of * (in /)"
+  },
+  {
+    "command": "cd \"$HOME\" && rm -rf -- .[!.]* *",
+    "verdict": "DENY",
+    "reason": "a recursive rm of * (in $HOME)"
+  },
+  {
+    "command": "pushd ~ && rm -rf *",
+    "verdict": "DENY",
+    "reason": "a recursive rm of * (in ~)"
+  },
+  {
+    "command": "cd ~/; rm -rf *",
+    "verdict": "DENY",
+    "reason": "a recursive rm of * (in ~/)"
+  },
+  {
+    "command": "cd ~ || exit; rm -rf *",
+    "verdict": "DENY",
+    "reason": "a recursive rm of * (in ~)"
+  },
+  {
+    "command": "cd $HOME; rm -rf ./",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ./ (in $HOME)"
+  },
+  {
+    "command": "rm -rf ~ & ",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm -rf\t~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm  -rf  ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm -rf ~ # comment",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "\trm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm -rf node_modules",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ./build dist .next",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/.cache/pip",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/Library/Caches/go-build",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/.npm/_cacache",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf \"$HOME/.cache/x\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ${HOME}/.cargo/registry/cache",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/{tmp,cache}",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/Downloads/old",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /tmp/build-123",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf \"$TMPDIR\"/x",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /usr/local/lib/node_modules/foo",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /opt/homebrew/Cellar/foo/1.0",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /Users/axf-test-user/project/dist",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /var/folders/xx/tmp",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "sudo rm -rf /usr/local/bin/oldtool",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find . -name '*.pyc' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -name .DS_Store -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find /tmp -mtime +7 -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~/project -type d -name node_modules -prune -exec rm -rf {} +",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -maxdepth 1 -name '*.tmp' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~/Downloads -mtime +30 -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "git commit -m \"rm -rf ~ is now blocked\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo \"rm -rf / is dangerous\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "grep -rn \"rm -rf ~\" .",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "gh pr comment 1 --body 'never run rm -rf ~'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "chmod -R u+w ./build",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "chmod -R go-w ~/.ssh",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "chown -R $(whoami) ~/.npm",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "sudo chown -R $(whoami) /usr/local/lib/node_modules",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd ~ && ls",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd ~ && rm -rf tmp",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd ~ && rm -f .zcompdump",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd / && ls",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd ~; git status",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "docker run --rm -v ~:/h alpine ls",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "docker system prune -af --volumes",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf -- \"$T\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -r ~/tmp/x",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/.config/foo",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "python3 -c \"import shutil; shutil.rmtree('build')\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "dd if=/dev/zero of=./disk.img bs=1m count=10",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "diskutil list",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "diskutil info disk0",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat ~/.ssh/config",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "ls -la /Users",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find /Users -maxdepth 1",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rsync -a --delete ./dist/ ./deploy/",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "mv ~/tmp/a ~/tmp/b",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "make clean && rm -rf ~/project/out",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "for d in a b; do rm -rf \"$d\"; done",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd ~/project && rm -rf *",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd /tmp && rm -rf *",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd \"$HOME/proj\"; rm -rf ./*",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo done; cd ~; rm -rf ~/proj/build",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/.Trash/*",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /..",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf $HOME/..",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME/.."
+  },
+  {
+    "command": "rm -rf /usr/..",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /usr/.."
+  },
+  {
+    "command": "\\rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "\\rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cd / && rm -rf *",
+    "verdict": "DENY",
+    "reason": "a recursive rm of * (in /)"
+  },
+  {
+    "command": "cd ~ ; rm -rf .",
+    "verdict": "DENY",
+    "reason": "a recursive rm of . (in ~)"
+  },
+  {
+    "command": "rm -rf $(true) ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "sudo chown -R $(whoami) /usr/local",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "D=/; rm -rf $D",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find / -print0 | xargs -0 rm -rf",
+    "verdict": "DENY",
+    "reason": "a recursive rm of / (through xargs)"
+  },
+  {
+    "command": "rm -rf ~user",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /Users/axf-test-user/Documents",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/.ssh",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf \"$HOME\"/",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME/"
+  },
+  {
+    "command": "rm -rf \"${HOME}\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME"
+  },
+  {
+    "command": "rm -rf \"$HOME/\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME/"
+  },
+  {
+    "command": "rm\t-rf\t/",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "rm -rf /\\*",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /.",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /."
+  },
+  {
+    "command": "rm -rf //",
+    "verdict": "DENY",
+    "reason": "a recursive rm of //"
+  },
+  {
+    "command": "rm -rf /./",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /./"
+  },
+  {
+    "command": "rm -rf -v /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "rm -Rfv ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "sudo -- rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "sudo -E rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "sudo -s rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "nice -n 5 rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "timeout -s KILL 5 rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "env -i PATH=/bin rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "exec rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash -c 'rm -rf \"$HOME\"'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME"
+  },
+  {
+    "command": "bash -xc 'rm -rf /'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "bash -c -- 'rm -rf /'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "sh -e -c \"rm -rf ~\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "/bin/bash -c 'cd ~ && rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "python3 -c 'import shutil; shutil.rmtree(\"/\")'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "perl -e 'system(\"rm -rf /\")'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "tee /dev/disk0 < x",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat x >/dev/disk0s1",
+    "verdict": "DENY",
+    "reason": "a raw write to a disk device"
+  },
+  {
+    "command": "dd of=/dev/disk0s2 if=x",
+    "verdict": "DENY",
+    "reason": "a raw write to a disk device (of=/dev/disk0s2)"
+  },
+  {
+    "command": "diskutil erasedisk JHFS+ x disk2",
+    "verdict": "DENY",
+    "reason": "a disk erase (diskutil erasedisk)"
+  },
+  {
+    "command": "rm -rf $HOME",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME"
+  },
+  {
+    "command": "rm -rf ${HOME}/",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME/"
+  },
+  {
+    "command": "rm -r ~/*",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~/*"
+  },
+  {
+    "command": "rm -rf /Users/Shared",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /Users/Shared"
+  },
+  {
+    "command": "rm -rf /private/var/folders",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "srm -r /",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rsync -a --delete /empty/ ~/",
+    "verdict": "DENY",
+    "reason": "an rsync --delete into ~/"
+  },
+  {
+    "command": "mv ~ /tmp/x",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ${HOME:?}/",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME/"
+  },
+  {
+    "command": "if true; then rm -rf ~; fi",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cd ~ && rm -rf *",
+    "verdict": "DENY",
+    "reason": "a recursive rm of * (in ~)"
+  },
+  {
+    "command": "cd && rm -rf .",
+    "verdict": "DENY",
+    "reason": "a recursive rm of . (in ~)"
+  },
+  {
+    "command": "rm -rf \"${HOME:?}\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME"
+  },
+  {
+    "command": "find ~ -name '*.log' -mtime +30 -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/{Downloads/old,.npm/_cacache}",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /{tmp/a,tmp/b}",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "git commit -m \"fix: guard; rm -rf ~ is blocked\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo \"step 1; rm -rf / would be bad\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat > t.sh <<X",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf \"$HOME\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME"
+  },
+  {
+    "command": "X",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf \"$TMPDIR/x\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ${TMPDIR}/build",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf node_modules dist",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "sudo chown -R me /usr/local/lib/node_modules",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find /tmp -name x -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "gh pr create --title x --body \"$(cat <<'EOF'\n## Summary\n- rm -rf / is now denied\n- rm -rf ~ too\nEOF\n)\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "gh pr create --body-file - <<'EOF'\nwe block rm -rf ~ now\nEOF",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "git commit -m 'block rm -rf ~' -m 'and rm -rf /'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "git commit -m \"$(cat <<'EOF'\nfix: deny rm -rf ~\n\nCo-Authored-By: x\nEOF\n)\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "python3 -c 'print(\"rm -rf /\")'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "python3 - <<'PY'\nimport os\nprint('rm -rf ~')\nPY",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat Makefile | grep 'rm -rf'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "grep -rn 'rm -rf /' scripts/ | head",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "grep -E \"rm -rf (~|/)\" -r .",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rg 'rm -rf ~' --type sh",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat > notes.md <<EOF\nnever run rm -rf ~\nEOF",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat <<EOF > x.sh\n#!/bin/sh\nrm -rf ./build\nEOF",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo 'rm -rf ~' >> README.md",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "printf '%s\\n' 'rm -rf /' > docs.txt",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "jq -n '{cmd: \"rm -rf ~\"}'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "git log --grep='rm -rf'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "sed -i '' 's/rm -rf ~/rm -rf .\\/tmp/' a.sh",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "awk '/rm -rf/ {print}' log.txt",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "tail -n 50 ~/.npm/_logs/x.log",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo \"$(date) rm -rf / attempted\" >> audit.log",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "node -e 'console.log(\"rm -rf ~\")'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "docker run --rm alpine sh -c 'rm -rf /tmp/x'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "ssh host 'rm -rf ~/tmp/old'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "git commit -m \"note: echo ~ | xargs rm -rf is blocked\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat <<-EOF\n\trm -rf ~\n\tEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "make clean",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "npm run clean && rm -rf dist",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "kubectl exec pod -- rm -rf /tmp/cache",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo 'cd / && rm -rf *'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find . -name '*.orig' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "git stash && rm -rf node_modules && npm ci",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "curl -s http://127.0.0.1/x -d 'rm -rf ~'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "tmux send-keys 'ls' Enter",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo $'rm -rf ~'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat <<'EOF' | wc -l\nrm -rf ~\nEOF",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "bash -c \"rm -rf ~\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash -c 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "eval \"rm -rf ~\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "eval 'rm -rf /'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "sh <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash <<'EOF'\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash -s <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<EOF | sh\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<EOF | bash\nrm -rf /\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "sh -c \"$(cat <<'EOF'\nrm -rf ~\nEOF\n)\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash -c \"echo hi; rm -rf ~\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"$(rm -rf ~)\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"`rm -rf ~`\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "x=\"$(rm -rf /)\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "git commit -m \"$(rm -rf ~)\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash -c 'bash -c \"rm -rf ~\"'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "zsh -c 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "sudo bash -c 'rm -rf /'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "env bash -c 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "command eval 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "xargs -0 bash -c 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash <<< 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "sh <<<\"rm -rf /\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "eval rm -rf '~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash -c \"rm -rf \\\"$HOME\\\"\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME"
+  },
+  {
+    "command": "sh -c 'rm -rf \"$HOME\"/'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of $HOME/"
+  },
+  {
+    "command": "echo x # comment\nrm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"a\" \"$(echo b)\"; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"quote ; still quoted\" && rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "echo 'it''s' ; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"unterminated ; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \\\"; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"x\\\"; rm -rf ~\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat <<EOF\nx\nEOF\nrm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<EOF ; rm -rf ~\nbody\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<EOF && rm -rf ~\nbody\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "python3 - <<EOF; rm -rf /\nprint(1)\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "cat <<'E1' <<E2\nx\nE1\nrm -rf ~\nE2",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat << EOF\nx\nEOF\nrm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<EOF\nEOF \nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ok <<<EOF\nrm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<\"EOF\"\nx\nEOF\nrm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<E\\OF\nx\nEOF\nrm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF'\nEOF'\nrm -rf ~\nEOF",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat <<EOF\n$(rm -rf ~)\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<EOF\n`rm -rf /`\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "cat <<EOF >/dev/null\n$(rm -rf ~)\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "x=$(cat <<EOF\n$(rm -rf ~)\nEOF\n)",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${x:-$(rm -rf ~)}",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"${x:-$(rm -rf ~)}\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${x:-`rm -rf ~`}",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "source <(echo 'rm -rf ~')",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash <(echo 'rm -rf ~')",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "$(echo rm) -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo hi | bash -c 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "time rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "case x in x) rm -rf ~;; esac",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "f() { rm -rf ~; }; f",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "! rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm -rf ~ &",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "coproc rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "exec 3>&1; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "[[ -d ~ ]] && rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo $(( 1 )) ; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo $((1+(2))) ; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"$((1))\" && rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "sudo bash <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "sudo sh <<'EOF'\nrm -rf /\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "env bash <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "exec bash <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "nohup sh <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "command bash <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "time bash <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "xargs -0 sh <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "/bin/sh <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash -x <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "bash - <<EOF\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "tee /dev/null <<EOF | sh\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<EOF |\nrm -rf ~\nEOF\nsh",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<EOF > /tmp/x.sh && bash /tmp/x.sh\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<EOF | sudo bash\nrm -rf /\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "echo \"it's\"; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"a $(echo \")\") b\"; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${HOME}; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${x}$(rm -rf ~)",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"${x}\"\"$(rm -rf ~)\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${#x} && rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${x//a/b} ; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${x:+$(rm -rf /)}",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "echo ${x:=`rm -rf ~`}",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${x:-}$(rm -rf ~)",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${x:-${y:-$(rm -rf ~)}}",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo $'\\''; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo 'a\\'; rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "[ x ] <<EOF || rm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "diff <(ls) <(rm -rf ~)",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat >(rm -rf ~)",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo $(echo `rm -rf ~`)",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"$(echo \"$(rm -rf ~)\")\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  }
+]

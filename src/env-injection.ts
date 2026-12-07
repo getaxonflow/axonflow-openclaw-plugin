@@ -39,7 +39,8 @@ export interface InjectedEnv {
   trustedEnvFile: string;
 }
 
-function realHome(): string {
+/** The account database's home directory, which `$HOME` cannot move. */
+export function realHome(): string {
   try {
     const h = os.userInfo().homedir;
     if (h && path.isAbsolute(h)) return h;

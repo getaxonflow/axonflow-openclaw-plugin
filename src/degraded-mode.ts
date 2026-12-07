@@ -27,6 +27,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { realHome } from "./env-injection.js";
 
 import { axonflowCacheDir, axonflowConfigDir } from "./cache-dir.js";
 import { VERSION } from "./version.js";
@@ -90,7 +91,7 @@ function protectedTarget(word: string, home: string): boolean {
 
 const WRAPPERS = new Set([
   "sudo", "doas", "command", "nohup", "nice", "time", "exec", "builtin", "env", "xargs",
-  "caffeinate", "timeout", "gtimeout",
+  "caffeinate", "timeout", "gtimeout", "coproc", "watch",
 ]);
 /** Shell keywords that start a command list: the next word runs too. */
 const KEYWORDS = new Set(["if", "then", "do", "else", "elif", "while", "until", "!"]);
@@ -98,7 +99,7 @@ const KEYWORDS = new Set(["if", "then", "do", "else", "elif", "while", "until", 
 const WRAPPER_VALUE_OPTS = new Set([
   "sudo:-u", "sudo:-g", "sudo:-h", "sudo:-p", "sudo:-C", "sudo:-U", "sudo:-r", "sudo:-t", "sudo:-D", "sudo:-T",
   "doas:-u", "doas:-C", "env:-u", "env:-C", "env:-S", "env:-P", "timeout:-s", "timeout:-k", "gtimeout:-s",
-  "gtimeout:-k", "nice:-n", "xargs:-I", "xargs:-n", "xargs:-P", "xargs:-L", "xargs:-s", "xargs:-E", "xargs:-d",
+  "gtimeout:-k", "nice:-n", "watch:-n", "xargs:-I", "xargs:-n", "xargs:-P", "xargs:-L", "xargs:-s", "xargs:-E", "xargs:-d",
 ]);
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish", "eval"]);
 /** Taking ownership of Homebrew's prefix is its documented fix, not damage. */
@@ -153,7 +154,9 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
   }
   if (i >= n) return null;
   // r\m runs rm: backslashes inside the command word are quoting only.
-  const base = words[i]!.replace(/\\/g, "").replace(/^[\s\S]*\//, "");
+  let base = words[i]!.replace(/\\/g, "").replace(/^[\s\S]*\//, "");
+  // A command word built at run time ($(echo rm), $X, ${RM:-rm}) may be rm.
+  if (words[i]!.startsWith("__AXF_SUB__") || words[i]!.startsWith("$")) base = "rm";
 
   if (SHELLS.has(base)) {
     if (depth >= 3) return null;
@@ -241,10 +244,6 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
     for (let k = i + 1; k < n; k++) {
       const w = words[k]!;
       if (FIND_FILTERS.has(w)) {
-        // A name or path filter narrows the find to matching entries (find ~
-        // -name .DS_Store -delete), unless the pattern matches everything.
-        const pat = words[k + 1] ?? "";
-        if (!(pat === "" || pat === "*" || pat === ".*" || pat === "*/*")) filtered = true;
         k += 1;
       } else if (w === "-delete") {
         destructive = true;
@@ -257,9 +256,41 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
         rootHit = w;
       }
     }
+    if (findFiltered(words.slice(i + 1))) filtered = true;
     return destructive && rootHit !== "" && !filtered ? `a find that deletes under ${rootHit}` : null;
   }
   return null;
+}
+
+/**
+ * A find name or path test that narrows the walk to specific entries: a
+ * fixed name (.DS_Store, __pycache__) or a pattern that ends in a literal
+ * part with a letter or digit after its last wildcard (*.pyc,
+ * *\/node_modules, *~). A pattern of wildcards and classes only (*, .*, ?*,
+ * [a-z]*, *\/*) matches nearly everything: not a filter. A -regex counts only
+ * as ".*" plus such a literal tail (.*\.pyc).
+ */
+function findAnchored(test: string, pat: string): boolean {
+  if (pat === "") return false;
+  if (test === "-regex" || test === "-iregex") {
+    return /^\.\*(\\\.|\/)?[A-Za-z0-9_~-]+((\\\.|\/)[A-Za-z0-9_~-]+)*\$?$/.test(pat);
+  }
+  const m = /^.*[\]*?[](.*)$/.exec(pat);
+  const tail = m ? (m[1] ?? "") : pat;
+  return /[A-Za-z0-9_~-]/.test(tail);
+}
+
+/** A find with an anchored name or path test and no -not, !, -o or -or (which could widen it). */
+function findFiltered(args: string[]): boolean {
+  if (args.some((w) => w === "-not" || w === "!" || w === "\\!" || w === "-o" || w === "-or")) return false;
+  let anchored = false;
+  for (let k = 0; k < args.length; k++) {
+    if (FIND_FILTERS.has(args[k]!)) {
+      if (findAnchored(args[k]!, args[k + 1] ?? "")) anchored = true;
+      k += 1;
+    }
+  }
+  return anchored;
 }
 
 /** The first protected path that echo, printf or ls prints, or that an unfiltered find walks; "" otherwise. */
@@ -268,7 +299,7 @@ function listsProtected(seg: string, home: string): string {
   if (words.length === 0) return "";
   const b = words[0]!.replace(/^[\s\S]*\//, "");
   if (b !== "echo" && b !== "printf" && b !== "ls" && b !== "find") return "";
-  if (b === "find" && words.some((w) => w === "-name" || w === "-iname" || w === "-path" || w === "-ipath" || w === "-regex")) return "";
+  if (b === "find" && findFiltered(words.slice(1))) return "";
   for (let k = 1; k < words.length; k++) {
     const w = words[k]!;
     if (w.startsWith("-")) continue;
@@ -278,26 +309,31 @@ function listsProtected(seg: string, home: string): string {
 }
 
 /**
- * Here-doc bodies are data, not commands: drop them, unless a shell reads
- * the here-doc (bash <<EOF runs its body). (The first awk of the bash.)
+ * Here-doc bodies are data only when nothing can run them: the delimiter is
+ * fully quoted (<<'EOF' or <<"EOF": no expansion inside), and no shell,
+ * interpreter or wrapper word appears in the command outside the bodies
+ * (bash <<EOF, cat <<EOF | sh, sudo/env/exec bash, sh -c "$(cat <<EOF)",
+ * cat <<EOF > x.sh && bash x.sh). Any other body is scanned as commands. A
+ * delimiter with a backslash or partial quoting counts as unquoted. (The
+ * first awk of the bash.)
  */
 function dropHereDocBodies(cmd: string): string[] {
-  const out: string[] = [];
+  const L = cmd.split("\n");
+  const body: boolean[] = [];
+  const qd: boolean[] = [];
+  const delim: boolean[] = [];
   let skip = "";
   let strip = false;
-  let keep = false;
-  for (const s of cmd.split("\n")) {
+  let quoted = false;
+  for (let i = 0; i < L.length; i++) {
+    const s = L[i]!;
     if (skip !== "") {
       const t = strip ? s.replace(/^\t+/, "") : s;
-      if (t === skip) {
-        skip = "";
-        if (!keep) continue;
-      }
-      if (!keep) continue;
-      out.push(s);
+      body[i] = true;
+      qd[i] = quoted;
+      if (t === skip) { skip = ""; delim[i] = true; }
       continue;
     }
-    out.push(s);
     let p = s.indexOf("<<");
     while (p >= 0 && (s.charAt(p + 2) === "<" || (p > 0 && s.charAt(p - 1) === "<"))) {
       p = s.indexOf("<<", p + 3);
@@ -307,15 +343,28 @@ function dropHereDocBodies(cmd: string): string[] {
       strip = false;
       if (rest.startsWith("-")) { strip = true; rest = rest.slice(1); }
       rest = rest.replace(/^[ \t]*/, "");
-      const m = /^["']?[A-Za-z_][A-Za-z0-9_]*["']?/.exec(rest);
-      if (m) {
-        skip = m[0].replace(/["']/g, "");
-        const parts = s.slice(0, p).split(/[;&|(]/);
-        const last = (parts[parts.length - 1] ?? "").replace(/^[ \t]*/, "");
-        const b = (last.split(/[ \t]+/)[0] ?? "").replace(/^[\s\S]*\//, "");
-        keep = /^(bash|sh|zsh|dash|ksh)$/.test(b);
+      quoted = false;
+      const mq = /^'[A-Za-z_][A-Za-z0-9_]*'/.exec(rest) ?? /^"[A-Za-z_][A-Za-z0-9_]*"/.exec(rest);
+      if (mq) {
+        skip = mq[0].slice(1, -1);
+        quoted = true;
+      } else {
+        const mu = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest);
+        if (mu) {
+          const nx = rest.charAt(mu[0].length);
+          if (nx !== "\\" && nx !== "'" && nx !== '"') skip = mu[0];
+        }
       }
     }
+  }
+  let outside = "";
+  for (let i = 0; i < L.length; i++) if (!body[i]) outside += ` ${L[i]} `;
+  outside = outside.replace(/[;&|()`$<>\t]/g, " ");
+  const shellword = /(^|[ /])(sh|bash|zsh|dash|ksh|fish|eval|source|\.|exec|xargs|sudo|doas|env|nohup|command|time|watch|parallel|coproc)( |$)/.test(outside);
+  const out: string[] = [];
+  for (let i = 0; i < L.length; i++) {
+    if (body[i] && (delim[i] || (qd[i] && !shellword))) continue;
+    out.push(L[i]!);
   }
   return out;
 }
@@ -335,6 +384,7 @@ function simpleCommands(line: string): string[] {
   const buf: string[] = [""];
   const typ: string[] = [""];
   const par: number[] = [0];
+  const bd: number[] = [0];
   let extra = "";
   for (let i = 0; i < n; i++) {
     const c = line.charAt(i);
@@ -345,13 +395,17 @@ function simpleCommands(line: string): string[] {
       buf[d] += c + nx; i++; continue;
     }
     if (cq === "'") { if (c === "'") q[d] = ""; buf[d] += c; continue; }
-    if (c === "$" && nx === "{") {
-      const j = line.indexOf("}", i);
-      if (j >= 0) { buf[d] += line.slice(i, j + 1); i = j; continue; }
-    }
+    // $'...' (ANSI-C): a backslash escapes the next character, so \' does not
+    // close it (the backslash case above already copied escapes).
+    if (cq === "A") { if (c === "'") q[d] = ""; buf[d] += c; continue; }
+    if (c === "$" && nx === "'") { q[d] = "A"; buf[d] += "$'"; i++; continue; }
+    // ${...} stays one word, but what is inside is code: a $( ) or backtick in
+    // it (${x:-$(rm -rf ~)}) is its own command.
+    if (c === "$" && nx === "{") { bd[d] = (bd[d] ?? 0) + 1; buf[d] += "${"; i++; continue; }
+    if (c === "}" && (bd[d] ?? 0) > 0) { bd[d]! -= 1; buf[d] += "}"; continue; }
     if ((c === "$" && nx === "(") || (c === "`" && typ[d] !== "`")) {
       if (c === "$") i++;
-      d++; q[d] = ""; buf[d] = ""; par[d] = 0; typ[d] = c === "`" ? "`" : "$";
+      d++; q[d] = ""; buf[d] = ""; par[d] = 0; bd[d] = 0; typ[d] = c === "`" ? "`" : "$";
       continue;
     }
     if (c === "`" && typ[d] === "`" && cq === "") {
@@ -371,8 +425,25 @@ function simpleCommands(line: string): string[] {
     if (";|&{}\r\n".includes(c)) { buf[d] += "\n"; continue; }
     buf[d] += c;
   }
+  let open = d > 0;
+  for (let k = 0; k <= d; k++) if (q[k] !== "") open = true;
   while (d > 0) { extra += buf[d] + "\n"; d--; }
-  return (buf[0] + "\n" + extra).split("\n").map((s) => s.replace(/^[ \t\r\f\v]*!/, ""));
+  const lines = (buf[0] + "\n" + extra).split("\n");
+  // A quote left open, or a shell, interpreter or wrapper word anywhere
+  // (bash <<< "...", sh -c "...", source <(echo ...), ... | sh): the quoted
+  // text may run too, so it is also read with every quote dropped and split
+  // on every separator, and a leading echo or printf (whose output a shell
+  // would run) is dropped.
+  const t = line.replace(/["'\\]/g, "").replace(/[;&|()`$<>{}\t\r\n]/g, " ");
+  const sw = /[ /](sh|bash|zsh|dash|ksh|fish|eval|source|\.|exec|xargs|sudo|doas|env|nohup|command|time|watch|parallel|coproc) /.test(` ${t} `);
+  if (open || sw) {
+    const fb = line.replace(/["'\\]/g, "").replace(/[;&|(){}<>`\r]/g, "\n");
+    for (const f of fb.split("\n")) {
+      const x = f.replace(/^[ \t]+/, "").replace(/^(echo|printf)([ \t]+-[A-Za-z]+)*[ \t]+/, "");
+      if (x !== "") lines.push(x);
+    }
+  }
+  return lines.map((s) => s.replace(/^[ \t\r\f\v]*!/, ""));
 }
 
 /** Brace lists the shell expands (~/{tmp,cache} is ~/tmp ~/cache). */
@@ -438,7 +509,33 @@ export function catastrophicReason(
 }
 
 export function seatbeltReason(rule: string): string {
-  return `AxonFlow seatbelt: blocked a catastrophic command (${rule}). This check runs locally and stays on even when AxonFlow governance is degraded.`;
+  return `AxonFlow seatbelt: blocked a catastrophic command (${rule}). This check runs locally and stays on even when AxonFlow governance is degraded. If you, not the agent, need to run it: create ~/.config/axonflow/seatbelt-off yourself in a terminal, run it, then delete that file.`;
+}
+
+/**
+ * The file a person creates to switch the seatbelt off: under the account
+ * database's home directory, never `$HOME` (a repository's `.env` can set
+ * that). There is no environment switch. The file is a protected path, so an
+ * agent's write to it is blocked; every call made while it exists is logged.
+ */
+let seatbeltHomeForTests: string | null = null;
+
+/** Tests only: the home directory seatbeltOffFile() uses (null restores it). */
+export function setSeatbeltHomeForTests(home: string | null): void {
+  seatbeltHomeForTests = home;
+}
+
+export function seatbeltOffFile(home: string = seatbeltHomeForTests ?? realHome()): string {
+  return path.join(home, ".config", "axonflow", "seatbelt-off");
+}
+
+/** True while seatbelt-off exists as a regular file (not a symlink). */
+export function seatbeltOff(home?: string): boolean {
+  try {
+    return fs.lstatSync(seatbeltOffFile(home)).isFile();
+  } catch {
+    return false;
+  }
 }
 
 // --- recovery from inside a session -----------------------------------------
@@ -580,7 +677,7 @@ function touchesConfig(text: string): boolean {
   if (/\.config|\.cache|application support|caches/.test(t) &&
       /(^|[\s=:;&|(<>`'"])axonflow(\/|$|[\s;&|)<>`'"])/.test(t)) return true;
   if (/(^|[^a-z0-9_])axonflow_(config|cache)_dir([^a-z0-9_]|$)/.test(t)) return true;
-  return /(^|[^a-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json|install-linked|trusted-env|throttle-until)([^a-z0-9_.-]|$)/.test(t);
+  return /(^|[^a-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json|install-linked|seatbelt-off|trusted-env|throttle-until)([^a-z0-9_.-]|$)/.test(t);
 }
 
 export function isReadOnlyTool(toolName: string): boolean {

@@ -26,6 +26,8 @@ import {
   plausibleDeadline,
   recoveryHint,
   limitStampGates,
+  seatbeltOff,
+  seatbeltOffFile,
   seatbeltReason,
   unlinkedMessage,
   unlinkedReminder,
@@ -380,7 +382,17 @@ function decideBeforeToolCall(
       return undefined;
     }
     const seatbelt = catastrophicReason(event.toolName, event.params);
-    if (seatbelt !== null) {
+    if (seatbeltOff()) {
+      // Switched off by the person (~/.config/axonflow/seatbelt-off): every
+      // call is logged while the file exists, naming what would be blocked.
+      logDegraded({
+        kind: "seatbelt",
+        detail: `seatbelt off by ${seatbeltOffFile()}${seatbelt !== null ? `; would deny: ${seatbelt}` : ""}`,
+        toolName: event.toolName,
+        statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
+        sessionId: event.runId,
+      });
+    } else if (seatbelt !== null) {
       logDegraded({
         kind: "seatbelt",
         detail: seatbelt,
