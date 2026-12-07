@@ -356,5 +356,13 @@ describe("registerAxonFlowGovernance", () => {
     expect(() => registerAxonFlowGovernance(api)).toThrow(
       "'clientId' is required when 'clientSecret' is set",
     );
+    // Fail closed: the failed load still registers hooks that block every
+    // tool call and cancel every message.
+    const hooks = new Map(api.on.mock.calls.map((c: unknown[]) => [c[0] as string, c[1] as (...a: unknown[]) => unknown]));
+    expect(hooks.get("before_tool_call")?.({ toolName: "exec", params: {} })).toMatchObject({
+      block: true,
+      blockReason: expect.stringContaining("the plugin failed to load (AxonFlow plugin: 'clientId' is required"),
+    });
+    expect(hooks.get("message_sending")?.({ to: "u", content: "x" })).toEqual({ cancel: true });
   });
 });

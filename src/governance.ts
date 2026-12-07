@@ -311,6 +311,45 @@ export function createBeforeToolCallHandler(
   config: AxonFlowPluginConfig,
 ) {
   const decide = decideBeforeToolCall(clientRef, config);
+  const check = beforeToolCallChecks(decide);
+  // Fail closed: an exception anywhere in the checks blocks the call. The
+  // gateway runs before_tool_call fail-closed too, but that is its setting,
+  // not ours to rely on.
+  return async (event: {
+    toolName: string;
+    params: Record<string, unknown>;
+    runId?: string;
+    toolCallId?: string;
+  }): Promise<BeforeToolCallResult | undefined> => {
+    try {
+      return await check(event);
+    } catch (err) {
+      return internalErrorBlock(event, err);
+    }
+  };
+}
+
+/** The block for a check that threw: logged, and never an allow. */
+export function internalErrorBlock(
+  event: { toolName: string; runId?: string },
+  err: unknown,
+): BeforeToolCallResult {
+  const why = String(err instanceof Error ? err.message : err).slice(0, 200);
+  try {
+    logDegraded({ kind: "seatbelt", detail: `internal error, blocked: ${why}`, toolName: event.toolName, statement: "", sessionId: event.runId });
+    recordToolCallBlocked();
+  } catch {
+    // the block stands
+  }
+  return {
+    block: true,
+    blockReason: `AxonFlow governance blocked: the plugin's checks failed (${why}), so this call is blocked. Restart the OpenClaw gateway; if it persists, reinstall the AxonFlow plugin.`,
+  };
+}
+
+function beforeToolCallChecks(
+  decide: ReturnType<typeof decideBeforeToolCall>,
+) {
   // Turning governance off (or touching AxonFlow's own credential or
   // settings) is a person's decision. The seatbelt and the server (or a
   // degrade or fail-open rule) decide first; the governance-off check only

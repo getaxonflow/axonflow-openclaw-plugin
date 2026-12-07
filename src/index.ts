@@ -147,7 +147,31 @@ export type {
  * creates the AxonFlow client, verifies connectivity, registers five
  * governance/audit hooks, and sends a telemetry ping.
  */
-export function registerAxonFlowGovernance(api: {
+type GovernanceApi = Parameters<typeof registerAxonFlowGovernanceInner>[0];
+
+/**
+ * Fail closed: if registration throws, every tool call is blocked and every
+ * message cancelled (naming the error), so a half-loaded plugin never leaves
+ * the gateway ungoverned. The error is still thrown to the gateway.
+ */
+export function registerAxonFlowGovernance(api: GovernanceApi): void {
+  try {
+    registerAxonFlowGovernanceInner(api);
+  } catch (err) {
+    const why = String(err instanceof Error ? err.message : err).slice(0, 200);
+    const reason = `AxonFlow governance blocked: the plugin failed to load (${why}), so tool calls are blocked and messages cancelled. Fix the AxonFlow plugin configuration and restart the OpenClaw gateway.`;
+    try {
+      api.on("before_tool_call", () => ({ block: true, blockReason: reason }), { priority: 1000 });
+      api.on("message_sending", () => ({ cancel: true }), { priority: 1000 });
+      api.logger.error(`[AxonFlow] ${reason}`);
+    } catch {
+      // nothing more can be done here
+    }
+    throw err;
+  }
+}
+
+function registerAxonFlowGovernanceInner(api: {
   pluginConfig?: Record<string, unknown>;
   logger: { info: (msg: string) => void; error: (msg: string) => void; warn?: (msg: string) => void };
   on: (

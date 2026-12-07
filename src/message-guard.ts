@@ -78,6 +78,34 @@ export function createMessageSendingHandler(
   clientRef: ClientRef,
   config: AxonFlowPluginConfig,
 ) {
+  const check = messageSendingChecks(clientRef, config);
+  // Fail closed: an exception anywhere in the checks cancels the message
+  // (the gateway runs message_sending fail-open).
+  return async (event: {
+    to: string;
+    content: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{ content?: string; cancel?: boolean } | undefined> => {
+    try {
+      return await check(event);
+    } catch (err) {
+      const why = String(err instanceof Error ? err.message : err).slice(0, 200);
+      try {
+        logDegraded({ kind: "seatbelt", detail: `internal error, cancelled: ${why}`, toolName: "message_sending", statement: "" });
+        console.warn(`[AxonFlow] the plugin's message checks failed (${why}), so the message was cancelled. Restart the OpenClaw gateway; if it persists, reinstall the AxonFlow plugin.`);
+        recordMessageCancelled();
+      } catch {
+        // the cancel stands
+      }
+      return { cancel: true };
+    }
+  };
+}
+
+function messageSendingChecks(
+  clientRef: ClientRef,
+  config: AxonFlowPluginConfig,
+) {
   return async (event: {
     to: string;
     content: string;

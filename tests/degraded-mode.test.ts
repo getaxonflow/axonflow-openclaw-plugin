@@ -178,6 +178,26 @@ describe("before_tool_call: the seatbelt", () => {
   });
 });
 
+describe("fail closed: an exception in the checks never allows", () => {
+  it("a tool call whose checks throw is blocked, and logged", async () => {
+    const client = mockClient();
+    const handler = createBeforeToolCallHandler({ current: client }, config());
+    const params = Object.defineProperty({}, "command", { enumerable: true, get: () => { throw new Error("boom-params"); } });
+    const result = await handler({ toolName: "exec", params, runId: "run-x" });
+    expect(result).toMatchObject({ block: true });
+    expect(String(result?.blockReason)).toContain("the plugin's checks failed (boom-params)");
+    expect(readLog().at(-1)).toMatchObject({ kind: "seatbelt", detail: "internal error, blocked: boom-params", session_id: "run-x" });
+  });
+
+  it("a message whose checks throw is cancelled", async () => {
+    const client = mockClient();
+    const guard = createMessageSendingHandler({ current: client }, config());
+    const event = Object.defineProperty({ to: "u" }, "content", { enumerable: true, get: () => { throw new Error("boom-content"); } }) as { to: string; content: string };
+    expect(await guard(event)).toEqual({ cancel: true });
+    expect(readLog().at(-1)).toMatchObject({ kind: "seatbelt", detail: "internal error, cancelled: boom-content" });
+  });
+});
+
 describe("the plugin management allow-list is exact", () => {
   const real = () => linkScriptPath();
 
