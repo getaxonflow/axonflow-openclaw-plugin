@@ -17,6 +17,7 @@ import {
   catastrophicReason,
   degradedLogPath,
   governanceOffReason,
+  setGovernanceHomeForTests,
   isHostManagementCommand,
   limitMessage,
   limitStampGates,
@@ -335,6 +336,21 @@ describe("turning governance off always asks a person", () => {
     "find ~ -name '[xyz]*' -delete", "cp -R a b", "tar xzf x.tgz", "cp x ~", "tar -C ~ -cf s.tar .", "rsync -a ~/proj/ /tmp/backup/",
   ])("does not ask: %s", (cmd) => {
     expect(governanceOffReason("exec", { command: cmd })).toBeNull();
+  });
+  // Found as a 1-in-20 failure of the bash ports: a home directory whose
+  // name holds a write verb (/home/node, /Users/ln) is not a write.
+  it.each(["/Users/ln", "/home/cp", "/Users/rm.mv"])("a home directory named %s does not make a read a write", (home) => {
+    // jest gives the test file its own process.env, which os.homedir() does
+    // not read, so the home directory is set through the test hook.
+    setGovernanceHomeForTests(home);
+    try {
+      expect(governanceOffReason("exec", { command: "cat ~/.openclaw/extensions/axonflow-governance/package.json" })).toBeNull();
+      expect(governanceOffReason("exec", { command: "ls ~/.config" })).toBeNull();
+      expect(governanceOffReason("exec", { command: "rm -r ~/.openclaw/extensions/axonflow-governance" })).toMatch(/installed AxonFlow plugin/);
+      expect(governanceOffReason("exec", { command: "mv ~/.config /tmp/c" })).toMatch(/credential or settings/);
+    } finally {
+      setGovernanceHomeForTests(null);
+    }
   });
   it("follows the tool's working directory", () => {
     const home = os.homedir();

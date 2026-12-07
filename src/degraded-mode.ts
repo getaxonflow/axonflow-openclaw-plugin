@@ -929,10 +929,19 @@ function commandReachesConfig(cmd: string, cwd: string, home: string): string | 
  * off. Matched on the whole command text (quotes removed), so it is also
  * found inside `bash -c`, `eval` or a chain; a false match only asks.
  */
+let governanceHomeForTests: string | null = null;
+/** Tests only: the home directory the governance-off check expands ~ to. */
+export function setGovernanceHomeForTests(home: string | null): void {
+  governanceHomeForTests = home;
+}
+function governanceHome(): string {
+  return governanceHomeForTests ?? os.homedir();
+}
+
 export function governanceOffReason(toolName: string, params: Record<string, unknown> | undefined): string | null {
   const filePath = FILE_WRITE_TOOLS.has(toolName.trim().toLowerCase()) ? fileToolPath(params) : "";
   if (filePath !== "") {
-    const p = normalizePaths(filePath);
+    const p = normalizePaths(filePath, governanceHome());
     if (touchesConfig(p)) return "it changes AxonFlow's saved credential or settings";
     if (p.includes(`/extensions/${PLUGIN_ID}/`) || p.endsWith(`/extensions/${PLUGIN_ID}`)) return "it changes the installed AxonFlow plugin";
     return null;
@@ -941,10 +950,10 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
   if (cmd === "") return null;
   // One reading of the command for every check: #136's canonical form.
   const canon = canonCommand(cmd);
-  const text = normalizePaths(canon);
+  const text = normalizePaths(canon, governanceHome());
   if (touchesConfig(text)) return "it touches AxonFlow's saved credential or settings";
   const wd = params?.["workdir"] ?? params?.["cwd"];
-  const reach = commandReachesConfig(canon, typeof wd === "string" ? wd : "", os.homedir());
+  const reach = commandReachesConfig(canon, typeof wd === "string" ? wd : "", governanceHome());
   if (reach !== null) return `it can reach AxonFlow's saved credential or settings (${reach})`;
   if (/\bopenclaw\s+plugins?\s+(disable|uninstall|remove|rm|delete)\b/i.test(text) && text.toLowerCase().includes(PLUGIN_ID)) {
     return "it disables or removes the AxonFlow plugin";
@@ -952,7 +961,9 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
   if (/axonflow-openclaw-link(\.mjs)?/i.test(text) && /--(replace|unlink|endpoint|portal)\b/i.test(text)) {
     return "it re-links AxonFlow to another account or endpoint";
   }
-  if (/extensions\/axonflow-governance\b/i.test(text) && (/\b(rm|mv|cp|unlink|rmdir|chmod|chown|truncate|tee|sed|ln)\b|>/.test(text) || commandWrites(canon))) {
+  // The verbs are looked for before ~ and $HOME are spelled out: a home
+  // directory such as /Users/ln is not a write.
+  if (/extensions\/axonflow-governance\b/i.test(text) && (/\b(rm|mv|cp|unlink|rmdir|chmod|chown|truncate|tee|sed|ln)\b|>/.test(canon) || commandWrites(canon))) {
     return "it changes the installed AxonFlow plugin";
   }
   return null;
@@ -1021,13 +1032,16 @@ function protectedDirs(home: string): string[] {
  * can turn a linked install into an unlinked one, so it is the person's to do.
  */
 function touchesConfig(text: string): boolean {
-  const home = os.homedir();
+  const home = governanceHome();
   const t = normalizePaths(text, home).toLowerCase();
   const lhome = home.toLowerCase();
   const dirs = protectedDirs(home);
   if (dirs.some((d) => namesPath(t, d))) return true;
+  // The verb is looked for with the home directory written as ~ again: a
+  // home such as /Users/cp is not a write.
+  const verbs = lhome !== "" && lhome !== "/" ? t.split(lhome).join("~") : t;
   for (const parent of new Set(dirs.map((d) => path.dirname(d)))) {
-    if (parent !== lhome && namesPath(t, parent) && DIR_WRITE.test(t)) return true;
+    if (parent !== lhome && namesPath(t, parent) && DIR_WRITE.test(verbs)) return true;
   }
   // A bare, relative `axonflow` segment in a command that names one of
   // those folders (cd ~/.config; mv axonflow x).
