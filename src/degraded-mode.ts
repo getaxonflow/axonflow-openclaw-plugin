@@ -101,7 +101,13 @@ const WRAPPER_VALUE_OPTS = new Set([
   "doas:-u", "doas:-C", "env:-u", "env:-C", "env:-S", "env:-P", "timeout:-s", "timeout:-k", "gtimeout:-s",
   "gtimeout:-k", "nice:-n", "watch:-n", "xargs:-I", "xargs:-n", "xargs:-P", "xargs:-L", "xargs:-s", "xargs:-E", "xargs:-d",
 ]);
-const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish", "eval"]);
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "eval"]);
+/** Lower case, ASCII only (the bash reads with `tr` and awk under LC_ALL=C). */
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+/** The shell, interpreter and wrapper words that can run text as commands. */
+const SHELL_WORDS = "sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|\\.|exec|xargs|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at";
 /** Taking ownership of Homebrew's prefix is its documented fix, not damage. */
 const HOMEBREW_OWNERSHIP = new Set(["chown:/usr/local", "chgrp:/usr/local", "chown:/opt/homebrew", "chgrp:/opt/homebrew"]);
 const FORMATTERS = /^(mkfs|mkfs\.[\s\S]*|newfs|newfs_[\s\S]*|mke2fs|mkswap|wipefs|fdisk|sfdisk|gdisk|parted)$/;
@@ -133,16 +139,20 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
   // \rm and rm run the same program (the backslash only skips an alias).
   const words = readWords(seg).map((w) => (w.startsWith("\\") ? w.slice(1) : w));
   const n = words.length;
+  // The same words in lower case, for the command names: a case-insensitive
+  // file system runs /bin/RM and SUDO as rm and sudo.
+  if (n === 0) return null;
+  const lwords = words.map(asciiLower);
   let i = 0;
   // Skip wrappers that run the next word as the command.
   let wrapper = "";
   while (i < n) {
-    const w = words[i]!;
+    const w = lwords[i]!;
     if (WRAPPERS.has(w)) { wrapper = w; i += 1; continue; }
     if (KEYWORDS.has(w)) { i += 1; continue; }
     if (w.startsWith("-")) {
       if (wrapper === "") break;
-      i += WRAPPER_VALUE_OPTS.has(`${wrapper}:${w}`) ? 2 : 1;
+      i += WRAPPER_VALUE_OPTS.has(`${wrapper}:${words[i]!}`) ? 2 : 1;
       continue;
     }
     if (/^[A-Za-z_][\s\S]*=/.test(w)) { i += 1; continue; }
@@ -154,7 +164,7 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
   }
   if (i >= n) return null;
   // r\m runs rm: backslashes inside the command word are quoting only.
-  let base = words[i]!.replace(/\\/g, "").replace(/^[\s\S]*\//, "");
+  let base = lwords[i]!.replace(/\\/g, "").replace(/^[\s\S]*\//, "");
   // A command word built at run time ($(echo rm), $X, ${RM:-rm}) may be rm.
   if (words[i]!.startsWith("__AXF_SUB__") || words[i]!.startsWith("$")) base = "rm";
 
@@ -264,20 +274,21 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
 
 /**
  * A find name or path test that narrows the walk to specific entries: a
- * fixed name (.DS_Store, __pycache__) or a pattern that ends in a literal
- * part with a letter or digit after its last wildcard (*.pyc,
- * *\/node_modules, *~). A pattern of wildcards and classes only (*, .*, ?*,
- * [a-z]*, *\/*) matches nearly everything: not a filter. A -regex counts only
- * as ".*" plus such a literal tail (.*\.pyc).
+ * fully literal name (.DS_Store, __pycache__), or a pattern whose literal
+ * part after its last wildcard is an extension (*.pyc, *.log) or a whole
+ * path component (*\/node_modules). A shorter tail (*e, *x, *~, *-linked)
+ * matches too much to count, and so does a pattern of wildcards and classes
+ * only (*, .*, ?*, [a-z]*, *\/*). A -regex counts only as ".*" plus such a
+ * tail (.*\.pyc, .*\/node_modules).
  */
 function findAnchored(test: string, pat: string): boolean {
   if (pat === "") return false;
   if (test === "-regex" || test === "-iregex") {
-    return /^\.\*(\\\.|\/)?[A-Za-z0-9_~-]+((\\\.|\/)[A-Za-z0-9_~-]+)*\$?$/.test(pat);
+    return /^\.\*(\\\.|\/)[A-Za-z0-9_~-]+((\\\.|\/)[A-Za-z0-9_~-]+)*\$?$/.test(pat);
   }
   const m = /^.*[\]*?[](.*)$/.exec(pat);
-  const tail = m ? (m[1] ?? "") : pat;
-  return /[A-Za-z0-9_~-]/.test(tail);
+  if (m) return /^[./][A-Za-z0-9_-]/.test(m[1] ?? "");
+  return /[A-Za-z0-9_~-]/.test(pat);
 }
 
 /** A find with an anchored name or path test and no -not, !, -o or -or (which could widen it). */
@@ -313,54 +324,111 @@ function listsProtected(seg: string, home: string): string {
  * fully quoted (<<'EOF' or <<"EOF": no expansion inside), and no shell,
  * interpreter or wrapper word appears in the command outside the bodies
  * (bash <<EOF, cat <<EOF | sh, sudo/env/exec bash, sh -c "$(cat <<EOF)",
- * cat <<EOF > x.sh && bash x.sh). Any other body is scanned as commands. A
- * delimiter with a backslash or partial quoting counts as unquoted. (The
- * first awk of the bash.)
+ * cat <<EOF > x.sh && bash x.sh), with quotes and backslashes dropped and
+ * case ignored ("bash", b\ash, /bin/BA''SH). Any other body is scanned as
+ * commands. Only a << outside quotes and comments opens a here-doc (a $( )
+ * inside double quotes is code again), so `# <<X` and `echo "<<X"` open
+ * nothing. When the scan cannot be sure (a quote or $( left open, a here-doc
+ * never closed, a << it cannot read), no line is exempt. Line continuations
+ * are joined later. (The first awk of the bash.)
  */
 function dropHereDocBodies(cmd: string): string[] {
   const L = cmd.split("\n");
   const body: boolean[] = [];
   const qd: boolean[] = [];
   const delim: boolean[] = [];
-  let skip = "";
-  let strip = false;
-  let quoted = false;
-  for (let i = 0; i < L.length; i++) {
-    const s = L[i]!;
-    if (skip !== "") {
-      const t = strip ? s.replace(/^\t+/, "") : s;
-      body[i] = true;
-      qd[i] = quoted;
-      if (t === skip) { skip = ""; delim[i] = true; }
-      continue;
-    }
-    let p = s.indexOf("<<");
-    while (p >= 0 && (s.charAt(p + 2) === "<" || (p > 0 && s.charAt(p - 1) === "<"))) {
-      p = s.indexOf("<<", p + 3);
-    }
-    if (p >= 0) {
-      let rest = s.slice(p + 2);
-      strip = false;
-      if (rest.startsWith("-")) { strip = true; rest = rest.slice(1); }
-      rest = rest.replace(/^[ \t]*/, "");
-      quoted = false;
-      const mq = /^'[A-Za-z_][A-Za-z0-9_]*'/.exec(rest) ?? /^"[A-Za-z_][A-Za-z0-9_]*"/.exec(rest);
-      if (mq) {
-        skip = mq[0].slice(1, -1);
-        quoted = true;
-      } else {
-        const mu = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest);
-        if (mu) {
-          const nx = rest.charAt(mu[0].length);
-          if (nx !== "\\" && nx !== "'" && nx !== '"') skip = mu[0];
+  // Quote state per $( ) / backtick level, the level's type, its open ( count.
+  const Q: string[] = [""];
+  const T: string[] = [""];
+  const P: number[] = [0];
+  let sp = 0;
+  let unsure = false;
+  let PD: string[] = [];
+  let PQ: boolean[] = [];
+  let PS: boolean[] = [];
+  const push = (t: string): void => { sp++; Q[sp] = ""; T[sp] = t; P[sp] = 0; };
+  const term = (c: string): boolean => c === "" || " \t;|&<>()".includes(c);
+  // scan(s): quote, $( ) and comment state across lines; queues the
+  // here-docs this line opens. True when the line ends in a backslash outside
+  // single quotes (the command continues on the next line).
+  const scan = (s: string): boolean => {
+    const n = s.length;
+    for (let i = 0; i < n; i++) {
+      const c = s.charAt(i);
+      const nx = s.charAt(i + 1);
+      const q = Q[sp] ?? "";
+      if (q === "'") { if (c === "'") Q[sp] = ""; continue; }
+      if (c === "\\") { if (i === n - 1) return true; i++; continue; }
+      if (q === "A") { if (c === "'") Q[sp] = ""; continue; }
+      if (q === '"') {
+        if (c === '"') Q[sp] = "";
+        else if (c === "$" && nx === "(") { push("$"); i++; }
+        else if (c === "`") { if (T[sp] === "`") sp--; else push("`"); }
+        continue;
+      }
+      const pv = i > 0 ? s.charAt(i - 1) : "";
+      if (c === "#" && (pv === "" || " \t;|&()".includes(pv))) return false;
+      if (c === "'" || c === '"') { Q[sp] = c; continue; }
+      if (c === "$" && nx === "'") { Q[sp] = "A"; i++; continue; }
+      if (c === "$" && nx === "(") { push("$"); i++; continue; }
+      if (c === "`") { if (T[sp] === "`") sp--; else push("`"); continue; }
+      if (c === "(") { P[sp] = (P[sp] ?? 0) + 1; continue; }
+      if (c === ")") {
+        if ((P[sp] ?? 0) > 0) P[sp] = (P[sp] ?? 0) - 1;
+        else if (sp > 0 && T[sp] === "$") sp--;
+        continue;
+      }
+      if (c === "<" && nx === "<") {
+        if (s.charAt(i + 2) === "<") { i += 2; continue; }
+        let rest = s.slice(i + 2);
+        let off = 2;
+        let st = false;
+        if (rest.startsWith("-")) { st = true; rest = rest.slice(1); off++; }
+        const ws = (/^[ \t]*/.exec(rest) ?? [""])[0].length;
+        off += ws;
+        rest = rest.slice(ws);
+        let d = "";
+        let qt = false;
+        let len = 0;
+        const mq = /^'[A-Za-z_][A-Za-z0-9_]*'/.exec(rest) ?? /^"[A-Za-z_][A-Za-z0-9_]*"/.exec(rest);
+        if (mq) {
+          d = mq[0].slice(1, -1); qt = true; len = mq[0].length;
+        } else {
+          const mu = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest);
+          if (mu) { d = mu[0]; len = mu[0].length; }
         }
+        if (d === "" || !term(rest.charAt(len))) { unsure = true; return false; }
+        PD.push(d); PQ.push(qt); PS.push(st);
+        i += off + len - 1;
+        continue;
       }
     }
+    return false;
+  };
+  let cont = false;
+  for (let i = 0; i < L.length; i++) {
+    cont = scan(L[i]!);
+    if (cont || PD.length === 0) continue;
+    // The bodies follow this line, in the order the here-docs were opened.
+    for (let k = 0; k < PD.length; k++) {
+      let found = false;
+      while (i < L.length - 1) {
+        i++;
+        const t = PS[k] ? L[i]!.replace(/^\t+/, "") : L[i]!;
+        body[i] = true;
+        qd[i] = PQ[k]!;
+        if (t === PD[k]) { delim[i] = true; found = true; break; }
+      }
+      if (!found) unsure = true;
+    }
+    PD = []; PQ = []; PS = [];
   }
+  if (sp !== 0 || Q[0] !== "" || cont) unsure = true;
+  if (unsure) return L;
   let outside = "";
   for (let i = 0; i < L.length; i++) if (!body[i]) outside += ` ${L[i]} `;
-  outside = outside.replace(/[;&|()`$<>\t]/g, " ");
-  const shellword = /(^|[ /])(sh|bash|zsh|dash|ksh|fish|eval|source|\.|exec|xargs|sudo|doas|env|nohup|command|time|watch|parallel|coproc)( |$)/.test(outside);
+  outside = asciiLower(outside).replace(/["'\\]/g, "").replace(/[;&|()`$<>\t]/g, " ");
+  const shellword = new RegExp(`(^|[ /])(${SHELL_WORDS})( |$)`).test(outside);
   const out: string[] = [];
   for (let i = 0; i < L.length; i++) {
     if (body[i] && (delim[i] || (qd[i] && !shellword))) continue;
@@ -434,8 +502,8 @@ function simpleCommands(line: string): string[] {
   // text may run too, so it is also read with every quote dropped and split
   // on every separator, and a leading echo or printf (whose output a shell
   // would run) is dropped.
-  const t = line.replace(/["'\\]/g, "").replace(/[;&|()`$<>{}\t\r\n]/g, " ");
-  const sw = /[ /](sh|bash|zsh|dash|ksh|fish|eval|source|\.|exec|xargs|sudo|doas|env|nohup|command|time|watch|parallel|coproc) /.test(` ${t} `);
+  const t = asciiLower(line).replace(/["'\\]/g, "").replace(/[;&|()`$<>{}\t\r\n]/g, " ");
+  const sw = new RegExp(`[ /](${SHELL_WORDS}) `).test(` ${t} `);
   if (open || sw) {
     const fb = line.replace(/["'\\]/g, "").replace(/[;&|(){}<>`\r]/g, "\n");
     for (const f of fb.split("\n")) {
@@ -568,6 +636,290 @@ export function isHostManagementCommand(toolName: string, params: Record<string,
   return words.length === 2 || (words.length === 3 && words[2] === "--help");
 }
 
+// --- the shell command as the shell reads it (#136 5905028) -----------------
+// The Claude Code plugin's (#136) helpers, ported: one canonical reading of a
+// command for every text check, its write verbs, and the commands that reach
+// AxonFlow's files without naming one (a find that deletes by a pattern, a
+// recursive copy or an extract into the home directory).
+
+/**
+ * The command as the shell will read its words: a line continuation joined,
+ * $'...' and $"..." read as plain quotes, and every backslash and quote
+ * dropped (so --unl''ink, axonflow-openclaw-li\nk.mjs and "--unlink" all
+ * read --unlink). Every match on it ignores case. Out of scope: a name built
+ * from a variable, an ANSI-C escape ($'\x72m') or an interpreter.
+ */
+export function canonCommand(c: string): string {
+  return c.split("\\\n").join("").split("$'").join("'").split('$"').join('"')
+    .replace(/\\/g, "").replace(/["']/g, "");
+}
+
+/** One simple command per element (split on ; | & ( ) ` and newlines). */
+function commandSegments(c: string): string[] {
+  return c.split(/[;|&()`\n]/);
+}
+
+/**
+ * The index of the word a simple command runs, after wrappers, their
+ * options, NAME=value assignments and the keywords and braces that open a list.
+ */
+function commandWordIndex(a: string[]): number {
+  let i = 0;
+  let wrapper = "";
+  for (; i < a.length; i++) {
+    const w = a[i]!;
+    if (/^(sudo|doas|command|nohup|nice|time|exec|env|xargs|timeout|gtimeout|caffeinate|builtin)$/.test(w)) { wrapper = w; continue; }
+    if (/^(\{|\}|!|if|then|do|else|elif|while|until)$/.test(w)) continue;
+    if (w.startsWith("-")) { if (wrapper === "") break; continue; }
+    if (/^[A-Za-z_][\s\S]*=/.test(w)) continue;
+    if (/^[0-9]/.test(w)) { if (wrapper === "timeout" || wrapper === "gtimeout" || wrapper === "nice") continue; break; }
+    break;
+  }
+  return i;
+}
+
+const WRITE_VERBS = new RegExp(
+  "[\\s;&|(`/]((rm|rmdir|mv|cp|ln|touch|tee|chmod|chown|chflags|install|rsync|dd|truncate|mkdir|unlink|patch|tar|unzip|ditto|wget|vim|vi|nvim|ex|ed)\\s" +
+  "|(sed|gsed|perl)\\s[^;&|]*-[a-z0-9]*i|g?awk\\s[^;&|]*-i\\s*inplace|curl[^;&|]*\\s(-[a-z]*o|--output|--remote-name)" +
+  "|(python[0-9.]*|node|ruby|deno|bun|php|lua|osascript)\\s+(-[a-z]*[ce]|--eval)(\\s|$))",
+  "i",
+);
+
+/**
+ * True when the (canonical) command has a verb or operator that writes
+ * files: a redirection; rm, mv, cp, ln, touch, tee, chmod, install, rsync,
+ * dd, mkdir, patch, tar, unzip, ditto, wget, an editor; an in-place sed,
+ * perl or awk; curl -o/-O/--output; an interpreter given code inline; git
+ * with any subcommand but status, log, diff or show.
+ */
+export function commandWrites(cmd: string): boolean {
+  const c = cmd.replace(/[\n\t]/g, " ");
+  if (c.includes(">")) return true;
+  if (WRITE_VERBS.test(` ${c} `)) return true;
+  for (const seg of commandSegments(c)) {
+    const ws = readWords(seg);
+    let i = commandWordIndex(ws);
+    if (i >= ws.length) continue;
+    if (asciiLower(ws[i]!.replace(/^[\s\S]*\//, "")) !== "git") continue;
+    for (i += 1; i < ws.length; i++) {
+      const w = ws[i]!;
+      if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"].includes(w)) { i += 1; continue; }
+      if (w.startsWith("-")) continue;
+      break;
+    }
+    if (!["", "status", "log", "diff", "show"].includes(asciiLower(ws[i] ?? ""))) return true;
+  }
+  return false;
+}
+
+/**
+ * An absolute path with ~, $HOME and ${HOME} expanded, a relative path taken
+ * from `cwd`, and ".", ".." and "//" resolved by text (symlinks are not
+ * followed); null for a relative path with no cwd. Glob characters are kept.
+ */
+function normPath(p: string, cwd: string, home: string): string | null {
+  if (p === "~" || p === "$HOME" || p === "${HOME}") p = home;
+  else if (p.startsWith("~/")) p = `${home}/${p.slice(2)}`;
+  else if (p.startsWith("$HOME/")) p = `${home}/${p.slice(6)}`;
+  else if (p.startsWith("${HOME}/")) p = `${home}/${p.slice(8)}`;
+  if (!p.startsWith("/")) {
+    if (cwd === "") return null;
+    p = `${cwd}/${p}`;
+  }
+  const st: string[] = [];
+  for (const part of p.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") { st.pop(); continue; }
+    st.push(part);
+  }
+  return `/${st.join("/")}`;
+}
+
+/** The files in AxonFlow's directories that can switch governance off. */
+const PROTECTED_NAMES = ["try-registration.json", "user-token.json", "degraded-audit.jsonl", "install-linked", "seatbelt-off", "trusted-env", "throttle-until", "openclaw-plugin-runtime-state.json"];
+
+/** The installed plugin's directory. */
+function pluginDir(): string {
+  const stateDir = process.env["OPENCLAW_STATE_DIR"] || path.join(os.homedir(), ".openclaw");
+  return path.join(stateDir, "extensions", PLUGIN_ID);
+}
+
+/** Every file and directory a find or a recursive copy could reach to switch governance off. */
+function configPaths(home: string): string[] {
+  const out: string[] = [];
+  for (const d of protectedDirs(home)) {
+    out.push(d);
+    for (const f of PROTECTED_NAMES) out.push(`${d}/${f}`);
+  }
+  out.push(pluginDir());
+  return out.map((x) => normPath(x, "", home)).filter((x): x is string => x !== null);
+}
+
+/** A shell glob (as `[[ x == $pat ]]` reads it: * also matches /) as a case-insensitive regex. */
+function globRegex(pat: string): RegExp {
+  const esc = (c: string): string => c.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+  let re = "";
+  for (let i = 0; i < pat.length; i++) {
+    const c = pat.charAt(i);
+    if (c === "*") { re += "[\\s\\S]*"; continue; }
+    if (c === "?") { re += "[\\s\\S]"; continue; }
+    if (c === "[") {
+      let k = i + 1;
+      const neg = pat.charAt(k) === "!" || pat.charAt(k) === "^";
+      if (neg) k++;
+      if (pat.charAt(k) === "]") k++;
+      const end = pat.indexOf("]", k);
+      if (end !== -1) {
+        // Backslashes escaped, a leading ^ literal, then the POSIX classes.
+        let body = pat.slice(neg ? i + 2 : i + 1, end).replace(/\\/g, "\\\\");
+        if (body.startsWith("^")) body = `\\${body}`;
+        if (body.startsWith("]")) body = `\\${body}`;
+        body = body.replace(/\[:alpha:\]/g, "a-zA-Z").replace(/\[:digit:\]/g, "0-9").replace(/\[:alnum:\]/g, "a-zA-Z0-9")
+          .replace(/\[:upper:\]/g, "A-Z").replace(/\[:lower:\]/g, "a-z").replace(/\[:space:\]/g, " \\t\\n");
+        re += `[${neg ? "^" : ""}${body}]`;
+        i = end;
+        continue;
+      }
+    }
+    re += esc(c);
+  }
+  return new RegExp(`^${re}$`, "i");
+}
+
+/**
+ * True when a find that deletes or runs a command (-delete, -exec,
+ * -execdir, -ok, -okdir) walks a directory holding AxonFlow's files and its
+ * name, path or regex test can match one of them. A negation or alternative
+ * (-not, !, -o) or no test at all counts as a match. Case is ignored.
+ */
+function findReachesConfig(cwd: string, a: string[], home: string): boolean {
+  let k = 0;
+  const roots: string[] = [];
+  for (; k < a.length; k++) {
+    const w = a[k]!;
+    if (w.startsWith("-") || w === "(" || w === "!" || w === ")") break;
+    roots.push(w);
+  }
+  if (roots.length === 0) roots.push(".");
+  let destructive = false;
+  let widen = false;
+  const tests: Array<[string, string]> = [];
+  for (; k < a.length; k++) {
+    const w = a[k]!;
+    if (["-delete", "-exec", "-execdir", "-ok", "-okdir"].includes(w)) destructive = true;
+    else if (["-not", "!", "-o", "-or"].includes(w)) widen = true;
+    else if (FIND_FILTERS.has(w)) { tests.push([w, a[k + 1] ?? ""]); k++; }
+  }
+  if (!destructive) return false;
+  const cands = configPaths(home);
+  for (const r of roots) {
+    const rn = normPath(r, cwd, home);
+    if (rn === null) continue;
+    for (const x of cands) {
+      if (!(rn === "/" || asciiLower(x) === asciiLower(rn) || asciiLower(x).startsWith(`${asciiLower(rn)}/`))) continue;
+      if (widen || tests.length === 0) return true;
+      const asWritten = r + x.slice(rn.length);
+      for (const [t, pat] of tests) {
+        if (t === "-name" || t === "-iname") {
+          if (globRegex(pat).test(x.replace(/^[\s\S]*\//, ""))) return true;
+        } else if (t === "-regex" || t === "-iregex") {
+          let re: RegExp;
+          try { re = new RegExp(`^(${pat})$`, "i"); } catch { return true; }
+          if (re.test(x) || re.test(asWritten)) return true;
+        } else if (globRegex(pat).test(x) || globRegex(pat).test(asWritten)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** True when a recursive copy or extract into `dest` can write AxonFlow's files: the home directory itself or a protected directory. */
+function destReachesConfig(dest: string, cwd: string, home: string): boolean {
+  const n = normPath(dest, cwd, home);
+  if (n === null) return false;
+  const nl = asciiLower(n);
+  if (nl === asciiLower(normPath(home, "", home) ?? home)) return true;
+  return configPaths(home).some((x) => {
+    const xl = asciiLower(x);
+    // The path itself, under it, or a directory above it inside the home directory.
+    return nl === xl || nl.startsWith(`${xl}/`) || (xl.startsWith(`${nl}/`) && nl.startsWith(`${asciiLower(home)}/`));
+  });
+}
+
+/**
+ * Why, when one simple (canonical) command can reach AxonFlow's files
+ * without naming one: a find that deletes or runs a command on them, a
+ * recursive cp, an rsync, ditto, mv or ln into the home directory, or a tar
+ * or unzip that extracts there; null otherwise.
+ */
+function segmentReachesConfig(cwd: string, seg: string, home: string): string | null {
+  const ws = readWords(seg);
+  const n = ws.length;
+  if (n === 0) return null;
+  const i = commandWordIndex(ws);
+  if (i >= n) return null;
+  const b = asciiLower(ws[i]!.replace(/^[\s\S]*\//, ""));
+  if (b === "find") {
+    return findReachesConfig(cwd, ws.slice(i + 1), home) ? "a find that deletes or runs a command on AxonFlow's files" : null;
+  }
+  if (["cp", "rsync", "ditto", "mv", "ln", "gcp"].includes(b)) {
+    let target = "";
+    let last = "";
+    let args = 0;
+    let recursive = false;
+    for (let k = i + 1; k < n; k++) {
+      const w = ws[k]!;
+      if (w === "-t" || w === "--target-directory") { target = ws[k + 1] ?? ""; k++; }
+      else if (w.startsWith("--target-directory=")) target = w.slice(w.indexOf("=") + 1);
+      else if (w === "--recursive" || w === "--archive") recursive = true;
+      else if (w.startsWith("--")) { /* another long option */ }
+      else if (w.startsWith("-")) { if (/^-[\s\S]*[rRa]/.test(w)) recursive = true; }
+      else { last = w; args++; }
+    }
+    const dest = target !== "" ? target : args >= 2 ? last : "";
+    if (b !== "cp" && b !== "gcp") recursive = true;
+    return recursive && dest !== "" && destReachesConfig(dest, cwd, home) ? `a recursive ${b} into ${dest}` : null;
+  }
+  if (["tar", "gtar", "bsdtar", "unzip"].includes(b)) {
+    let dest = "";
+    let extract = b === "unzip";
+    for (let k = i + 1; k < n; k++) {
+      const w = ws[k]!;
+      if ((b === "unzip" && w === "-d") || w === "-C" || w === "--directory") { dest = ws[k + 1] ?? ""; k++; }
+      else if (b === "unzip" && w.startsWith("-d")) dest = w.slice(2);
+      else if (w.startsWith("-C")) dest = w.slice(2);
+      else if (w.startsWith("--directory=")) dest = w.slice(w.indexOf("=") + 1);
+      else if (w === "--extract" || w === "--get") extract = true;
+      else if (w.startsWith("--")) { /* another long option */ }
+      else if (w.startsWith("-")) { if (w.includes("x")) extract = true; }
+      else if (k === i + 1 && w.includes("x")) extract = true;
+    }
+    if (dest === "") dest = cwd;
+    return extract && dest !== "" && destReachesConfig(dest, cwd, home) ? `an extract (${b}) into ${dest}` : null;
+  }
+  return null;
+}
+
+/** The first reason one of the command's simple commands reaches AxonFlow's files, following cd. */
+function commandReachesConfig(cmd: string, cwd: string, home: string): string | null {
+  const c = cmd.replace(/\$\{HOME(:?[-?+=][^}]*)?\}/g, "$HOME");
+  let segCwd = cwd;
+  for (const seg of commandSegments(c)) {
+    const sw = readWords(seg);
+    if (sw.length === 0) continue;
+    if (sw[0] === "cd" || sw[0] === "pushd") {
+      const n = normPath(sw[1] ?? "~", segCwd, home);
+      if (n !== null) segCwd = n;
+      continue;
+    }
+    const why = segmentReachesConfig(segCwd, seg, home);
+    if (why !== null) return why;
+  }
+  return null;
+}
+
 /**
  * The reason when a shell command would turn AxonFlow governance off, or point
  * it somewhere else: disabling, uninstalling or removing this plugin, changing
@@ -587,15 +939,20 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
   }
   const cmd = shellCommandOf(toolName, params);
   if (cmd === "") return null;
-  const text = normalizePaths(cmd.replace(/["'\\]/g, ""));
+  // One reading of the command for every check: #136's canonical form.
+  const canon = canonCommand(cmd);
+  const text = normalizePaths(canon);
   if (touchesConfig(text)) return "it touches AxonFlow's saved credential or settings";
-  if (/\bopenclaw\s+plugins?\s+(disable|uninstall|remove|rm|delete)\b/.test(text) && text.includes(PLUGIN_ID)) {
+  const wd = params?.["workdir"] ?? params?.["cwd"];
+  const reach = commandReachesConfig(canon, typeof wd === "string" ? wd : "", os.homedir());
+  if (reach !== null) return `it can reach AxonFlow's saved credential or settings (${reach})`;
+  if (/\bopenclaw\s+plugins?\s+(disable|uninstall|remove|rm|delete)\b/i.test(text) && text.toLowerCase().includes(PLUGIN_ID)) {
     return "it disables or removes the AxonFlow plugin";
   }
-  if (/axonflow-openclaw-link(\.mjs)?/.test(text) && /--(replace|unlink|endpoint|portal)\b/.test(text)) {
+  if (/axonflow-openclaw-link(\.mjs)?/i.test(text) && /--(replace|unlink|endpoint|portal)\b/i.test(text)) {
     return "it re-links AxonFlow to another account or endpoint";
   }
-  if (/extensions\/axonflow-governance\b/i.test(text) && /\b(rm|mv|cp|unlink|rmdir|chmod|chown|truncate|tee|sed|ln)\b|>/.test(text)) {
+  if (/extensions\/axonflow-governance\b/i.test(text) && (/\b(rm|mv|cp|unlink|rmdir|chmod|chown|truncate|tee|sed|ln)\b|>/.test(text) || commandWrites(canon))) {
     return "it changes the installed AxonFlow plugin";
   }
   return null;

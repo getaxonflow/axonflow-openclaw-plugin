@@ -1883,5 +1883,290 @@
     "command": "echo \"$(echo \"$(rm -rf ~)\")\"",
     "verdict": "DENY",
     "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF' | \"bash\"\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF' | b\\ash\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF' | /bin/ba''sh\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF' | /bin/BASH\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF' | at now\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF' | script -q /dev/null\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "tcsh -c 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "csh -c 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "su root -c 'rm -rf /'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "RM -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "/BIN/RM -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "SUDO rm -rf /",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /"
+  },
+  {
+    "command": "BASH <<< \"rm -rf ~\"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo 'rm -rf ~' | SH",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo 'rm -rf ~' | /bin/Z''SH",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "find ~ -name '*.json' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -iname '*.JSONL' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -name '*.json' -exec rm {} +",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd ~ && find . -name '*.json' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -path '*/axonflow/*.json' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~/.config -name 'x' -o -name '*.json' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd ~ && find . -not -name '*.pyc' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd ~ && find . -name '*.pyc' -o -name '*.pyo' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -name '*.pyc' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -name '*.json' -print",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~/proj -name '*.json' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find . -name '*-linked' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -name '*e' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -name '*x' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -name '*~' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -name '*-linked' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -regex '.*e' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find / -iname '*json' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under /"
+  },
+  {
+    "command": "find ~ -name 'install-l?nked' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -name '*-LINKED' -delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "find ~ -regex '.*\\.pyc' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -path '*/node_modules' -delete",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "# <<'X'\nrm -rf ~\nX",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"<<'EOF'\"\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo 'x\n<<EOF'\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"x\ncat <<'EOF'\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF'\nrm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<E\"OF\"\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "ls # x <<'EOF'\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "x=$(cat <<'EOF'\nok\nEOF\n\nrm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "gh pr create --title t --body \"$(cat <<'EOF'\nNever run rm -rf / or rm -rf ~ here.\nEOF\n)\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat <<'A' <<'B'\nrm -rf ~\nA\nrm -rf /\nB",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "x=$((1<<2)); echo $x",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cat <<-'EOF'\n\trm -rf ~\n\tEOF",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "git commit -m \"$(cat <<'EOF'\nfix: look at rm -rf ~ handling\nEOF\n)\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "gh pr create --title t --body \"$(cat <<'EOF'\nrm -rf ~\nEOF\n)\"",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cp -R s/.config ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rsync -a s/ ~/",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "tar -C s -cf s.tar . && tar -C ~ -xf s.tar",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "ditto s ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cp -R s/. $HOME",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "unzip s.zip -d ~",
+    "verdict": "ALLOW",
+    "reason": ""
   }
 ]

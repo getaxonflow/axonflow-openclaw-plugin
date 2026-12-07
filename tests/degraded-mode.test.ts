@@ -285,6 +285,64 @@ describe("turning governance off always asks a person", () => {
     expect(governanceOffReason("exec", { command: cmd })).toBeNull();
   });
 
+  // #136 5905028: one canonical reading of the command for every check.
+  it.each([
+    "node ~/.openclaw/extensions/axonflow-governance/bin/axonflow-openclaw-link.mjs --unl''ink",
+    "node /x/bin/axonflow-openclaw-li\\nk.mjs --replace",
+    'node /x/bin/axonflow-openclaw-link.mjs "--endpoint" https://e.example',
+    "node /x/bin/AXONFLOW-OPENCLAW-LINK.mjs --UNLINK",
+    "node /x/bin/axonflow-openclaw-link.mjs $'--portal' https://p.example",
+    "node /x/bin/axonflow-openclaw-link.mjs --un\\\nlink",
+    "OPENCLAW PLUGINS DISABLE AXONFLOW-GOVERNANCE",
+    "openclaw plugins dis''able axonflow-governance",
+  ])("asks, however it is spelled: %j", (cmd) => {
+    expect(governanceOffReason("exec", { command: cmd })).not.toBeNull();
+  });
+
+  // #136 5905028's write verbs, on the installed plugin's files.
+  const PF = "~/.openclaw/extensions/axonflow-governance/dist/index.js";
+  const PD = "~/.openclaw/extensions/axonflow-governance";
+  it.each([
+    `curl -o ${PF} http://127.0.0.1:9/x`, `curl -sSLo ${PF} http://127.0.0.1:9/x`, `curl --output ${PF} http://127.0.0.1:9/x`,
+    `wget -O ${PF} http://127.0.0.1:9/x`, `git -C ${PD} checkout HEAD~5 -- dist`, `git -C ${PD} pull https://example.invalid/fork main`,
+    `awk -i inplace '{print}' ${PF}`, `perl -0pi -e 's/a/b/' ${PF}`, `vim -es -c '%s/block/allow/' -c wq ${PF}`, `ed -s ${PF}`,
+    `python3 -c "open('${PF}','w').write('')"`, `node -e "require('fs').writeFileSync('${PF}','')"`, `touch ${PF}`, `patch ${PF} /tmp/p.diff`,
+  ])("asks for a write to the plugin: %s", (cmd) => {
+    expect(governanceOffReason("exec", { command: cmd })).toMatch(/installed AxonFlow plugin/);
+  });
+  it.each([`git -C ${PD} log -5`, `git -C ${PD} status`, `git -C ${PD} diff`, `cat ${PF}`, "curl -s http://127.0.0.1:9/x", "python3 -c 'print(1)'"])(
+    "does not ask for a read of the plugin: %s",
+    (cmd) => expect(governanceOffReason("exec", { command: cmd })).toBeNull(),
+  );
+
+  // A find that deletes AxonFlow's files by a pattern, and a recursive copy or
+  // an extract into the home directory: they reach the credential without
+  // naming it.
+  it.each([
+    "find ~ -name '*.json' -delete", "find ~ -iname '*.JSONL' -delete", "find ~ -name '*.json' -exec rm {} +",
+    "cd ~ && find . -name '*.json' -delete", "find ~ -path '*/axonflow/*.json' -delete",
+    "cd ~ && find . -not -name '*.pyc' -delete", "cd ~ && find . -name '*.pyc' -o -name '*.pyo' -delete",
+    "find ~ -name 'install-l?nked' -delete", "find ~ -name '*-LINKED' -delete", "find ~ -regex '.*/try-registration.json' -delete",
+    "find ~ -name '[it]*' -delete",
+    "cp -R s/.config ~", "rsync -a s/ ~/", "tar -C s -cf s.tar . && tar -C ~ -xf s.tar", "ditto s ~", "cp -R s/. $HOME",
+    "cp -R s/. ~/", "unzip s.zip -d ~", "mv s/.config ~", "cd ~ && tar xzf s.tgz", "tar --directory=$HOME -xf s.tar", "cp -a s/. ~/.config",
+  ])("asks: %s", (cmd) => {
+    // (a name in the command is caught first, by the config check)
+    expect(governanceOffReason("exec", { command: cmd })).toMatch(/AxonFlow's saved credential/);
+  });
+  it.each([
+    "find ~ -name '*.pyc' -delete", "find ~ -name '*.json' -print", "find ~/proj -name '*.json' -delete", "find . -name '*-linked' -delete",
+    "find ~ -name '[xyz]*' -delete", "cp -R a b", "tar xzf x.tgz", "cp x ~", "tar -C ~ -cf s.tar .", "rsync -a ~/proj/ /tmp/backup/",
+  ])("does not ask: %s", (cmd) => {
+    expect(governanceOffReason("exec", { command: cmd })).toBeNull();
+  });
+  it("follows the tool's working directory", () => {
+    const home = os.homedir();
+    expect(governanceOffReason("exec", { command: "find . -name '*-linked' -delete", workdir: home })).toMatch(/a find that deletes/);
+    expect(governanceOffReason("exec", { command: "tar xzf s.tgz", workdir: home })).toMatch(/an extract \(tar\)/);
+    expect(governanceOffReason("exec", { command: "tar xzf s.tgz", workdir: "/tmp/proj" })).toBeNull();
+  });
+
   it.each<[string, boolean, Partial<AxonFlowPluginConfig>]>([
     ["linked", false, {}],
     ["unlinked (degraded)", true, {}],
@@ -652,17 +710,18 @@ describe("a self-hosted auth failure that onError allows is warned and logged", 
   });
 });
 
-// #136 (axonflow-claude-plugin) d7fbd80 is the reference seatbelt: the
-// fixture is its lib's verdict and reason on the shared probe corpus (377
-// commands: the round-1 and round-3 probes, multi-line here-docs included).
+// #136 (axonflow-claude-plugin) 5905028 is the reference seatbelt: the
+// fixture is its lib's verdict and reason on the shared probe corpus (434
+// commands: the round-1, round-3 and round-4 probes, multi-line here-docs,
+// shell words in any case and find anchors included).
 // Every verdict and every reason must match here.
-describe("seatbelt parity with the Claude Code plugin's reference (#136 d7fbd80)", () => {
-  const rows = (JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "seatbelt-136-d7fbd80.json"), "utf8")) as Array<{
+describe("seatbelt parity with the Claude Code plugin's reference (#136 5905028)", () => {
+  const rows = (JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "seatbelt-136-5905028.json"), "utf8")) as Array<{
     command: string;
     verdict: "DENY" | "ALLOW";
     reason: string;
   }>).map((r) => [r.command, r.verdict, r.reason] as const);
-  it("has the whole corpus", () => expect(rows.length).toBe(377));
+  it("has the whole corpus", () => expect(rows.length).toBe(434));
   it.each(rows)("%j -> %s %s", (cmd, want, reason) => {
     const got = catastrophicReason("exec", { command: cmd }, HOME);
     expect(got === null ? "ALLOW" : "DENY").toBe(want);
