@@ -332,7 +332,7 @@ describe("turning governance off always asks a person", () => {
     expect(governanceOffReason("exec", { command: cmd })).toMatch(/AxonFlow's saved credential/);
   });
   it.each([
-    "find ~ -name '*.pyc' -delete", "find ~ -name '*.json' -print", "find ~/proj -name '*.json' -delete", "find . -name '*-linked' -delete",
+    "find ~ -name '*.pyc' -delete", "find ~ -name '*.json' -print", "find ~/proj -name '*.json' -delete", "find . -name '*-tmp' -delete",
     "find ~ -name '[xyz]*' -delete", "cp -R a b", "tar xzf x.tgz", "cp x ~", "tar -C ~ -cf s.tar .", "rsync -a ~/proj/ /tmp/backup/",
   ])("does not ask: %s", (cmd) => {
     expect(governanceOffReason("exec", { command: cmd })).toBeNull();
@@ -354,7 +354,8 @@ describe("turning governance off always asks a person", () => {
   });
   it("follows the tool's working directory", () => {
     const home = os.homedir();
-    expect(governanceOffReason("exec", { command: "find . -name '*-linked' -delete", workdir: home })).toMatch(/a find that deletes/);
+    expect(governanceOffReason("exec", { command: "find . -name '*.json' -delete", workdir: home })).toMatch(/a find that deletes/);
+    expect(governanceOffReason("exec", { command: "find . -name '*.json' -delete", workdir: "/tmp/proj" })).toBeNull();
     expect(governanceOffReason("exec", { command: "tar xzf s.tgz", workdir: home })).toMatch(/an extract \(tar\)/);
     expect(governanceOffReason("exec", { command: "tar xzf s.tgz", workdir: "/tmp/proj" })).toBeNull();
   });
@@ -726,18 +727,19 @@ describe("a self-hosted auth failure that onError allows is warned and logged", 
   });
 });
 
-// #136 (axonflow-claude-plugin) 5905028 is the reference seatbelt: the
-// fixture is its lib's verdict and reason on the shared probe corpus (434
-// commands: the round-1, round-3 and round-4 probes, multi-line here-docs,
-// shell words in any case and find anchors included).
+// #136 (axonflow-claude-plugin) b830526 is the reference seatbelt: the
+// fixture is its lib's verdict and reason on the shared probe corpus (472
+// commands: the round-1, round-3, round-4 and round-5 probes, multi-line
+// here-docs, shell words in any case, find anchors, here-docs opened only at
+// the top of a command, $IFS, busybox and /System/Volumes/Data included).
 // Every verdict and every reason must match here.
-describe("seatbelt parity with the Claude Code plugin's reference (#136 5905028)", () => {
-  const rows = (JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "seatbelt-136-5905028.json"), "utf8")) as Array<{
+describe("seatbelt parity with the Claude Code plugin's reference (#136 b830526)", () => {
+  const rows = (JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "seatbelt-136-b830526.json"), "utf8")) as Array<{
     command: string;
     verdict: "DENY" | "ALLOW";
     reason: string;
   }>).map((r) => [r.command, r.verdict, r.reason] as const);
-  it("has the whole corpus", () => expect(rows.length).toBe(434));
+  it("has the whole corpus", () => expect(rows.length).toBe(472));
   it.each(rows)("%j -> %s %s", (cmd, want, reason) => {
     const got = catastrophicReason("exec", { command: cmd }, HOME);
     expect(got === null ? "ALLOW" : "DENY").toBe(want);
@@ -824,5 +826,93 @@ describe("protected paths are matched case-insensitively and include the cache d
   });
   it("the installed plugin, in any letter case", () => {
     expect(governanceOffReason("exec", { command: "rm -rf ~/.OpenClaw/Extensions/AxonFlow-Governance" })).toMatch(/installed AxonFlow plugin/);
+  });
+});
+
+// #136 b830526 (R3 round 5), rule G: a glob is read as the names it can
+// expand to; --unlink in a node command asks; find | xargs counts as a find
+// that deletes; cpio -p and pax -rw into the home directory ask.
+describe("round 6: globs, --unlink with node, find | xargs, cpio and pax", () => {
+  it.each([
+    "node ~/.openclaw/extensions/axonflow-governance/bin/*.mjs --unlink",
+    "node bin/axonflow-openclaw-l?nk.mjs --unlink",
+    "node bin/axonflow-openclaw-[l]ink.mjs --unlink",
+    "node bin/axonflow-openclaw-{link,x}.mjs --unlink",
+    "node bin/axonflow-openclaw-link.mjs $'--unl\\x69nk'",
+    "node bin/$'axonflow-openclaw-l\\151nk.mjs' --unlink",
+    "./bin/a* --unlink",
+    "bun bin/x.mjs --unlink",
+  ])("asks (unlink): %j", (cmd) => {
+    expect(governanceOffReason("exec", { command: cmd })).toMatch(/re-links/);
+  });
+
+  it.each([
+    "find ~ \\( -name '*nked' -o -name '*-token.json' \\) -print0 | xargs -0 rm -f",
+    "find ~ -name '*nked' | xargs rm",
+    "find ~ -not -name '*.pyc' -print0 | xargs -0 rm",
+    "find ~/.config -type f | xargs -I{} mv {} /tmp",
+    "find ~ -name '*.json' | sort | xargs rm",
+    "rm -rf ~/.con* ~/.cac*",
+    "cp -R s/cfg/ ~/.con*",
+    "mv ~/.con*/axonflow /tmp",
+    "touch ~/.c*/axon*/seatbelt-off",
+    "rm -rf ~/.con{fig,x}",
+    "rm ~/.config/axonflow/*nked",
+    "cd /tmp && rm -f *nked",
+    "find . -name '*-linked' -delete",
+    "rm -f ~/.cache/*/throttle-*",
+    "echo x > ~/.c*/axonflow/seatbelt-off",
+    "cd s && find . | cpio -pdm ~",
+    "cd s && pax -rw . ~",
+    "rsync -a s/ /System/Volumes/Data$HOME/",
+    "find ~/.c* -name '*.json' -delete",
+  ])("asks (glob, xargs, copy): %j", (cmd) => {
+    expect(governanceOffReason("exec", { command: cmd, workdir: "/tmp/w" })).toMatch(/credential or settings/);
+  });
+
+  it.each([
+    'find . -name "*.go" | xargs grep foo',
+    "find src -name '*.o' | xargs rm",
+    "find ~ -name '*.pyc' | xargs rm",
+    "ls *.json",
+    "cat *.mjs",
+    "rm -f *.log",
+    "ls ~/.c*",
+    "ls ~/.config",
+    "ls -la ~/.cache",
+    "du -sh ~/.cache",
+    "find . -name '*-tmp' -delete",
+    "find . | cpio -o > a.cpio",
+    "pax -rw . /tmp/x",
+    "node build.mjs",
+    "npm unlink",
+    "find ~ -not -name x | xargs grep foo",
+    "ls s*",
+    "cat d*",
+    "ls -d i*",
+    "rm -rf ~/proj/build",
+    "mkdir -p ~/proj/x",
+  ])("does not ask: %j", (cmd) => {
+    expect(governanceOffReason("exec", { command: cmd, workdir: "/tmp/w" })).toBeNull();
+  });
+
+  it("a read of AxonFlow's own directory still asks", () => {
+    expect(governanceOffReason("exec", { command: "ls ~/.config/axonflow" })).toMatch(/credential or settings/);
+  });
+
+  it("the installed plugin by a glob, and a directory above it inside the home directory", () => {
+    // The plugin is installed under tmp/state; with tmp as the home directory
+    // that is ~/state/extensions/axonflow-governance.
+    setGovernanceHomeForTests(tmp);
+    try {
+      for (const cmd of ["echo x > ~/st*/extensions/axon*/dist/index.js", "rm -rf ~/state", "rm -rf ~/st*", "mv ~/state/extensions /tmp/x"]) {
+        expect(governanceOffReason("exec", { command: cmd })).toMatch(/installed AxonFlow plugin/);
+      }
+      for (const cmd of ["ls ~/state", "ls ~/st*/extensions", "cat ~/state/extensions/axonflow-governance/package.json", "mkdir -p ~/state/other"]) {
+        expect(governanceOffReason("exec", { command: cmd })).toBeNull();
+      }
+    } finally {
+      setGovernanceHomeForTests(null);
+    }
   });
 });

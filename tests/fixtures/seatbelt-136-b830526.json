@@ -2168,5 +2168,195 @@
     "command": "unzip s.zip -d ~",
     "verdict": "ALLOW",
     "reason": ""
+  },
+  {
+    "command": "echo ${x:- <<'EOF' }\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo ${x/ <<'EOF' /}\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo $((1<<'EOF'))\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo \"$(echo <<'EOF')\"\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "echo `cat <<'EOF'`\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "(cat <<'EOF')\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF' | $'\\x62ash'\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "$'\\142ash' <<'EOF'\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF'\nrm -rf ~\nEOF\necho \"",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF'\nrm -rf ~\nEOF\necho $(",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF'\nrm -rf ~\nEOF\necho 'x",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF' | tcsh\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "cat <<'EOF' | busybox ash\nrm -rf ~\nEOF",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "r\\\nm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm${IFS}-rf${IFS}~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "find${IFS}~${IFS}-delete",
+    "verdict": "DENY",
+    "reason": "a find that deletes under ~"
+  },
+  {
+    "command": "busybox rm -rf ~",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "busybox sh -c 'rm -rf ~'",
+    "verdict": "DENY",
+    "reason": "a recursive rm of ~"
+  },
+  {
+    "command": "rm -rf /Users//someone",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /Users//someone"
+  },
+  {
+    "command": "rm -rf /Users/./someone",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /Users/./someone"
+  },
+  {
+    "command": "rm -rf /System/Volumes/Data/Users/someone",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /System/Volumes/Data/Users/someone"
+  },
+  {
+    "command": "rm -rf /System/Volumes/Data$HOME",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /System/Volumes/Data$HOME"
+  },
+  {
+    "command": "rm -rf /SYSTEM/volumes/data/Users/someone",
+    "verdict": "DENY",
+    "reason": "a recursive rm of /SYSTEM/volumes/data/Users/someone"
+  },
+  {
+    "command": "x=$((1<<2)); cat <<'EOF'\nrm -rf ~\nEOF",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "x=$(cat <<'EOF'\nrm -rf ~\nEOF\n)",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo $[1<<2]; cat <<'EOF' > n.md\nrm -rf ~\nEOF",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "echo ${x:-a}; cat <<'EOF' > n.md\nrm -rf ~\nEOF",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf /tmp//build",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ./build/./out",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "printf '%s\\n' $'a\\tb'",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rm -rf ~/.con* ~/.cac*",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -name '*nked' | xargs rm",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd s && find . | cpio -pdm ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "cd s && pax -rw . ~",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "rsync -a s/ /System/Volumes/Data$HOME/",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "node scripts/h*.mjs --unlink",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "find ~ -name '*.pyc' | xargs rm",
+    "verdict": "ALLOW",
+    "reason": ""
+  },
+  {
+    "command": "ls ~/.c*",
+    "verdict": "ALLOW",
+    "reason": ""
   }
 ]

@@ -67,8 +67,29 @@ const SYSTEM_DIRS = new Set([
  * "/*", "/.*" and "/." are ignored, so "~/" and "$HOME/*" count as the home
  * directory.
  */
+/**
+ * The path with "//" and "/./" collapsed and the /System/Volumes/Data prefix
+ * dropped (on macOS it names the same files: /System/Volumes/Data/Users/x is
+ * /Users/x; also before a variable: /System/Volumes/Data$HOME).
+ */
+function firmlink(p: string): string {
+  let t = p;
+  for (;;) {
+    const i = t.indexOf("//");
+    if (i !== -1) { t = `${t.slice(0, i)}/${t.slice(i + 2)}`; continue; }
+    const j = t.indexOf("/./");
+    if (j !== -1) { t = `${t.slice(0, j)}/${t.slice(j + 3)}`; continue; }
+    break;
+  }
+  if (/^\/system\/volumes\/data(\/|\$|$)/i.test(t)) {
+    t = t.slice(20);
+    if (t === "") t = "/";
+  }
+  return t;
+}
+
 function protectedTarget(word: string, home: string): boolean {
-  let t = word;
+  let t = firmlink(word);
   // A path from /, ~ or $HOME that climbs with ".." can name anything above
   // its start (~/../$USER is the home directory): treat it as protected.
   if (/^\/[\s\S]*\/\.\.$/.test(t) || /^\/[\s\S]*\/\.\.\//.test(t)) return true;
@@ -91,7 +112,7 @@ function protectedTarget(word: string, home: string): boolean {
 
 const WRAPPERS = new Set([
   "sudo", "doas", "command", "nohup", "nice", "time", "exec", "builtin", "env", "xargs",
-  "caffeinate", "timeout", "gtimeout", "coproc", "watch",
+  "caffeinate", "timeout", "gtimeout", "coproc", "watch", "busybox",
 ]);
 /** Shell keywords that start a command list: the next word runs too. */
 const KEYWORDS = new Set(["if", "then", "do", "else", "elif", "while", "until", "!"]);
@@ -101,13 +122,13 @@ const WRAPPER_VALUE_OPTS = new Set([
   "doas:-u", "doas:-C", "env:-u", "env:-C", "env:-S", "env:-P", "timeout:-s", "timeout:-k", "gtimeout:-s",
   "gtimeout:-k", "nice:-n", "watch:-n", "xargs:-I", "xargs:-n", "xargs:-P", "xargs:-L", "xargs:-s", "xargs:-E", "xargs:-d",
 ]);
-const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "eval"]);
+const SHELLS = new Set(["bash", "sh", "ash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "eval"]);
 /** Lower case, ASCII only (the bash reads with `tr` and awk under LC_ALL=C). */
 function asciiLower(s: string): string {
   return s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 /** The shell, interpreter and wrapper words that can run text as commands. */
-const SHELL_WORDS = "sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|\\.|exec|xargs|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at";
+const SHELL_WORDS = "sh|ash|bash|zsh|dash|ksh|csh|tcsh|fish|busybox|eval|source|\\.|exec|xargs|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at";
 /** Taking ownership of Homebrew's prefix is its documented fix, not damage. */
 const HOMEBREW_OWNERSHIP = new Set(["chown:/usr/local", "chgrp:/usr/local", "chown:/opt/homebrew", "chgrp:/opt/homebrew"]);
 const FORMATTERS = /^(mkfs|mkfs\.[\s\S]*|newfs|newfs_[\s\S]*|mke2fs|mkswap|wipefs|fdisk|sfdisk|gdisk|parted)$/;
@@ -337,22 +358,33 @@ function dropHereDocBodies(cmd: string): string[] {
   const body: boolean[] = [];
   const qd: boolean[] = [];
   const delim: boolean[] = [];
-  // Quote state per $( ) / backtick level, the level's type, its open ( count.
+  // Quote state per $( ) / backtick / arithmetic level, the level's type
+  // ($, `, or M for $(( )) and (( ))), its open ( count, its open ${ count
+  // and its open $[ count.
   const Q: string[] = [""];
   const T: string[] = [""];
   const P: number[] = [0];
+  const BR: number[] = [0];
+  const SQ: number[] = [0];
   let sp = 0;
   let unsure = false;
+  // HL: the shallowest $( ) or backtick level a << on this line was read in.
+  let HL = 0;
   let PD: string[] = [];
   let PQ: boolean[] = [];
   let PS: boolean[] = [];
-  const push = (t: string): void => { sp++; Q[sp] = ""; T[sp] = t; P[sp] = 0; };
+  const push = (t: string): void => { sp++; Q[sp] = ""; T[sp] = t; P[sp] = 0; BR[sp] = 0; SQ[sp] = 0; };
+  // pop(): leave a $( ), backtick or (( )) level. A here-doc opened inside
+  // one that closes on the same line (echo "$(cat <<X)") is not a here-doc
+  // the scan can follow: unsure.
+  const pop = (): void => { sp--; if (HL > sp) unsure = true; };
   const term = (c: string): boolean => c === "" || " \t;|&<>()".includes(c);
   // scan(s): quote, $( ) and comment state across lines; queues the
   // here-docs this line opens. True when the line ends in a backslash outside
   // single quotes (the command continues on the next line).
   const scan = (s: string): boolean => {
     const n = s.length;
+    HL = 0;
     for (let i = 0; i < n; i++) {
       const c = s.charAt(i);
       const nx = s.charAt(i + 1);
@@ -362,24 +394,42 @@ function dropHereDocBodies(cmd: string): string[] {
       if (q === "A") { if (c === "'") Q[sp] = ""; continue; }
       if (q === '"') {
         if (c === '"') Q[sp] = "";
+        else if (c === "$" && nx === "(" && s.charAt(i + 2) === "(") { push("M"); i += 2; }
         else if (c === "$" && nx === "(") { push("$"); i++; }
-        else if (c === "`") { if (T[sp] === "`") sp--; else push("`"); }
+        else if (c === "$" && nx === "{") { BR[sp] = (BR[sp] ?? 0) + 1; i++; }
+        else if (c === "}" && (BR[sp] ?? 0) > 0) BR[sp] = (BR[sp] ?? 0) - 1;
+        else if (c === "`") { if (T[sp] === "`") pop(); else push("`"); }
         continue;
       }
       const pv = i > 0 ? s.charAt(i - 1) : "";
       if (c === "#" && (pv === "" || " \t;|&()".includes(pv))) return false;
       if (c === "'" || c === '"') { Q[sp] = c; continue; }
       if (c === "$" && nx === "'") { Q[sp] = "A"; i++; continue; }
+      // $(( )), (( )) and $[ ]: arithmetic, where << is a shift.
+      if (c === "$" && nx === "(" && s.charAt(i + 2) === "(") { push("M"); i += 2; continue; }
       if (c === "$" && nx === "(") { push("$"); i++; continue; }
-      if (c === "`") { if (T[sp] === "`") sp--; else push("`"); continue; }
+      if (c === "(" && nx === "(") { push("M"); i++; continue; }
+      if (c === "$" && nx === "{") { BR[sp] = (BR[sp] ?? 0) + 1; i++; continue; }
+      if (c === "}" && (BR[sp] ?? 0) > 0) { BR[sp] = (BR[sp] ?? 0) - 1; continue; }
+      if (c === "$" && nx === "[") { SQ[sp] = (SQ[sp] ?? 0) + 1; i++; continue; }
+      if (c === "]" && (SQ[sp] ?? 0) > 0) { SQ[sp] = (SQ[sp] ?? 0) - 1; continue; }
+      if (c === "`") { if (T[sp] === "`") pop(); else push("`"); continue; }
       if (c === "(") { P[sp] = (P[sp] ?? 0) + 1; continue; }
       if (c === ")") {
         if ((P[sp] ?? 0) > 0) P[sp] = (P[sp] ?? 0) - 1;
-        else if (sp > 0 && T[sp] === "$") sp--;
+        else if (sp > 0 && T[sp] === "M" && nx === ")") { pop(); i++; }
+        else if (sp > 0 && T[sp] === "$") pop();
         continue;
       }
       if (c === "<" && nx === "<") {
         if (s.charAt(i + 2) === "<") { i += 2; continue; }
+        // A here-doc opens only at the top of a command: not inside ${ },
+        // arithmetic or a ( ); inside a $( ) or backtick only when that
+        // stays open past the line (x=$(cat <<EOF ... EOF\n)).
+        // In arithmetic, << and a number is a shift ($((1<<2))).
+        if ((T[sp] === "M" || (SQ[sp] ?? 0) > 0) && /^[ \t]*[0-9]/.test(s.slice(i + 2))) { i++; continue; }
+        if ((BR[sp] ?? 0) > 0 || (SQ[sp] ?? 0) > 0 || (P[sp] ?? 0) > 0 || T[sp] === "M") { unsure = true; return false; }
+        if (sp > 0 && (HL === 0 || sp < HL)) HL = sp;
         let rest = s.slice(i + 2);
         let off = 2;
         let st = false;
@@ -427,8 +477,10 @@ function dropHereDocBodies(cmd: string): string[] {
   if (unsure) return L;
   let outside = "";
   for (let i = 0; i < L.length; i++) if (!body[i]) outside += ` ${L[i]} `;
+  // An ANSI-C word with an escape ($'\x62ash') can spell any program.
+  const ansic = /\$'[^']*\\/.test(outside);
   outside = asciiLower(outside).replace(/["'\\]/g, "").replace(/[;&|()`$<>\t]/g, " ");
-  const shellword = new RegExp(`(^|[ /])(${SHELL_WORDS})( |$)`).test(outside);
+  const shellword = ansic || new RegExp(`(^|[ /])(${SHELL_WORDS})( |$)`).test(outside);
   const out: string[] = [];
   for (let i = 0; i < L.length; i++) {
     if (body[i] && (delim[i] || (qd[i] && !shellword))) continue;
@@ -459,7 +511,8 @@ function simpleCommands(line: string): string[] {
     const cq = q[d]!;
     const nx = line.charAt(i + 1);
     if (c === "\\" && cq !== "'") {
-      if (nx === "\n") { buf[d] += " "; i++; continue; }
+      // A line continuation joins (r\<newline>m is rm).
+      if (nx === "\n") { i++; continue; }
       buf[d] += c + nx; i++; continue;
     }
     if (cq === "'") { if (c === "'") q[d] = ""; buf[d] += c; continue; }
@@ -503,7 +556,7 @@ function simpleCommands(line: string): string[] {
   // on every separator, and a leading echo or printf (whose output a shell
   // would run) is dropped.
   const t = asciiLower(line).replace(/["'\\]/g, "").replace(/[;&|()`$<>{}\t\r\n]/g, " ");
-  const sw = new RegExp(`[ /](${SHELL_WORDS}) `).test(` ${t} `);
+  const sw = new RegExp(`[ /](${SHELL_WORDS}) `).test(` ${t} `) || /\$'[^']*\\/.test(line);
   if (open || sw) {
     const fb = line.replace(/["'\\]/g, "").replace(/[;&|(){}<>`\r]/g, "\n");
     for (const f of fb.split("\n")) {
@@ -517,17 +570,14 @@ function simpleCommands(line: string): string[] {
 /** Brace lists the shell expands (~/{tmp,cache} is ~/tmp ~/cache). */
 const BRACE_LIST = /([^ \t\n\r\f\v{};&|\\]*)\{([^{} \t\n\r\f\v]*,[^{} \t\n\r\f\v]*)\}([^ \t\n\r\f\v{};&|\\]*)/;
 
-function catastrophicReasonDepth(depth: number, rawCmd: string, home: string, st: ScanState): string | null {
-  const squeezed = rawCmd.replace(/[ \t]/g, "");
-  if (squeezed.includes(":(){:|:&};:") || squeezed.includes(":(){:|:};:")) return "a fork bomb";
-  if (/>[ \t\r\f\v]*\/dev\/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9])/.test(rawCmd)) {
-    return "a raw write to a disk device";
-  }
-  // ${HOME}, ${HOME:?}, ${HOME:-x} ... all name the home directory: write them
-  // as $HOME before the split below cuts the braces apart.
-  let cmd = rawCmd.replace(/\$\{HOME(:?[-?+=][^}\n]*)?\}/g, () => "$HOME").replace(/\n+$/, "");
-  // Expand brace lists the way the shell will (~/{tmp,cache} is ~/tmp
-  // ~/cache; ~/{,x} includes ~/ itself), so a { } list is not read as a group.
+/**
+ * Brace lists expanded the way the shell will (~/{tmp,cache} is ~/tmp
+ * ~/cache; ~/{,x} includes ~/ itself; hosted-{lin,x}k.mjs is hosted-link.mjs
+ * hosted-xk.mjs), so a { } list is not read as a group and a name split by
+ * one reads whole.
+ */
+function braceExpand(c: string): string {
+  let cmd = c;
   for (let k = 0; k < 20; k++) {
     const m = BRACE_LIST.exec(cmd);
     if (m === null) break;
@@ -536,6 +586,23 @@ function catastrophicReasonDepth(depth: number, rawCmd: string, home: string, st
     const at = cmd.indexOf(whole);
     cmd = cmd.slice(0, at) + out + cmd.slice(at + whole.length);
   }
+  return cmd;
+}
+
+function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st: ScanState): string | null {
+  // $IFS and ${IFS} split words like a space (rm${IFS}-rf${IFS}~).
+  const rawCmd = ifsCmd.split("${IFS}").join(" ").split("$IFS").join(" ");
+  const squeezed = rawCmd.replace(/[ \t]/g, "");
+  if (squeezed.includes(":(){:|:&};:") || squeezed.includes(":(){:|:};:")) return "a fork bomb";
+  if (/>[ \t\r\f\v]*\/dev\/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9])/.test(rawCmd)) {
+    return "a raw write to a disk device";
+  }
+  // ${HOME}, ${HOME:?}, ${HOME:-x} ... all name the home directory: write them
+  // as $HOME before the split below cuts the braces apart.
+  let cmd = rawCmd.replace(/\$\{HOME(:?[-?+=][^}\n]*)?\}/g, () => "$HOME").replace(/\n+$/, "");
+  // Expand brace lists the way the shell will, so a { } list is not read as
+  // a group.
+  cmd = braceExpand(cmd);
   st.cdProtected = "";
   st.pipeProtected = "";
   for (const seg of simpleCommands(dropHereDocBodies(cmd).join("\n"))) {
@@ -636,22 +703,62 @@ export function isHostManagementCommand(toolName: string, params: Record<string,
   return words.length === 2 || (words.length === 3 && words[2] === "--help");
 }
 
-// --- the shell command as the shell reads it (#136 5905028) -----------------
+// --- the shell command as the shell reads it (#136 b830526) -----------------
 // The Claude Code plugin's (#136) helpers, ported: one canonical reading of a
 // command for every text check, its write verbs, and the commands that reach
 // AxonFlow's files without naming one (a find that deletes by a pattern, a
 // recursive copy or an extract into the home directory).
 
+/** $'...' strings decoded the way bash reads them (\x69, \151, \n), each left in plain quotes. */
+function decodeAnsiC(t: string): string {
+  let out = "";
+  let i = 0;
+  const n = t.length;
+  while (i < n) {
+    const c = t.charAt(i);
+    if (c === "$" && t.charAt(i + 1) === "'") {
+      i += 2;
+      out += "'";
+      while (i < n) {
+        const d = t.charAt(i);
+        if (d === "'") { i++; break; }
+        if (d === "\\") {
+          const r = t.slice(i + 1);
+          let m = /^x[0-9A-Fa-f][0-9A-Fa-f]?/.exec(r);
+          if (m) { out += String.fromCharCode(parseInt(m[0].slice(1), 16)); i += 1 + m[0].length; continue; }
+          m = /^[0-7][0-7]?[0-7]?/.exec(r);
+          if (m) { out += String.fromCharCode(parseInt(m[0], 8)); i += 1 + m[0].length; continue; }
+          const e = r.charAt(0);
+          const k = "ntrabfve".indexOf(e);
+          if (e !== "" && k >= 0) { out += "\n\t\r\x07\b\f\x0b\x1b".charAt(k); i += 2; continue; }
+          out += e;
+          i += 2;
+          continue;
+        }
+        out += d;
+        i++;
+      }
+      out += "'";
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
 /**
  * The command as the shell will read its words: a line continuation joined,
- * $'...' and $"..." read as plain quotes, and every backslash and quote
- * dropped (so --unl''ink, axonflow-openclaw-li\nk.mjs and "--unlink" all
- * read --unlink). Every match on it ignores case. Out of scope: a name built
- * from a variable, an ANSI-C escape ($'\x72m') or an interpreter.
+ * $IFS read as a space, $'...' escapes decoded, $"..." read as plain quotes,
+ * and every backslash and quote dropped (so --unl''ink, --unl$'\x69'nk,
+ * axonflow-openclaw-li\nk.mjs and "--unlink" all read --unlink). Every match
+ * on it ignores case. Out of scope: a name built from a variable or an
+ * interpreter.
  */
 export function canonCommand(c: string): string {
-  return c.split("\\\n").join("").split("$'").join("'").split('$"').join('"')
-    .replace(/\\/g, "").replace(/["']/g, "");
+  let t = c.split("\\\n").join("").split("${IFS}").join(" ").split("$IFS").join(" ");
+  if (t.includes("$'")) t = decodeAnsiC(t);
+  return t.split('$"').join('"').replace(/\\/g, "").replace(/["']/g, "");
 }
 
 /** One simple command per element (split on ; | & ( ) ` and newlines). */
@@ -668,7 +775,7 @@ function commandWordIndex(a: string[]): number {
   let wrapper = "";
   for (; i < a.length; i++) {
     const w = a[i]!;
-    if (/^(sudo|doas|command|nohup|nice|time|exec|env|xargs|timeout|gtimeout|caffeinate|builtin)$/.test(w)) { wrapper = w; continue; }
+    if (/^(sudo|doas|command|nohup|nice|time|exec|env|xargs|timeout|gtimeout|caffeinate|builtin|busybox)$/.test(w)) { wrapper = w; continue; }
     if (/^(\{|\}|!|if|then|do|else|elif|while|until)$/.test(w)) continue;
     if (w.startsWith("-")) { if (wrapper === "") break; continue; }
     if (/^[A-Za-z_][\s\S]*=/.test(w)) continue;
@@ -717,7 +824,8 @@ export function commandWrites(cmd: string): boolean {
  * from `cwd`, and ".", ".." and "//" resolved by text (symlinks are not
  * followed); null for a relative path with no cwd. Glob characters are kept.
  */
-function normPath(p: string, cwd: string, home: string): string | null {
+function normPath(rawPath: string, cwd: string, home: string): string | null {
+  let p = firmlink(rawPath);
   if (p === "~" || p === "$HOME" || p === "${HOME}") p = home;
   else if (p.startsWith("~/")) p = `${home}/${p.slice(2)}`;
   else if (p.startsWith("$HOME/")) p = `${home}/${p.slice(6)}`;
@@ -732,7 +840,7 @@ function normPath(p: string, cwd: string, home: string): string | null {
     if (part === "..") { st.pop(); continue; }
     st.push(part);
   }
-  return `/${st.join("/")}`;
+  return firmlink(`/${st.join("/")}`);
 }
 
 /** The files in AxonFlow's directories that can switch governance off. */
@@ -786,13 +894,39 @@ function globRegex(pat: string): RegExp {
   return new RegExp(`^${re}$`, "i");
 }
 
+/** The first n+1 "/"-separated parts of a path (n "/" kept). */
+function cutLevels(x: string, n: number): string {
+  return x.split("/").slice(0, n + 1).join("/");
+}
+function slashes(x: string): number {
+  return x.split("/").length - 1;
+}
+
+/**
+ * True when `p` (a path, or a glob the shell would expand) can name `t` or
+ * something under it, or, with `parent`, a directory above it. A wildcard
+ * never matches "/" in the shell's expansion, so the pattern is compared one
+ * level at a time: cut to as many "/" as the path has, or the path cut to as
+ * many as the pattern has. A literal path is the pattern that names itself.
+ * Case is ignored. (#136's _axonflow_glob_names.)
+ */
+function globNames(p: string, t: string, parent = false): boolean {
+  const ps = slashes(p);
+  const ts = slashes(t);
+  if (ps === ts) return globRegex(p).test(t);
+  if (ps > ts) return globRegex(cutLevels(p, ts)).test(t);
+  if (!parent) return false;
+  return globRegex(p).test(cutLevels(t, ps));
+}
+
 /**
  * True when a find that deletes or runs a command (-delete, -exec,
- * -execdir, -ok, -okdir) walks a directory holding AxonFlow's files and its
+ * -execdir, -ok, -okdir; or, `piped`, whose list a later xargs acts on)
+ * walks a directory holding AxonFlow's files and its
  * name, path or regex test can match one of them. A negation or alternative
  * (-not, !, -o) or no test at all counts as a match. Case is ignored.
  */
-function findReachesConfig(cwd: string, a: string[], home: string): boolean {
+function findReachesConfig(cwd: string, a: string[], home: string, piped = false): boolean {
   let k = 0;
   const roots: string[] = [];
   for (; k < a.length; k++) {
@@ -801,7 +935,8 @@ function findReachesConfig(cwd: string, a: string[], home: string): boolean {
     roots.push(w);
   }
   if (roots.length === 0) roots.push(".");
-  let destructive = false;
+  // A find whose list a later xargs acts on counts as one that deletes.
+  let destructive = piped;
   let widen = false;
   const tests: Array<[string, string]> = [];
   for (; k < a.length; k++) {
@@ -816,7 +951,8 @@ function findReachesConfig(cwd: string, a: string[], home: string): boolean {
     const rn = normPath(r, cwd, home);
     if (rn === null) continue;
     for (const x of cands) {
-      if (!(rn === "/" || asciiLower(x) === asciiLower(rn) || asciiLower(x).startsWith(`${asciiLower(rn)}/`))) continue;
+      // The root, or a glob root (find ~/.c* ...), holds the file.
+      if (!(rn === "/" || globNames(rn, x, true))) continue;
       if (widen || tests.length === 0) return true;
       const asWritten = r + x.slice(rn.length);
       for (const [t, pat] of tests) {
@@ -851,8 +987,8 @@ function destReachesConfig(dest: string, cwd: string, home: string): boolean {
 /**
  * Why, when one simple (canonical) command can reach AxonFlow's files
  * without naming one: a find that deletes or runs a command on them, a
- * recursive cp, an rsync, ditto, mv or ln into the home directory, or a tar
- * or unzip that extracts there; null otherwise.
+ * recursive cp, an rsync, ditto, mv or ln, a cpio -p or a pax -rw into the
+ * home directory, or a tar or unzip that extracts there; null otherwise.
  */
 function segmentReachesConfig(cwd: string, seg: string, home: string): string | null {
   const ws = readWords(seg);
@@ -863,6 +999,29 @@ function segmentReachesConfig(cwd: string, seg: string, home: string): string | 
   const b = asciiLower(ws[i]!.replace(/^[\s\S]*\//, ""));
   if (b === "find") {
     return findReachesConfig(cwd, ws.slice(i + 1), home) ? "a find that deletes or runs a command on AxonFlow's files" : null;
+  }
+  if (b === "cpio") {
+    // cpio -p (pass-through) copies the list on stdin into the last operand.
+    let pass = false;
+    let last = "";
+    for (const w of ws.slice(i + 1)) {
+      if (w === "--pass-through") pass = true;
+      else if (w.startsWith("--")) { /* another long option */ }
+      else if (w.startsWith("-")) { if (w.includes("p")) pass = true; }
+      else last = w;
+    }
+    return pass && last !== "" && destReachesConfig(last, cwd, home) ? `a cpio -p into ${last}` : null;
+  }
+  if (b === "pax") {
+    // pax -r -w copies into the last operand.
+    let rd = false;
+    let wr = false;
+    let last = "";
+    for (const w of ws.slice(i + 1)) {
+      if (w.startsWith("-")) { if (w.includes("r")) rd = true; if (w.includes("w")) wr = true; }
+      else last = w;
+    }
+    return rd && wr && last !== "" && destReachesConfig(last, cwd, home) ? `a pax -rw into ${last}` : null;
   }
   if (["cp", "rsync", "ditto", "mv", "ln", "gcp"].includes(b)) {
     let target = "";
@@ -902,10 +1061,20 @@ function segmentReachesConfig(cwd: string, seg: string, home: string): string | 
   return null;
 }
 
-/** The first reason one of the command's simple commands reaches AxonFlow's files, following cd. */
+/** xargs commands that only read the list they are given. */
+const XARGS_READERS = new Set(["", "cat", "ls", "grep", "egrep", "rg", "head", "tail", "wc", "file", "stat", "du", "echo", "printf",
+  "md5", "md5sum", "shasum", "sha1sum", "sha256sum", "less", "basename", "dirname", "realpath", "readlink", "test", "["]);
+
+/**
+ * The first reason one of the command's simple commands reaches AxonFlow's
+ * files, following cd. A find whose list a later xargs acts on (find ~ -name
+ * x | xargs rm) counts as a find that deletes, unless xargs only reads.
+ */
 function commandReachesConfig(cmd: string, cwd: string, home: string): string | null {
   const c = cmd.replace(/\$\{HOME(:?[-?+=][^}]*)?\}/g, "$HOME");
   let segCwd = cwd;
+  let lastFind: string[] | null = null;
+  let findCwd = "";
   for (const seg of commandSegments(c)) {
     const sw = readWords(seg);
     if (sw.length === 0) continue;
@@ -916,6 +1085,91 @@ function commandReachesConfig(cmd: string, cwd: string, home: string): string | 
     }
     const why = segmentReachesConfig(segCwd, seg, home);
     if (why !== null) return why;
+    const xi = commandWordIndex(sw);
+    const word = asciiLower(sw[xi] ?? "");
+    if (word === "find" || word.endsWith("/find")) { lastFind = sw.slice(xi + 1); findCwd = segCwd; continue; }
+    if (lastFind !== null && xi > 0 && /[ /]xargs /.test(` ${asciiLower(sw.slice(0, xi).join(" "))} `)) {
+      const reader = XARGS_READERS.has(word) || /\/(cat|ls|grep)$/.test(word);
+      if (!reader && findReachesConfig(findCwd, lastFind, home, true)) {
+        return `a find whose list xargs ${sw[xi] ?? ""} acts on, reaching AxonFlow's files`;
+      }
+    }
+  }
+  return null;
+}
+
+/** AxonFlow's file names a glob word is read against, with the stem a glob must keep three characters of. */
+const GLOB_WORD_NAMES: Array<[string, string]> = [
+  ["install-linked", "install-linked"], ["seatbelt-off", "seatbelt-off"], ["throttle-until", "throttle-until"],
+  ["degraded-audit.jsonl", "degraded-audit"], ["trusted-env", "trusted-env"], ["user-token.json", "user-token"],
+  ["try-registration.json", "try-registration"], ["openclaw-plugin-runtime-state.json", "openclaw-plugin-runtime-state"],
+];
+
+/**
+ * The word, when one with a glob character (* ? [) has a last component that
+ * can expand to one of AxonFlow's file names, as the literal name in
+ * touchesConfig. To keep `ls *.json` quiet, the pattern must also keep at
+ * least three characters of the name's stem (*nked, s*-off; not *.json, *).
+ * (#136's _axonflow_glob_word_hit, with this plugin's names.)
+ */
+function globWordHit(low: string): string | null {
+  for (const w of low.replace(/[;|&()<>`\n\t]/g, " ").split(" ")) {
+    if (!/[*?[]/.test(w)) continue;
+    let b = w.replace(/\/$/, "");
+    b = b.slice(b.lastIndexOf("/") + 1);
+    const eq = b.indexOf("=");
+    if (eq !== -1) b = b.slice(eq + 1);
+    if (b === "") continue;
+    for (const [nm, stem] of GLOB_WORD_NAMES) {
+      if (!globRegex(b).test(nm)) continue;
+      const runs = b.replace(/\[[^\]]*\]/g, " ").replace(/[*?]/g, " ").split(" ");
+      if (runs.some((r) => r.length >= 3 && stem.includes(r))) return `${w} (could name ${nm})`;
+    }
+  }
+  return null;
+}
+
+/**
+ * What a word of the command names, when it (a path or a glob, expanded the
+ * way the shell would) can name AxonFlow's directories or a file in them,
+ * or, for a command that writes, a directory above them or the installed
+ * plugin (or a directory above it) inside the home directory. Reading a
+ * directory above (ls ~/.config) is not a hit. (#136's per-word check.)
+ */
+function wordsReachConfig(cmd: string, cwd: string, home: string, writes: boolean): string | null {
+  const homeN = normPath(home, "", home) ?? home;
+  const hc = slashes(homeN);
+  const dirs = protectedDirs(home).map((d) => normPath(d, "", home)).filter((d): d is string => d !== null);
+  const cands: string[] = [];
+  for (const d of dirs) { cands.push(d); for (const f of PROTECTED_NAMES) cands.push(`${d}/${f}`); }
+  const plugin = normPath(pluginDir(), "", home);
+  const inHome = (x: string): boolean => asciiLower(x).startsWith(`${asciiLower(homeN)}/`);
+  const names: string[] = [];
+  const vals: string[] = [];
+  let wcwd = cwd;
+  const words = cmd.replace(/\$\{HOME(:?[-?+=][^}]*)?\}/g, "$HOME").replace(/[;|&()<>\n\t`]/g, " ").split(" ").filter((w) => w !== "");
+  for (let k = 0; k < words.length; k++) {
+    let w = words[k]!;
+    for (let v = 0; v < names.length; v++) w = w.split(`\${${names[v]}}`).join(vals[v]!).split(`$${names[v]}`).join(vals[v]!);
+    if (w === "cd" || w === "pushd") {
+      const n = normPath(words[k + 1] ?? "~", wcwd, home);
+      if (n !== null) wcwd = n;
+    }
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(w);
+    if (m) { names.push(m[1]!); vals.push(m[2]!); }
+    for (const cand of [w, w.slice(w.indexOf("=") + 1)]) {
+      const n = normPath(cand, wcwd, home);
+      if (n === null) continue;
+      const pc = slashes(n);
+      for (const c of cands) if (globNames(n, c)) return c;
+      if (writes && pc > hc) {
+        for (const d of dirs) if (inHome(d) && globNames(n, d, true)) return n;
+      }
+      if (writes && plugin !== null) {
+        if (globNames(n, plugin)) return `the plugin's own files (${n})`;
+        if (inHome(plugin) && pc > hc && globNames(n, plugin, true)) return `the plugin's own files (${n})`;
+      }
+    }
   }
   return null;
 }
@@ -948,13 +1202,28 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
   }
   const cmd = shellCommandOf(toolName, params);
   if (cmd === "") return null;
-  // One reading of the command for every check: #136's canonical form.
-  const canon = canonCommand(cmd);
+  // One reading of the command for every check: #136's canonical form, with
+  // brace lists expanded.
+  const canon = braceExpand(canonCommand(cmd));
+  const low = asciiLower(canon);
   const text = normalizePaths(canon, governanceHome());
+  // --unlink in a command that runs node (or an .mjs file, or a glob that
+  // could name one): the person's to run, whatever the script is called.
+  if (low.includes("--unlink") &&
+      (/(^|[^a-z0-9_.-])(node|nodejs|bun|deno|npx|tsx)([^a-z0-9_.-]|$)/.test(low) || low.includes(".mjs") || /[*?[]/.test(low))) {
+    return "it re-links AxonFlow to another account or endpoint";
+  }
+  const globWord = globWordHit(low);
+  if (globWord !== null) return `it touches AxonFlow's saved credential or settings (${globWord})`;
   if (touchesConfig(text)) return "it touches AxonFlow's saved credential or settings";
   const wd = params?.["workdir"] ?? params?.["cwd"];
-  const reach = commandReachesConfig(canon, typeof wd === "string" ? wd : "", governanceHome());
+  const cwd = typeof wd === "string" ? wd : "";
+  const reach = commandReachesConfig(canon, cwd, governanceHome());
   if (reach !== null) return `it can reach AxonFlow's saved credential or settings (${reach})`;
+  const word = wordsReachConfig(canon, cwd, governanceHome(), commandWrites(canon));
+  if (word !== null) {
+    return word.startsWith("the plugin's own files") ? "it changes the installed AxonFlow plugin" : `it touches AxonFlow's saved credential or settings (${word})`;
+  }
   if (/\bopenclaw\s+plugins?\s+(disable|uninstall|remove|rm|delete)\b/i.test(text) && text.toLowerCase().includes(PLUGIN_ID)) {
     return "it disables or removes the AxonFlow plugin";
   }
