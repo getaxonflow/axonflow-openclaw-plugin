@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **The limit notice names the Hosted plan.** When a limit envelope or a monthly-limit refusal carries `plan_display_name`, the logged notice, the governed block reason and the agent tool result say, for example, `Your Hosted Team plan reached its limit (monthly governed-event allowance, limit 1500000). Governed tool calls pause until <period_resets_at> or an upgrade: <upgrade_url>`. The billing-period reset is named for the daily and monthly governed-event limits; a per-minute or object-count limit names its own `resets_at`. A server that sends no plan name gets the earlier wording. The behaviour at a limit is unchanged: governed tool calls and outbound messages are still blocked.
+- **Server values in the notice are validated before they are shown.** The plan name keeps letters, digits and single spaces (at most 40 characters); a reset time is shown only when it is an RFC 3339 timestamp, which now also applies to `resets_at` in the earlier wording; `upgrade_url` is shown only when it is an `https://` getaxonflow.com address, otherwise the notice links https://getaxonflow.com/saas-pricing/.
+- **README lists the four Hosted plans** (Free, Hosted Starter, Hosted Team, Hosted Scale) with their prices and limits, and describes limits as Hosted limits rather than Free-tier limits.
+
 ## [2.12.0] - 2026-12-01
 
 ### Changed

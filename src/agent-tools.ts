@@ -14,6 +14,7 @@
 
 import type { ClientRef } from "./client-ref.js";
 import { AxonFlowHttpError, describeErrorBody, redactErrorBody } from "./axonflow-client.js";
+import { planLimitLine, safePlanName, safeTimestamp, safeUpgradeUrl } from "./upgrade-prompt.js";
 
 interface ToolContent {
   type: "text";
@@ -519,10 +520,20 @@ export function limitFacts(env: import("./upgrade-prompt.js").V1RateLimitEnvelop
     if (v !== undefined && v !== null && v !== "") facts[k] = v;
   }
   facts["pricing_url"] = PRICING_URL;
+  // Newer servers name the plan. Only validated values are passed on.
+  const planLine = planLimitLine(env);
+  if (planLine !== null) {
+    facts["plan_display_name"] = safePlanName(env.plan_display_name);
+    const periodResetsAt = safeTimestamp(env.period_resets_at);
+    if (periodResetsAt !== null) facts["period_resets_at"] = periodResetsAt;
+    facts["upgrade_url"] = safeUpgradeUrl(env.upgrade_url);
+    facts["notice"] = `AxonFlow: ${planLine}`;
+  }
   return facts;
 }
 
 function limitText(facts: Record<string, unknown>): string {
+  if (typeof facts["notice"] === "string") return facts["notice"];
   const parts = [`AxonFlow Free-tier limit reached (${String(facts["limit_type"])}`];
   if (typeof facts["limit"] === "number") parts[0] += `, limit ${facts["limit"]}`;
   parts[0] += ").";

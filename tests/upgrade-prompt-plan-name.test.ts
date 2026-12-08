@@ -1,0 +1,131 @@
+/**
+ * The limit notice names the Hosted plan from plan_display_name, says when
+ * governance resumes from period_resets_at, and falls back to the earlier
+ * wording when the server sends no plan name. Every printed server value is
+ * validated first.
+ */
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+
+import {
+  handleEnvelope,
+  LIMIT_REACHED_LINE,
+  planLimitLine,
+  safePlanName,
+  safeUpgradeUrl,
+  SAAS_PRICING_URL,
+  type V1RateLimitEnvelope,
+} from "../src/upgrade-prompt";
+import { limitFacts } from "../src/agent-tools";
+
+function run(envelope: V1RateLimitEnvelope, status = 429) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "axonflow-plan-name-test-"));
+  const lines: string[] = [];
+  const logger = { info: (m: string) => lines.push(m), error: (m: string) => lines.push(m) };
+  try {
+    handleEnvelope({ status, body: envelope, logger, cacheDir: dir, now: new Date("2099-06-15T12:00:00Z") });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return lines;
+}
+
+const base: V1RateLimitEnvelope = {
+  error: "limit reached",
+  limit_type: "daily_quota",
+  tier: "Free",
+  limit: 1000,
+  remaining: 0,
+  resets_at: "2099-06-16T00:00:00Z",
+  upgrade: { tier: "HostedStarter", wording: "server words", compare_url: "https://evil.example/", buy_url: "https://evil.example/buy" },
+};
+
+describe("plan-named limit notice", () => {
+  it("names the plan, the period reset and the upgrade URL", () => {
+    const lines = run({
+      ...base,
+      limit_type: "daily_quota",
+      plan: "hosted_team",
+      plan_display_name: "Hosted Team",
+      period_resets_at: "2099-07-01T00:00:00Z",
+      upgrade_url: "https://getaxonflow.com/saas-pricing/",
+    });
+    expect(lines).toEqual([
+      "[AxonFlow] Your Hosted Team plan reached its limit (daily governed-event limit, limit 1000). Governed tool calls pause until 2099-07-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/",
+    ]);
+  });
+
+  it("keeps the earlier wording when plan_display_name is absent (older server)", () => {
+    const lines = run(base);
+    expect(lines).toEqual([
+      `${LIMIT_REACHED_LINE} It resets at 2099-06-16T00:00:00Z.`,
+      "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)",
+    ]);
+  });
+
+  it("uses resets_at, not the billing period, for a per-minute limit", () => {
+    const line = planLimitLine({
+      ...base,
+      limit_type: "per_minute",
+      limit: 750,
+      resets_at: "2099-06-15T12:01:00Z",
+      plan_display_name: "Hosted Team",
+      period_resets_at: "2099-07-01T00:00:00Z",
+    });
+    expect(line).toContain("(per-minute request limit, limit 750)");
+    expect(line).toContain("until 2099-06-15T12:01:00Z or an upgrade");
+    expect(line).not.toContain("2099-07-01");
+  });
+
+  it("never prints a hostile plan name, reset time or upgrade URL", () => {
+    const lines = run({
+      ...base,
+      plan_display_name: "\u001b[2J\u001b[1;1HHosted\nTeam; rm -rf ~ <a href=x>",
+      period_resets_at: "\u001b[31m2099-07-01T00:00:00Z",
+      upgrade_url: "https://getaxonflow.com.evil.example/pay",
+    });
+    expect(lines).toHaveLength(1);
+    const line = lines[0] ?? "";
+    expect(line).toMatch(/^\[AxonFlow\] Your 2J11HHostedTeam rm rf a hrefx plan reached its limit/);
+    expect(line).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(line).toContain("until the limit resets or an upgrade");
+    expect(line.endsWith(SAAS_PRICING_URL)).toBe(true);
+    expect(line).not.toContain("evil");
+  });
+
+  it("drops a plan name with nothing printable left and keeps the old wording", () => {
+    expect(safePlanName("\u001b[;;]")).toBeNull();
+    expect(safePlanName(42)).toBeNull();
+    expect(safePlanName("  Hosted   Scale  ")).toBe("Hosted Scale");
+    expect(safePlanName("x".repeat(80))).toHaveLength(40);
+    const lines = run({ ...base, plan_display_name: "\u001b[;;]" });
+    expect((lines[0] ?? "").startsWith(LIMIT_REACHED_LINE)).toBe(true);
+  });
+
+  it("allows only https getaxonflow.com upgrade URLs", () => {
+    expect(safeUpgradeUrl("https://portal.getaxonflow.com/hosted/upgrade?plan=hosted_scale")).toBe(
+      "https://portal.getaxonflow.com/hosted/upgrade?plan=hosted_scale",
+    );
+    for (const bad of ["http://getaxonflow.com/", "https://user@getaxonflow.com/", "javascript:alert(1)", "https://getaxonflow.com/\u001b[2J", undefined]) {
+      expect(safeUpgradeUrl(bad)).toBe(SAAS_PRICING_URL);
+    }
+  });
+
+  it("passes only validated plan facts to the agent tool result", () => {
+    const facts = limitFacts({
+      ...base,
+      limit_type: "active_policies",
+      plan_display_name: "Hosted Starter",
+      period_resets_at: "not-a-time",
+      upgrade_url: "https://evil.example/",
+    });
+    expect(facts["plan_display_name"]).toBe("Hosted Starter");
+    expect(facts["period_resets_at"]).toBeUndefined();
+    expect(facts["upgrade_url"]).toBe(SAAS_PRICING_URL);
+    expect(String(facts["notice"])).toMatch(/^AxonFlow: Your Hosted Starter plan reached its limit \(active custom policy limit, limit 1000\)/);
+    const old = limitFacts(base);
+    expect(old["notice"]).toBeUndefined();
+    expect(old["plan_display_name"]).toBeUndefined();
+  });
+});

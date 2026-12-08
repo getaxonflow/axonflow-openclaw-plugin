@@ -12,6 +12,7 @@ import { POLICY_CHECK_FAILURE_DEFAULT, shouldGovernTool } from "./config.js";
 import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice.js";
 import { AxonFlowInsecureTransportError, safeHttpsUrlForDisplay } from "./transport.js";
 import { textForDisplay } from "./sanitize-text.js";
+import { planLimitLine } from "./upgrade-prompt.js";
 import {
   catastrophicReason,
   errorText,
@@ -604,6 +605,12 @@ function decideBeforeToolCall(
 
       if (isAxonFlowHostedLimitReached(err)) {
         recordToolCallBlocked();
+        // A server that names the plan gets the plan-named line, built only
+        // from validated fields; an older one keeps the earlier text.
+        const planLine = planLimitLine(
+          (err as AxonFlowHttpError).responseBody,
+          "monthly_governed_events",
+        );
         return {
           block: true,
           // A recognised, structured platform answer (status 429 with the

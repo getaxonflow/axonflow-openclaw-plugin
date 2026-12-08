@@ -13,7 +13,7 @@
 > **Rolling this plugin out for a real team or production workflow?**
 >
 > Choose the path that fits:
-> - **Hosted Starter:** $9.99/month; [verify your email and start secure Checkout](https://getaxonflow.com/saas-pricing/), then link this OpenClaw installation through the Portal
+> - **Hosted:** Free, or Hosted Starter ($9.99/month), Hosted Team ($99.99/month) or Hosted Scale ($499.99/month); [see the plans, verify your email and start secure Checkout](https://getaxonflow.com/saas-pricing/), then link this OpenClaw installation through the Portal
 > - **Free self-hosted:** Community Edition on infrastructure you operate
 
 ---
@@ -96,7 +96,7 @@ Until a fresh Hosted install loads a linked credential, governance is off: tool 
 | After linking: governed tool audit records include tool name, tool input (top-level string values are truncated after 500 characters; nested values are not truncated), up to 500 characters of the serialized result, error text when present, and duration | — |
 | (Separately, to `checkpoint.getaxonflow.com`: the usage heartbeat with plugin version, OS, runtime, instance ID and, as `org_id`, your Hosted tenant ID. See [Telemetry](#telemetry).) | Files outside the OpenClaw runtime |
 
-Hosted Starter includes the governance foundation and a Hosted case Portal. The verified account shows its exact governed-event, case, seat, integration, retention, and burst limits before purchase and through billing status. Higher volume, additional integrations, longer retention, production financial actions, and contractual controls are part of [AxonFlow Enterprise](https://docs.getaxonflow.com/docs/deployment/community-to-enterprise-migration/); contact [hello@getaxonflow.com](mailto:hello@getaxonflow.com). Read the [Community SaaS documentation](https://docs.getaxonflow.com/docs/deployment/community-saas/) for the data boundary and current limits.
+The paid Hosted plans include the governance foundation and a Hosted case Portal. The verified account shows its plan's limits before purchase and through billing status. Larger deployments, production financial actions, and contractual controls are part of [AxonFlow Enterprise](https://docs.getaxonflow.com/docs/deployment/community-to-enterprise-migration/); contact [hello@getaxonflow.com](mailto:hello@getaxonflow.com). Read the [Community SaaS documentation](https://docs.getaxonflow.com/docs/deployment/community-saas/) for the data boundary and current limits.
 
 ### Air-gapped: zero outbound
 
@@ -119,7 +119,7 @@ The plugin recognizes the following environment variables. All are optional with
 | `AXONFLOW_TELEMETRY=off` | Disables the 7-day usage heartbeat to `checkpoint.getaxonflow.com`. Accepted off-values: `off`, `0`, `false`, `no`. |
 | `AXONFLOW_COMMUNITY_SAAS=0` | Disables Hosted bootstrap entirely. With no explicit self-hosted endpoint, governance is off until the client is linked: calls run unchecked, warned and logged locally. Set `pluginConfig.endpoint` (or `AXONFLOW_ENDPOINT`) for self-hosted enforcement. Accepted off-values: `0`, `false`, `off`, `no`. |
 | `AXONFLOW_LEGACY_AUTO_REGISTER` | Obsolete Hosted flag. Setting it cannot create or renew an anonymous Hosted credential; link the client through the Portal instead. |
-| `AXONFLOW_CACHE_DIR` | Overrides the per-user cache dir (telemetry stamp, rate-limit backoff, free-tier throttle + upgrade-prompt stamps). Defaults to `$XDG_CACHE_HOME/axonflow` (Linux), `~/Library/Caches/axonflow` (macOS), `%LOCALAPPDATA%\axonflow` (Windows). |
+| `AXONFLOW_CACHE_DIR` | Overrides the per-user cache dir (telemetry stamp, rate-limit backoff, hosted-limit throttle + upgrade-prompt stamps). Defaults to `$XDG_CACHE_HOME/axonflow` (Linux), `~/Library/Caches/axonflow` (macOS), `%LOCALAPPDATA%\axonflow` (Windows). |
 | `AXONFLOW_CONFIG_DIR` | Overrides the per-user config dir (Community-SaaS registration file, disclosure stamp, plugin runtime-state record read by `axonflow-openclaw-status`). Defaults to OS conventions: `$XDG_CONFIG_HOME/axonflow` (Linux), `~/Library/Application Support/axonflow` (macOS), `%APPDATA%\axonflow` (Windows). |
 | `AXONFLOW_LICENSE_TOKEN` | Retired. Since 2.11.0 the plugin ignores it and sends no licence token; plugin init and `axonflow-openclaw-status` note that it is still set so you can remove it. Hosted Starter is resolved from your linked account. |
 | `AXONFLOW_USER_TOKEN` | Per-user authorization token forwarded on every governed request via the `X-User-Token` header, giving this developer a **validated** `{identity, role}` on the AxonFlow fleet plane: role-scoped reads return the developer's own rows, and audit attribution keys on the token's canonical email — beating the forgeable `userEmail` label — on the planes that consume the header (the MCP tools at `/api/v1/mcp-server` and the audit/decisions/overrides REST surface; the `check-input`/`check-output` hook plane keeps client-scoped attribution on current platforms). Minted by an org admin via the AxonFlow user-token mint API; delivered via managed settings/MDM. Resolution order: `pluginConfig.userToken` wins over this env var, which wins over the `0600` provisioning file `~/.config/axonflow/user-token.json` (a cross-plugin path shared with the other AxonFlow plugins). A malformed value is dropped with a warning — never sent — and resolution falls through to the next source. Unset (default): no header is sent; requests are byte-identical to v2.6.x. |
@@ -136,7 +136,16 @@ This table is the published declaration for user-facing environment variables. T
 <a id="link-your-hosted-account"></a>
 ## Activate Hosted Starter
 
-Hosted Starter is **$9.99 USD per month**. Self-serve enrollment is open: the verified account shows the current governed-event, case, seat, integration, retention, and burst allowances before purchase.
+Hosted has four plans. All are billed monthly; the paid plans carry a 14-day refund.
+
+| Plan | Price | Governed events | Requests/min | Seats | Audit retention | Cases |
+|---|---|---|---|---|---|---|
+| Free | $0 | 1,000 per UTC day | 25 | 1 | 3 days | none |
+| Hosted Starter | $9.99 USD per month | 100,000 per month | 120 | 2 | 30 days | 100/month |
+| Hosted Team | $99.99 USD per month | 1,500,000 per month | 750 | 5 | 90 days | 2,000/month |
+| Hosted Scale | $499.99 USD per month | 10,000,000 per month | 5,000 | 25 | 365 days | 20,000/month |
+
+See [Hosted pricing](https://getaxonflow.com/saas-pricing/). The steps below apply to every paid plan.
 
 To activate an installed plugin:
 

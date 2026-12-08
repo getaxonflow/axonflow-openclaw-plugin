@@ -10,6 +10,7 @@ import { clampRequestTimeoutMs } from "./config.js";
 import {
   handleEnvelope as handleV1Envelope,
   isThrottleActive,
+  planLimitLine,
   type UpgradePromptLogger,
   type V1RateLimitEnvelope,
 } from "./upgrade-prompt.js";
@@ -496,10 +497,13 @@ const noopUpgradePromptLogger: UpgradePromptLogger = {
  * blocking it. The limit type and deadline are in the throttle stamp that
  * handleEnvelope just wrote.
  */
-function deniedGovernedLimit() {
+function deniedGovernedLimit(envelope?: V1RateLimitEnvelope) {
+  const planLine = envelope ? planLimitLine(envelope) : null;
   return {
     allowed: false,
-    block_reason: "AxonFlow tier limit reached; this action cannot proceed without governance.",
+    block_reason: planLine !== null
+      ? `AxonFlow: ${planLine}`
+      : "AxonFlow tier limit reached; this action cannot proceed without governance.",
     policies_evaluated: 0,
     governed_limit: true,
   };
@@ -910,8 +914,9 @@ export class AxonFlowClient {
       if (body["error"] === "hosted_monthly_limit_reached" || tierLimit === "monthly_governed_events") {
         throw new AxonFlowHttpError(429, response.statusText, body, "check-input", tierLimit);
       }
-      if (this.handleEnvelope(response.status, body, response)) {
-        return deniedGovernedLimit();
+      const limitEnvelope = this.handleEnvelope(response.status, body, response);
+      if (limitEnvelope) {
+        return deniedGovernedLimit(limitEnvelope);
       }
       throw new AxonFlowHttpError(429, response.statusText, body, "check-input", tierLimit);
     }
@@ -924,9 +929,10 @@ export class AxonFlowClient {
     // `limit_type` field, and the user-facing semantics differ:
     // policy block = "this tool call hit a policy",
     // envelope = "this account hit a tier cap; Hosted Starter raises it".
-    if (this.handleEnvelope(response.status, data, response)) {
+    const limitEnvelope = this.handleEnvelope(response.status, data, response);
+    if (limitEnvelope) {
       // A recognized limit cannot serve as permission to execute a tool.
-      return deniedGovernedLimit();
+      return deniedGovernedLimit(limitEnvelope);
     }
 
     if (response.status === 403) {
@@ -1023,8 +1029,9 @@ export class AxonFlowClient {
       if (body["error"] === "hosted_monthly_limit_reached" || tierLimit === "monthly_governed_events") {
         throw new AxonFlowHttpError(429, response.statusText, body, "check-output", tierLimit);
       }
-      if (this.handleEnvelope(response.status, body, response)) {
-        return deniedGovernedLimit();
+      const limitEnvelope = this.handleEnvelope(response.status, body, response);
+      if (limitEnvelope) {
+        return deniedGovernedLimit(limitEnvelope);
       }
       throw new AxonFlowHttpError(429, response.statusText, body, "check-output", tierLimit);
     }
@@ -1033,8 +1040,9 @@ export class AxonFlowClient {
 
     // Upgrade-envelope detection — see mcpCheckInput for rationale.
     // An output limit cannot authorize unscanned outbound content.
-    if (this.handleEnvelope(response.status, data, response)) {
-      return deniedGovernedLimit();
+    const limitEnvelope = this.handleEnvelope(response.status, data, response);
+    if (limitEnvelope) {
+      return deniedGovernedLimit(limitEnvelope);
     }
 
     if (response.status === 403) {
