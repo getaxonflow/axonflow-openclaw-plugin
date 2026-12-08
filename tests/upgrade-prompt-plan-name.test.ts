@@ -144,6 +144,12 @@ describe("plan-named limit notice: R3 hardening", () => {
     ["out-of-range fields", "9999-99-99T99:99:99Z"],
     ["hour 24", "2027-01-01T24:00:00Z"],
     ["offset out of range", "2027-01-01T00:00:00+99:00"],
+    ["offset +99:99", "2027-01-01T00:00:00+99:99"],
+    ["offset minutes 60", "2027-01-01T00:00:00+05:60"],
+    ["February 29 in a common year", "2027-02-29T00:00:00Z"],
+    ["February 31", "2028-02-31T00:00:00Z"],
+    ["April 31", "2027-04-31T00:00:00Z"],
+    ["February 29 in 2100 (not a leap year)", "2100-02-29T00:00:00Z"],
   ])("does not print %s as a reset time", (_name, value) => {
     expect(safeTimestamp(value)).toBeNull();
     const lines = run({ ...planned, period_resets_at: value, resets_at: value });
@@ -156,8 +162,11 @@ describe("plan-named limit notice: R3 hardening", () => {
     expect(tool["notice"]).toBeUndefined();
   });
 
-  it("accepts a well-formed time with fraction and offset", () => {
+  it("accepts a well-formed time with fraction and offset, and February 29 in a leap year", () => {
     expect(safeTimestamp("2027-01-31T23:59:59.123456789+05:30")).toBe("2027-01-31T23:59:59.123456789+05:30");
+    expect(safeTimestamp("2028-02-29T00:00:00Z")).toBe("2028-02-29T00:00:00Z");
+    expect(safeTimestamp("2000-02-29T00:00:00Z")).toBe("2000-02-29T00:00:00Z");
+    expect(safeTimestamp("2027-12-31T23:59:59-23:59")).toBe("2027-12-31T23:59:59-23:59");
   });
 
   it("rejects an upgrade URL whose host label starts with a hyphen", () => {
@@ -173,5 +182,79 @@ describe("plan-named limit notice: R3 hardening", () => {
       expect(line).not.toContain("e+");
       expect(line).not.toContain("Infinity");
     }
+  });
+});
+
+describe("plan-named limit notice: Hosted wording and sanitised tool details", () => {
+  function runHosted(envelope: V1RateLimitEnvelope) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "axonflow-plan-name-hosted-"));
+    const lines: string[] = [];
+    try {
+      handleEnvelope({
+        status: 429, body: envelope, cacheDir: dir, hosted: true, now: new Date("2099-06-15T12:00:00Z"),
+        logger: { info: (m: string) => lines.push(m), error: (m: string) => lines.push(m) },
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    return lines;
+  }
+
+  it("Hosted request limit: says AxonFlow is not governing calls and that they run with a warning", () => {
+    expect(runHosted({ ...base, plan_display_name: "Hosted Team", period_resets_at: "2099-07-01T00:00:00Z" })).toEqual([
+      "[AxonFlow] Your Hosted Team plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2099-07-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Calls run with a warning and are logged locally.",
+    ]);
+  });
+
+  it("Hosted per-minute limit: uses resets_at, never the billing period", () => {
+    const [line] = runHosted({
+      ...base, limit_type: "per_minute", limit: 750, resets_at: "2099-06-15T12:01:00Z",
+      plan_display_name: "Hosted Team", period_resets_at: "2099-07-01T00:00:00Z",
+    });
+    expect(line).toContain("AxonFlow is not governing calls until 2099-06-15T12:01:00Z or an upgrade");
+    expect(line).not.toContain("2099-07-01");
+  });
+
+  it("Hosted feature or count limit: names the plan and the link, never says governance stopped", () => {
+    for (const limit_type of ["active_policies", "hitl_approvals_window", "feature_pro_only", "decision_list_size"] as const) {
+      const [line] = runHosted({ ...base, limit_type, plan_display_name: "Hosted Starter" });
+      expect(line).toMatch(/^\[AxonFlow\] Your Hosted Starter plan reached its limit \(.+\)\. Upgrade: https:\/\/getaxonflow\.com\/saas-pricing\/$/);
+      expect(line).not.toMatch(/not governing|pause/);
+    }
+  });
+
+  it("Hosted without plan_display_name: the earlier wording", () => {
+    expect(runHosted(base)[0]).toBe(`${LIMIT_REACHED_LINE} It resets at 2099-06-16T00:00:00Z.`);
+  });
+
+  it("limitFacts copies only sanitised values into the tool details", () => {
+    const hostile = "\u001b[2J" + "x".repeat(5000);
+    const facts = limitFacts({
+      error: hostile,
+      limit_type: ("daily_quota\u001b[31m" + hostile) as V1RateLimitEnvelope["limit_type"],
+      tier: "Free\u0007<script>",
+      limit: 1e300,
+      remaining: -3,
+      window: "daily_utc\u001b[0m" + hostile,
+      resets_at: "9999-99-99T99:99:99Z",
+      period_resets_at: "2027-02-29T00:00:00Z",
+      plan_display_name: "Hosted\u001b[1m Team",
+      upgrade_url: "https://-x.getaxonflow.com/",
+      upgrade: { tier: "HostedStarter", wording: hostile, compare_url: "https://evil.example/", buy_url: "https://evil.example/" },
+    });
+    const text = JSON.stringify(facts);
+    expect(text).not.toMatch(/\\u001b|\\u0007|<script>|evil|e\+300/);
+    expect(text.length).toBeLessThan(600);
+    expect(facts["limit_type"]).toMatch(/^daily_quota[a-z_]{0,29}$/);
+    expect(facts["tier"]).toBe("Freescript");
+    expect(facts["limit"]).toBeUndefined();
+    expect(facts["remaining"]).toBeUndefined();
+    expect(facts["resets_at"]).toBeUndefined();
+    expect(facts["period_resets_at"]).toBeUndefined();
+    expect(facts["plan_display_name"]).toBe("Hosted1m Team");
+    expect(facts["upgrade_url"]).toBe(SAAS_PRICING_URL);
+    expect(Object.keys(facts).sort()).toEqual(
+      ["limit_type", "notice", "plan_display_name", "pricing_url", "tier", "upgrade_url", "window"].sort(),
+    );
   });
 });

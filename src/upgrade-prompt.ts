@@ -119,8 +119,12 @@ export function safeTimestamp(value: unknown): string | null {
   if (typeof value !== "string" || value.length > 40) return null;
   const m = RFC3339_RE.exec(value);
   if (m === null) return null;
-  const [mo, d, h, mi, se] = [m[2], m[3], m[4], m[5], m[6]].map(Number) as [number, number, number, number, number];
-  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) return null;
+  const [y, mo, d, h, mi, se] = [m[1], m[2], m[3], m[4], m[5], m[6]].map(Number) as [number, number, number, number, number, number];
+  if (mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || se > 59) return null;
+  // Days in this month, February 29 only in a leap year.
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1] ?? 0;
+  if (d > daysInMonth) return null;
   const tz = m[8] ?? "Z";
   if (tz !== "Z" && (Number(tz.slice(1, 3)) > 23 || Number(tz.slice(4, 6)) > 59)) return null;
   return value;
@@ -151,28 +155,70 @@ export function limitFactText(limitType: unknown): string {
   }
 }
 
-/**
- * The plan-named limit sentence, built only from validated envelope fields:
- * "Your Hosted Team plan reached its limit (...). Governed tool calls pause
- * until <time> or an upgrade: <url>". Null when the body carries no usable
- * plan_display_name (an older server), so callers keep their old wording.
- *
- * The billing-period reset (period_resets_at) is named only for the
- * governed-event allowances; a per-minute or object-count limit names its
- * own resets_at.
- */
-export function planLimitLine(body: unknown, limitType?: unknown): string | null {
+/** A limit on request volume: on Hosted the call runs degraded (warned and
+ * logged locally) instead of being blocked. Feature and object-count limits
+ * are not request limits. */
+export function isRequestVolumeLimit(limitType: unknown): boolean {
+  return limitType === "per_minute" || limitType === "rate_limited" ||
+    limitType === "daily_quota" || limitType === "monthly_governed_events";
+}
+
+/** The validated plan facts of a limit answer. Every field is safe to print. */
+export interface PlanLimit {
+  plan: string;
+  limitType: string;
+  /** "daily governed-event limit, limit 1000" */
+  fact: string;
+  /** When the limit resets: the billing period's end for the daily and
+   * monthly governed-event limits, the limit's own resets_at otherwise. */
+  reset: string | null;
+  upgradeUrl: string;
+}
+
+/** The plan facts of a limit answer, or null when it carries no usable
+ * plan_display_name (an older server): callers keep their old wording. */
+export function planLimitInfo(body: unknown, limitType?: unknown): PlanLimit | null {
   if (body == null || typeof body !== "object") return null;
   const b = body as Record<string, unknown>;
   const plan = safePlanName(b["plan_display_name"]);
   if (plan === null) return null;
-  const type = limitType ?? b["limit_type"];
+  const rawType = limitType ?? b["limit_type"];
+  const type = typeof rawType === "string" ? rawType.replace(/[^a-z_]/g, "").slice(0, 40) : "";
   const periodLimit = type === "daily_quota" || type === "monthly_governed_events";
-  const reset = safeTimestamp(periodLimit ? b["period_resets_at"] : b["resets_at"]) ?? "the limit resets";
   const limit = typeof b["limit"] === "number" && Number.isSafeInteger(b["limit"]) && b["limit"] >= 0
     ? `, limit ${b["limit"]}`
     : "";
-  return `Your ${plan} plan reached its limit (${limitFactText(type)}${limit}). Governed tool calls pause until ${reset} or an upgrade: ${safeUpgradeUrl(b["upgrade_url"])}`;
+  return {
+    plan,
+    limitType: type,
+    fact: `${limitFactText(type)}${limit}`,
+    reset: safeTimestamp(periodLimit ? b["period_resets_at"] : b["resets_at"]),
+    upgradeUrl: safeUpgradeUrl(b["upgrade_url"]),
+  };
+}
+
+/**
+ * The plan-named sentence where a limit BLOCKS (a self-hosted endpoint):
+ * "Your Hosted Team plan reached its limit (...). Governed tool calls pause
+ * until <time> or an upgrade: <url>". Null without a usable plan name.
+ */
+export function planLimitLine(body: unknown, limitType?: unknown): string | null {
+  const info = planLimitInfo(body, limitType);
+  if (info === null) return null;
+  return `Your ${info.plan} plan reached its limit (${info.fact}). Governed tool calls pause until ${info.reset ?? "the limit resets"} or an upgrade: ${info.upgradeUrl}`;
+}
+
+/**
+ * The plan-named sentence on Hosted. A request limit runs the call degraded:
+ * "Your Hosted Team plan reached its limit (...). AxonFlow is not governing
+ * calls until <time> or an upgrade: <url>. Calls run with a warning and are
+ * logged locally." A feature or object-count limit names the plan and the
+ * upgrade link only, and never says governance stopped.
+ */
+export function hostedPlanLimitLine(info: PlanLimit, resetText?: string): string {
+  const head = `Your ${info.plan} plan reached its limit (${info.fact}).`;
+  if (!isRequestVolumeLimit(info.limitType)) return `${head} Upgrade: ${info.upgradeUrl}`;
+  return `${head} AxonFlow is not governing calls until ${info.reset ?? resetText ?? "the limit resets"} or an upgrade: ${info.upgradeUrl}. Calls run with a warning and are logged locally.`;
 }
 
 /** Shape of the JSON-RPC wrapper used by the MCP path. The `text` field
@@ -419,6 +465,8 @@ export function handleEnvelope(opts: {
   logger: UpgradePromptLogger;
   cacheDir?: string;
   now?: Date;
+  /** Hosted (community-saas): a request limit runs degraded, not blocked. */
+  hosted?: boolean;
 }): HandleEnvelopeResult {
   const { status, body, retryAfterHeader, logger } = opts;
   const cacheDir = opts.cacheDir ?? axonflowCacheDir();
@@ -462,7 +510,12 @@ export function handleEnvelope(opts: {
     // (upgrade.tier "Pro") sold a retired plan in it.
     // A server that names the plan gets the plan-named line; an older one
     // keeps the earlier wording. Every printed field is validated first.
-    const planLine = planLimitLine(envelope);
+    const info = planLimitInfo(envelope);
+    const planLine = info === null
+      ? null
+      : opts.hosted === true
+        ? hostedPlanLimitLine(info)
+        : planLimitLine(envelope);
     if (planLine !== null) {
       logger.info(`[AxonFlow] ${planLine}`);
     } else {

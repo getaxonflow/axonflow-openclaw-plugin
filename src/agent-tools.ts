@@ -14,7 +14,7 @@
 
 import type { ClientRef } from "./client-ref.js";
 import { AxonFlowHttpError, describeErrorBody, redactErrorBody } from "./axonflow-client.js";
-import { planLimitLine, safePlanName, safeTimestamp, safeUpgradeUrl } from "./upgrade-prompt.js";
+import { planLimitInfo, safePlanName, safeTimestamp } from "./upgrade-prompt.js";
 
 interface ToolContent {
   type: "text";
@@ -514,20 +514,39 @@ export const PRICING_URL = "https://getaxonflow.com/pricing/";
  * link a retired payment page.
  */
 export function limitFacts(env: import("./upgrade-prompt.js").V1RateLimitEnvelope): Record<string, unknown> {
-  const facts: Record<string, unknown> = { limit_type: env.limit_type };
-  for (const k of ["tier", "limit", "remaining", "window", "resets_at"] as const) {
-    const v = (env as unknown as Record<string, unknown>)[k];
-    if (v !== undefined && v !== null && v !== "") facts[k] = v;
+  // Only validated values are copied: never a raw server value.
+  const raw = env as unknown as Record<string, unknown>;
+  const safeCount = (v: unknown): number | null =>
+    typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
+  const facts: Record<string, unknown> = {
+    limit_type: typeof raw["limit_type"] === "string" ? raw["limit_type"].replace(/[^a-z_]/g, "").slice(0, 40) : "",
+  };
+  const tier = safePlanName(raw["tier"]);
+  if (tier !== null) facts["tier"] = tier;
+  const limit = safeCount(raw["limit"]);
+  if (limit !== null) facts["limit"] = limit;
+  const remaining = safeCount(raw["remaining"]);
+  if (remaining !== null) facts["remaining"] = remaining;
+  const rawPeriod = raw["window"];
+  if (typeof rawPeriod === "string") {
+    const period = rawPeriod.replace(/[^a-z0-9_]/g, "").slice(0, 40);
+    if (period !== "") facts["window"] = period;
   }
+  const resetsAt = safeTimestamp(raw["resets_at"]);
+  if (resetsAt !== null) facts["resets_at"] = resetsAt;
   facts["pricing_url"] = PRICING_URL;
-  // Newer servers name the plan. Only validated values are passed on.
-  const planLine = planLimitLine(env);
-  if (planLine !== null) {
-    facts["plan_display_name"] = safePlanName(env.plan_display_name);
-    const periodResetsAt = safeTimestamp(env.period_resets_at);
+  // Newer servers name the plan. The notice describes this tool's result
+  // only: it names the plan, the reset and the upgrade link, and makes no
+  // claim about governance (that depends on the endpoint's mode).
+  const info = planLimitInfo(env);
+  if (info !== null) {
+    facts["plan_display_name"] = info.plan;
+    const periodResetsAt = safeTimestamp(raw["period_resets_at"]);
     if (periodResetsAt !== null) facts["period_resets_at"] = periodResetsAt;
-    facts["upgrade_url"] = safeUpgradeUrl(env.upgrade_url);
-    facts["notice"] = `AxonFlow: ${planLine}`;
+    facts["upgrade_url"] = info.upgradeUrl;
+    facts["notice"] = `AxonFlow: Your ${info.plan} plan reached its limit (${info.fact}).` +
+      (info.reset !== null ? ` It resets at ${info.reset}.` : "") +
+      ` Upgrade: ${info.upgradeUrl}`;
   }
   return facts;
 }
@@ -535,12 +554,9 @@ export function limitFacts(env: import("./upgrade-prompt.js").V1RateLimitEnvelop
 function limitText(facts: Record<string, unknown>): string {
   if (typeof facts["notice"] === "string") return facts["notice"];
   const parts = [`AxonFlow Free-tier limit reached (${String(facts["limit_type"])}`];
-  if (typeof facts["limit"] === "number" && Number.isSafeInteger(facts["limit"]) && facts["limit"] >= 0) {
-    parts[0] += `, limit ${facts["limit"]}`;
-  }
+  if (typeof facts["limit"] === "number") parts[0] += `, limit ${facts["limit"]}`;
   parts[0] += ").";
-  const resetsAt = safeTimestamp(facts["resets_at"]);
-  if (resetsAt !== null) parts.push(`It resets at ${resetsAt}.`);
+  if (typeof facts["resets_at"] === "string") parts.push(`It resets at ${facts["resets_at"]}.`);
   parts.push(`Plans: ${PRICING_URL}`);
   return parts.join(" ");
 }

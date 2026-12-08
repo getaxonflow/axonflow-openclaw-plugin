@@ -10,7 +10,9 @@ import { clampRequestTimeoutMs } from "./config.js";
 import {
   handleEnvelope as handleV1Envelope,
   isThrottleActive,
+  planLimitInfo,
   planLimitLine,
+  type PlanLimit,
   type UpgradePromptLogger,
   type V1RateLimitEnvelope,
 } from "./upgrade-prompt.js";
@@ -266,6 +268,8 @@ export interface MCPCheckInputResponse {
   policies_evaluated: number;
   /** Set only on the plugin's own answer for a recognised limit envelope: not a policy decision. */
   governed_limit?: boolean;
+  /** The validated plan facts of that limit envelope, when the server named the plan. */
+  plan_limit?: PlanLimit;
   /**
    * The engine-masked statement, when an allowed statement carried PII under a
    * redact-not-block policy (ADR-056 / platform #2563).
@@ -311,6 +315,8 @@ export interface MCPCheckOutputResponse {
   block_reason?: string;
   /** Set only on the plugin's own answer for a recognised limit envelope: not a policy decision. */
   governed_limit?: boolean;
+  /** The validated plan facts of that limit envelope, when the server named the plan. */
+  plan_limit?: PlanLimit;
   redacted_data?: unknown;
   /**
    * Whether the response redactor RAN (spec: MCPCheckOutputResponse.
@@ -499,6 +505,7 @@ const noopUpgradePromptLogger: UpgradePromptLogger = {
  */
 function deniedGovernedLimit(envelope?: V1RateLimitEnvelope) {
   const planLine = envelope ? planLimitLine(envelope) : null;
+  const planLimit = envelope ? planLimitInfo(envelope) : null;
   return {
     allowed: false,
     block_reason: planLine !== null
@@ -506,6 +513,7 @@ function deniedGovernedLimit(envelope?: V1RateLimitEnvelope) {
       : "AxonFlow tier limit reached; this action cannot proceed without governance.",
     policies_evaluated: 0,
     governed_limit: true,
+    ...(planLimit !== null ? { plan_limit: planLimit } : {}),
   };
 }
 
@@ -519,6 +527,8 @@ function truncateStringValues(obj: Record<string, unknown>, maxLen: number): Rec
 
 export class AxonFlowClient {
   private readonly endpoint: string;
+  /** Hosted (community-saas): only words the limit notice. */
+  private readonly hosted: boolean;
   private readonly authHeader: string;
   private readonly requestTimeoutMs: number;
   /** From `allowInsecureHttpEndpoint`; see transport.ts. */
@@ -576,6 +586,7 @@ export class AxonFlowClient {
     let ep = config.endpoint;
     while (ep.endsWith("/")) ep = ep.slice(0, -1);
     this.endpoint = ep;
+    this.hosted = config.mode === "community-saas";
     // Capped here too, so a client built from a config object made any other
     // way cannot wait on a hung endpoint without end.
     this.requestTimeoutMs = clampRequestTimeoutMs(config.requestTimeoutMs);
@@ -674,6 +685,7 @@ export class AxonFlowClient {
       body,
       retryAfterHeader,
       logger: this.upgradePromptLogger ?? noopUpgradePromptLogger,
+      hosted: this.hosted,
     });
     return result.envelope ?? null;
   }

@@ -12,7 +12,7 @@ import { POLICY_CHECK_FAILURE_DEFAULT, shouldGovernTool } from "./config.js";
 import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice.js";
 import { AxonFlowInsecureTransportError, safeHttpsUrlForDisplay } from "./transport.js";
 import { textForDisplay } from "./sanitize-text.js";
-import { planLimitLine } from "./upgrade-prompt.js";
+import { planLimitInfo, planLimitLine, type PlanLimit } from "./upgrade-prompt.js";
 import {
   catastrophicReason,
   errorText,
@@ -27,6 +27,7 @@ import {
   isReadOnlyTool,
   limitMessage,
   limitReminder,
+  planLimitWarning,
   logDegraded,
   noteDegraded,
   paymentMessage,
@@ -173,20 +174,27 @@ function statementForLog(params: Record<string, unknown> | undefined): string {
 function degradeOverLimit(
   event: { toolName: string; params: Record<string, unknown>; runId?: string },
   limitType: string,
+  planLimit?: PlanLimit | null,
 ): undefined {
   // The stamp only words the warning (when the limit resets); it never
   // decides anything here, so a forged stamp cannot switch governance off.
   const stamp = readThrottleStamp();
   const type = limitType || "rate_limited";
   const deadline = plausibleDeadline(type, stamp);
+  // A server that names the plan gets the plan-named warning (validated
+  // fields only); an older one keeps the earlier wording.
+  const planned = planLimitWarning(
+    planLimit,
+    planLimit ? plausibleDeadline(planLimit.limitType, stamp) : null,
+  );
   noteDegraded({
     kind: "limit",
     detail: type,
     toolName: event.toolName,
     statement: statementForLog(event.params),
     sessionId: event.runId,
-    full: limitMessage(type, deadline),
-    short: limitReminder(type, deadline),
+    full: planned?.full ?? limitMessage(type, deadline),
+    short: planned?.short ?? limitReminder(type, deadline),
   });
   recordToolCallAllowed();
   return undefined;
@@ -600,7 +608,12 @@ function decideBeforeToolCall(
       // keeps its earlier handling (a monthly-limit answer blocks; any other
       // 429 is a failed check that needs approval).
       if (config.mode === "community-saas" && isAxonFlowRequestLimit(err)) {
-        return degradeOverLimit(event, requestLimitType(err));
+        const limitType = requestLimitType(err);
+        return degradeOverLimit(
+          event,
+          limitType,
+          err instanceof AxonFlowHttpError ? planLimitInfo(err.responseBody, limitType) : null,
+        );
       }
 
       if (isAxonFlowHostedLimitReached(err)) {
@@ -615,9 +628,11 @@ function decideBeforeToolCall(
           block: true,
           // A recognised, structured platform answer (status 429 with the
           // hosted-limit code): its sanitised reason is the decision text.
-          blockReason: (err instanceof Error
-            ? err.message
-            : "AxonFlow Hosted Starter monthly allowance reached.") + recoveryHint(),
+          blockReason: (planLine !== null
+            ? `AxonFlow: ${planLine}`
+            : err instanceof Error
+              ? err.message
+              : "AxonFlow Hosted Starter monthly allowance reached.") + recoveryHint(),
         };
       }
 
@@ -712,7 +727,7 @@ function decideBeforeToolCall(
     // The plugin's own answer for a recognised limit envelope is not a policy
     // decision: the call runs degraded.
     if (config.mode === "community-saas" && check.governed_limit === true) {
-      return degradeOverLimit(event, "");
+      return degradeOverLimit(event, "", check.plan_limit);
     }
 
     if (!check.allowed) {
