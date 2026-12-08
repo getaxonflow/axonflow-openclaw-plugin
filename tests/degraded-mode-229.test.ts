@@ -110,7 +110,7 @@ describe("#229: a typed line history expansion can rewrite is asked when it ends
   it.each<string>([
     // fc behind prefixes, quotes and escapes (master's R3 round 2)
     "builtin fc -s", "command fc -s", "time fc", "! fc", "if true; then fc -s; fi", "x=1 fc",
-    "\\fc", "'fc'", "\"fc\"", "f\\c", "f''c", "alias x=fc", "alias x=f\\c", "alias x='f'c", "echo fc", "eval \"fc -s\"",
+    "\\fc", "'fc'", "\"fc\"", "f\\c", "f''c", "alias x=fc", "alias x=f\\c", "alias x='f'c", "echo fc", "echo f\\c", "eval \"fc -s\"",
     // zsh's r as the first word of a command
     "r", "r rm", "builtin r", "command -p r", "time -p r", "x=1 r", "ls; r", "ls && r x",
     "if true; then r; fi", "'r'", "\\r", "{ r; }", "(r)", "nocorrect r", "- r",
@@ -129,6 +129,35 @@ describe("#229: a typed line history expansion can rewrite is asked when it ends
     "c++ a.cc", "node_modules/.bin/jest", "npm run build:prod", "git@x", "user%1", "ls ~/proj", "[ -d x ] && ls", "[[ -n x ]] && ls",
   ])("allows %j", async (line) => {
     expect(await last([w(line + "\n")])).toBe("allow");
+  });
+
+  it.each<string>([
+    // text that runs later (master's R3 round 4): the 8 shapes
+    "eval f? -s X=Y", "eval 'f*' -s X=Y", "builtin eval f? -s X=Y", "eval {fc,-s} X=Y",
+    "alias q='f?'", "alias q='{fc,-s}'", "alias q=r", "PROMPT_COMMAND='f? -s X=Y echo'", "trap 'f? -s X=Y echo' USR1",
+    // the same class through other spellings
+    "command eval f?", "x=1 eval f?", "ls; eval f?", "export PROMPT_COMMAND='f?'", "PROMPT_COMMAND+='; f?'", "PS1='$(f?)'",
+    "precmd() { f? -s; }", "preexec() { r; }", "precmd_functions+=(f?)", "TRAPUSR1() { f?; }", "bind -x '\"\\C-x\": f?'",
+    "alias a=ls b='f*'", "trap 'r' EXIT", "eval r",
+    // a later word that is not itself a command word still asks once the text runs later
+    "PROMPT_COMMAND='ls x f?'", "precmd() { ls f?; }", "TRAPUSR1() { ls x f*; }", "precmd_functions+=(g x f?)",
+  ])("text that runs later asks %j", async (line) => {
+    expect(await last([w(line + "\n")])).toBe("ask");
+  });
+
+  it.each<string>([
+    "alias ll='ls -la'", "alias gs=git", "trap 'rm -f tmp' EXIT", "trap - EXIT", "eval cd /tmp", "alias",
+    // a lone quoted space splits into no words, so it stays allowed
+    "alias sp=' '", "eval ' '",
+    // eval and alias as arguments are plain words
+    "echo eval f?", "grep alias f*.txt", "export PATH=/usr/bin:/bin",
+  ])("text that runs later stays allowed %j", async (line) => {
+    expect(await last([w(line + "\n")])).toBe("allow");
+  });
+
+  it("a tab before ^ makes the line unknown, so it is asked", async () => {
+    expect(await last([w("\t^X^Y\n")])).toBe("ask");
+    expect(await last([w(" ^X^Y\n")])).toBe("ask");
   });
 
   it("not asked before the line ends", async () => {
