@@ -28,6 +28,7 @@ import { installWasLinked, relinkMessage } from "./install-linked.js";
 import {
   limitMessage,
   limitReminder,
+  errorText,
   limitStampGates,
   logDegraded,
   noteDegraded,
@@ -89,7 +90,9 @@ export function createMessageSendingHandler(
     try {
       return await check(event);
     } catch (err) {
-      const why = String(err instanceof Error ? err.message : err).slice(0, 200);
+      // errorText never throws: no path out of this handler is a rejection,
+      // which the gateway would treat as "send".
+      const why = errorText(err);
       try {
         logDegraded({ kind: "seatbelt", detail: `internal error, cancelled: ${why}`, toolName: "message_sending", statement: "" });
         console.warn(`[AxonFlow] the plugin's message checks failed (${why}), so the message was cancelled. Restart the OpenClaw gateway; if it persists, reinstall the AxonFlow plugin.`);

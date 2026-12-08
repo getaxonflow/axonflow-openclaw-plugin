@@ -727,19 +727,19 @@ describe("a self-hosted auth failure that onError allows is warned and logged", 
   });
 });
 
-// #136 (axonflow-claude-plugin) b830526 is the reference seatbelt: the
-// fixture is its lib's verdict and reason on the shared probe corpus (472
-// commands: the round-1, round-3, round-4 and round-5 probes, multi-line
-// here-docs, shell words in any case, find anchors, here-docs opened only at
-// the top of a command, $IFS, busybox and /System/Volumes/Data included).
-// Every verdict and every reason must match here.
-describe("seatbelt parity with the Claude Code plugin's reference (#136 b830526)", () => {
-  const rows = (JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "seatbelt-136-b830526.json"), "utf8")) as Array<{
+// #136 (axonflow-claude-plugin) at its merged head 237510a is the reference
+// seatbelt: the fixture is its verdict and reason for each of 985 commands
+// (the round 1-5 corpus, the round 6-8 probe vectors, the latency shapes, the
+// legit sets and the false-alarm list), classified by the bash library and
+// never run. Every verdict and every reason must match here. The round-5
+// reference (b830526) differs from it on 41 of them.
+describe("seatbelt parity with the Claude Code plugin's reference (#136 237510a)", () => {
+  const rows = (JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "seatbelt-136-237510a.json"), "utf8")) as Array<{
     command: string;
     verdict: "DENY" | "ALLOW";
     reason: string;
   }>).map((r) => [r.command, r.verdict, r.reason] as const);
-  it("has the whole corpus", () => expect(rows.length).toBe(472));
+  it("has the whole corpus", () => expect(rows.length).toBe(985));
   it.each(rows)("%j -> %s %s", (cmd, want, reason) => {
     const got = catastrophicReason("exec", { command: cmd }, HOME);
     expect(got === null ? "ALLOW" : "DENY").toBe(want);

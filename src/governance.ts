@@ -14,7 +14,13 @@ import { AxonFlowInsecureTransportError, safeHttpsUrlForDisplay } from "./transp
 import { textForDisplay } from "./sanitize-text.js";
 import {
   catastrophicReason,
+  errorText,
   governanceOffReason,
+  shellInputProblem,
+  SLOW_RULE,
+  SLOW_REASON,
+  startCheckClock,
+  stopCheckClock,
   isHostManagementCommand,
   isReadOnlyTool,
   limitMessage,
@@ -322,9 +328,14 @@ export function createBeforeToolCallHandler(
     toolCallId?: string;
   }): Promise<BeforeToolCallResult | undefined> => {
     try {
+      // The seatbelt and the config check share one time budget per call
+      // (CHECK_MAX_MS): past it they ask, never allow.
+      startCheckClock();
       return await check(event);
     } catch (err) {
       return internalErrorBlock(event, err);
+    } finally {
+      stopCheckClock();
     }
   };
 }
@@ -334,7 +345,7 @@ export function internalErrorBlock(
   event: { toolName: string; runId?: string },
   err: unknown,
 ): BeforeToolCallResult {
-  const why = String(err instanceof Error ? err.message : err).slice(0, 200);
+  const why = errorText(err);
   try {
     logDegraded({ kind: "seatbelt", detail: `internal error, blocked: ${why}`, toolName: event.toolName, statement: "", sessionId: event.runId });
     recordToolCallBlocked();
@@ -375,6 +386,23 @@ function beforeToolCallChecks(
       });
       recordToolCallBlocked();
       return { block: true, blockReason: injectedEnvMessage(injected) };
+    }
+    // A shell call whose input cannot be read for sure as one command is
+    // blocked, never checked by a guess (#154's fail-closed reading).
+    const unreadable = shellInputProblem(event.toolName, event.params);
+    if (unreadable !== null) {
+      logDegraded({
+        kind: "seatbelt",
+        detail: `unreadable shell input: ${unreadable}`,
+        toolName: String(event.toolName),
+        statement: "",
+        sessionId: event.runId,
+      });
+      recordToolCallBlocked();
+      return {
+        block: true,
+        blockReason: `AxonFlow governance blocked: ${unreadable}, so this shell call cannot be checked.`,
+      };
     }
     const result = await decide(event);
     if (result !== undefined) return result;
@@ -431,6 +459,26 @@ function decideBeforeToolCall(
         statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
         sessionId: event.runId,
       });
+    } else if (seatbelt === SLOW_RULE) {
+      // Too long or too complex to check in time: the person decides,
+      // before any request (never an allow).
+      logDegraded({
+        kind: "seatbelt",
+        detail: SLOW_REASON,
+        toolName: event.toolName,
+        statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
+        sessionId: event.runId,
+      });
+      recordToolCallApprovalRequired();
+      return {
+        requireApproval: {
+          title: "AxonFlow: approve a command it cannot check",
+          description: `This command needs your approval: it is ${SLOW_REASON}, so the local seatbelt could not read it.`,
+          severity: "critical",
+          timeoutMs: 60_000,
+          timeoutBehavior: "deny",
+        },
+      };
     } else if (seatbelt !== null) {
       logDegraded({
         kind: "seatbelt",

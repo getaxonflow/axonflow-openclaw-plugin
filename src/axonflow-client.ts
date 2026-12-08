@@ -6,6 +6,7 @@
  */
 
 import type { AxonFlowPluginConfig } from "./config.js";
+import { clampRequestTimeoutMs } from "./config.js";
 import {
   handleEnvelope as handleV1Envelope,
   isThrottleActive,
@@ -571,7 +572,9 @@ export class AxonFlowClient {
     let ep = config.endpoint;
     while (ep.endsWith("/")) ep = ep.slice(0, -1);
     this.endpoint = ep;
-    this.requestTimeoutMs = config.requestTimeoutMs ?? 8000;
+    // Capped here too, so a client built from a config object made any other
+    // way cannot wait on a hung endpoint without end.
+    this.requestTimeoutMs = clampRequestTimeoutMs(config.requestTimeoutMs);
     this.allowInsecureHttp = config.allowInsecureHttpEndpoint === true;
     const credentials = Buffer.from(
       `${config.clientId}:${config.clientSecret}`,

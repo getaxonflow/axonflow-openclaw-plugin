@@ -32,6 +32,25 @@ import { realHome } from "./env-injection.js";
 import { axonflowCacheDir, axonflowConfigDir } from "./cache-dir.js";
 import { VERSION } from "./version.js";
 
+/**
+ * A short text for a thrown value that never throws itself: an error whose
+ * message getter or toString throws reads as "unknown error".
+ */
+export function errorText(err: unknown): string {
+  try {
+    return String(err instanceof Error ? err.message : err).slice(0, 200);
+  } catch {
+    return "unknown error";
+  }
+}
+
+/**
+ * Trailing newlines, matched only from the last character that is not one:
+ * /\n+$/ retries at every newline of a run and is quadratic on a long run
+ * in the middle of a command (60,000 line feeds took 3.5 s).
+ */
+const TRAILING_NEWLINES = /(?<!\n)\n+$/;
+
 /** This plugin's id, as `openclaw plugins disable` names it. */
 export const PLUGIN_ID = "axonflow-governance";
 
@@ -88,12 +107,138 @@ function firmlink(p: string): string {
   return t;
 }
 
+// --- check budgets (#136 round 6, #152) --------------------------------------
+//
+// A check that cannot finish in time, or a command too big to read, is never
+// allowed: the seatbelt and the config check answer SLOW_RULE, and the hook
+// asks the person (requireApproval). OpenClaw has no timeout of its own on
+// before_tool_call, so these bounds are what keep a call from stalling.
+
+/** The rule a check answers when it cannot read the command in time. */
+export const SLOW_RULE = "__AXF_SLOW__";
+/** What the person sees for SLOW_RULE. */
+export const SLOW_REASON = "a command too long or complex to check in time";
+/** A command longer than this is not read at all (any depth). */
+export const CHECK_MAX_BYTES = 262144;
+/** Before any per-word work: a command (data here-doc bodies dropped) over this... */
+export const CHECK_MAX_CMD_BYTES = 65536;
+/** ...or one word over this is asked (#152). */
+export const CHECK_MAX_WORD_BYTES = 16384;
+/** More brace lists than this are not expanded; nothing denied means asked. */
+export const BRACE_MAX_GROUPS = 128;
+/** The time budget the checks of one call share. */
+export const CHECK_MAX_MS = 6000;
+
+let checkDeadline = 0;
+/** Start the shared time budget for one call's checks (the hook calls it). */
+export function startCheckClock(ms: number = CHECK_MAX_MS): void {
+  checkDeadline = Date.now() + ms;
+}
+/** Stop the clock: a check made outside a hook call has no deadline. */
+export function stopCheckClock(): void {
+  checkDeadline = 0;
+}
+function outOfTime(): boolean {
+  return checkDeadline > 0 && Date.now() >= checkDeadline;
+}
+
+/**
+ * The reason when the command (its data here-doc bodies dropped) is longer
+ * than CHECK_MAX_CMD_BYTES or holds a word longer than CHECK_MAX_WORD_BYTES;
+ * null otherwise. Checked before any per-word work (#152).
+ */
+export function sizeOver(cmd: string): string | null {
+  let c = cmd;
+  if (c.length <= CHECK_MAX_WORD_BYTES) return null;
+  if (c.includes("<<")) c = dropHereDocBodies(c).join("\n").replace(TRAILING_NEWLINES, "");
+  if (c.length > CHECK_MAX_CMD_BYTES) return `a command too long to check (over ${CHECK_MAX_CMD_BYTES} characters)`;
+  if (c.length <= CHECK_MAX_WORD_BYTES) return null;
+  for (const line of c.split("\n")) {
+    for (const w of line.split(/[ \t]+/)) {
+      if (w.length > CHECK_MAX_WORD_BYTES) return `a word too long to check (over ${CHECK_MAX_WORD_BYTES} characters)`;
+    }
+  }
+  return null;
+}
+
+/**
+ * $'...' words decoded the way bash reads them (\x2d, \055, -, \n ...),
+ * each left in single quotes: $'-rf' and $'\055rf' are '-rf'. A code point
+ * outside ASCII stands as "?". The port of _axonflow_ansic_decode.
+ */
+export function ansicDecode(t: string): string {
+  let out = "";
+  let i = 0;
+  const n = t.length;
+  const HEX = "0123456789abcdefABCDEF";
+  while (i < n) {
+    const c = t.charAt(i);
+    if (c === "$" && t.charAt(i + 1) === "'") {
+      i += 2;
+      out += "'";
+      while (i < n) {
+        const d = t.charAt(i);
+        if (d === "'") { i++; break; }
+        if (d === "\\") {
+          const r = t.slice(i + 1, i + 13);
+          const r0 = r.charAt(0);
+          if (r0 === "u" || r0 === "U") {
+            const mx = r0 === "u" ? 4 : 8;
+            let hd = "";
+            for (let k = 1; k <= mx && HEX.includes(r.charAt(k)) && r.charAt(k) !== ""; k++) hd += r.charAt(k);
+            if (hd !== "") {
+              const v = parseInt(hd, 16);
+              out += v > 0 && v < 128 ? String.fromCharCode(v) : "?";
+              i += 2 + hd.length;
+              continue;
+            }
+          }
+          const mx = /^x[0-9A-Fa-f][0-9A-Fa-f]?/.exec(r);
+          if (mx) { out += String.fromCharCode(parseInt(mx[0].slice(1), 16)); i += 1 + mx[0].length; continue; }
+          const mo = /^[0-7][0-7]?[0-7]?/.exec(r);
+          if (mo) { out += String.fromCharCode(parseInt(mo[0], 8)); i += 1 + mo[0].length; continue; }
+          const m = "ntrabfve".indexOf(r0);
+          if (r0 !== "" && m >= 0) { out += "\n\t\r\u0007\b\f\u000b\u001b".charAt(m); i += 2; continue; }
+          out += r0;
+          i += 2;
+          continue;
+        }
+        out += d;
+        i++;
+      }
+      out += "'";
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
 function protectedTarget(word: string, home: string): boolean {
   let t = firmlink(word);
-  // A path from /, ~ or $HOME that climbs with ".." can name anything above
-  // its start (~/../$USER is the home directory): treat it as protected.
+  // A path from / that climbs with ".." can name anything: protected.
   if (/^\/[\s\S]*\/\.\.$/.test(t) || /^\/[\s\S]*\/\.\.\//.test(t)) return true;
-  if (t === "~/.." || t.startsWith("~/../") || t === "$HOME/.." || t.startsWith("$HOME/../")) return true;
+  // A path from ~ or $HOME is resolved by text first, so ~/x/../* is ~/*.
+  const pm = /^(~|\$HOME|\$\{HOME\})\/([\s\S]*)$/.exec(t);
+  if (pm && /\/\.\.$|\/\.\.\//.test(t)) {
+    const pre = pm[1]!;
+    const rest = pm[2]!;
+    // Longer than any path the system takes: protected, not resolved.
+    if (rest.length > 4096) return true;
+    const kept: string[] = [];
+    let up = false;
+    // bash reads the first line only (read <<<).
+    for (const part of rest.split("\n")[0]!.split("/")) {
+      if (part === "" || part === ".") continue;
+      if (part === "..") { if (kept.length > 0) kept.pop(); else up = true; continue; }
+      kept.push(part);
+    }
+    // Above ~ (~/../x) can name anything: protected.
+    if (up) return true;
+    t = pre + (kept.length > 0 ? `/${kept.join("/")}` : "");
+    if (word.endsWith("/")) t += "/";
+  }
   for (;;) {
     if (t === "/") break;
     if (t.endsWith("/*")) t = t.slice(0, -2);
@@ -103,7 +248,8 @@ function protectedTarget(word: string, home: string): boolean {
     else break;
     if (t === "") { t = "/"; break; }
   }
-  if (t === "/" || t === "~" || t === "$HOME" || t === "${HOME}") return true;
+  if (t === "/*") t = "/";
+  if (t === "/" || t === "~" || t === "$HOME" || t === "${HOME}" || t === "~/*") return true;
   if (SYSTEM_DIRS.has(t)) return true;
   if (home !== "" && home !== "/" && t === (home.endsWith("/") ? home.slice(0, -1) : home)) return true;
   if (/^\/(Users|home)\/[\s\S]*\/[\s\S]*$/.test(t)) return false;
@@ -112,7 +258,7 @@ function protectedTarget(word: string, home: string): boolean {
 
 const WRAPPERS = new Set([
   "sudo", "doas", "command", "nohup", "nice", "time", "exec", "builtin", "env", "xargs",
-  "caffeinate", "timeout", "gtimeout", "coproc", "watch", "busybox",
+  "caffeinate", "timeout", "gtimeout", "coproc", "watch", "busybox", "arch", "setsid", "stdbuf",
 ]);
 /** Shell keywords that start a command list: the next word runs too. */
 const KEYWORDS = new Set(["if", "then", "do", "else", "elif", "while", "until", "!"]);
@@ -121,14 +267,17 @@ const WRAPPER_VALUE_OPTS = new Set([
   "sudo:-u", "sudo:-g", "sudo:-h", "sudo:-p", "sudo:-C", "sudo:-U", "sudo:-r", "sudo:-t", "sudo:-D", "sudo:-T",
   "doas:-u", "doas:-C", "env:-u", "env:-C", "env:-S", "env:-P", "timeout:-s", "timeout:-k", "gtimeout:-s",
   "gtimeout:-k", "nice:-n", "watch:-n", "xargs:-I", "xargs:-n", "xargs:-P", "xargs:-L", "xargs:-s", "xargs:-E", "xargs:-d",
+  "stdbuf:-o", "stdbuf:-e", "stdbuf:-i", "arch:-arch", "arch:-e",
 ]);
-const SHELLS = new Set(["bash", "sh", "ash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "eval"]);
+const SHELLS = new Set(["bash", "sh", "ash", "zsh", "dash", "ksh", "mksh", "rbash", "csh", "tcsh", "fish", "su", "eval"]);
 /** Lower case, ASCII only (the bash reads with `tr` and awk under LC_ALL=C). */
 function asciiLower(s: string): string {
   return s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 /** The shell, interpreter and wrapper words that can run text as commands. */
-const SHELL_WORDS = "sh|ash|bash|zsh|dash|ksh|csh|tcsh|fish|busybox|eval|source|\\.|exec|xargs|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at";
+const SHELL_WORDS = "sh|ash|bash|zsh|dash|ksh|mksh|rbash|csh|tcsh|fish|busybox|arch|setsid|stdbuf|eval|source|\\.|exec|xargs|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at";
+/** The same, plus the builtins that read text a later line may run (read, mapfile): for here-doc bodies. */
+const HEREDOC_SHELL_WORDS = "sh|ash|bash|zsh|dash|ksh|mksh|rbash|csh|tcsh|fish|busybox|arch|setsid|stdbuf|eval|source|\\.|exec|xargs|read|mapfile|readarray|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at";
 /** Taking ownership of Homebrew's prefix is its documented fix, not damage. */
 const HOMEBREW_OWNERSHIP = new Set(["chown:/usr/local", "chgrp:/usr/local", "chown:/opt/homebrew", "chgrp:/opt/homebrew"]);
 const FORMATTERS = /^(mkfs|mkfs\.[\s\S]*|newfs|newfs_[\s\S]*|mke2fs|mkswap|wipefs|fdisk|sfdisk|gdisk|parted)$/;
@@ -156,7 +305,9 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
   // Quotes only group words here (the caller split on every separator), so
   // dropping them gives the words the program would receive: "-exec" and
   // '-ex''ec' both read as -exec.
-  const seg = rawSeg.replace(/["']/g, "").replace(REDIRECTION, " ");
+  // $'-rf' and $'\055rf' are -rf: decoded before the quotes are dropped.
+  const decoded = rawSeg.includes("$'") ? ansicDecode(rawSeg) : rawSeg;
+  const seg = decoded.replace(/["']/g, "").replace(REDIRECTION, " ");
   // \rm and rm run the same program (the backslash only skips an alias).
   const words = readWords(seg).map((w) => (w.startsWith("\\") ? w.slice(1) : w));
   const n = words.length;
@@ -353,11 +504,34 @@ function listsProtected(seg: string, home: string): string {
  * never closed, a << it cannot read), no line is exempt. Line continuations
  * are joined later. (The first awk of the bash.)
  */
+/**
+ * True when a command word in the line has a glob character (/bin/[s]h,
+ * ba?h), other than the test command [ or [[: such a word can be a shell.
+ */
+function cmdGlob(line: string): boolean {
+  let l = line;
+  const re = /(^|[;&|(])[ \t]*[^ \t;&|()<>=]*[*?[][^ \t;&|()<>]*/;
+  for (;;) {
+    const m = re.exec(l);
+    if (m === null) return false;
+    const w = m[0].replace(/^[;&|( \t]+/, "");
+    l = l.slice(m.index + m[0].length);
+    if (w !== "[" && w !== "[[") return true;
+  }
+}
+
 function dropHereDocBodies(cmd: string): string[] {
   const L = cmd.split("\n");
+  // No << anywhere: no here-doc, every line is code.
+  if (!cmd.includes("<<")) return L;
   const body: boolean[] = [];
   const qd: boolean[] = [];
   const delim: boolean[] = [];
+  // bid: which here-doc a body line belongs to; runs: an unquoted body that
+  // has a $( ), a backtick or a line continuation, which the shell runs.
+  const bid: number[] = [];
+  const runs: boolean[] = [];
+  let nb = 0;
   // Quote state per $( ) / backtick / arithmetic level, the level's type
   // ($, `, or M for $(( )) and (( ))), its open ( count, its open ${ count
   // and its open $[ count.
@@ -427,10 +601,10 @@ function dropHereDocBodies(cmd: string): string[] {
         // arithmetic or a ( ); inside a $( ) or backtick only when that
         // stays open past the line (x=$(cat <<EOF ... EOF\n)).
         // In arithmetic, << and a number is a shift ($((1<<2))).
-        if ((T[sp] === "M" || (SQ[sp] ?? 0) > 0) && /^[ \t]*[0-9]/.test(s.slice(i + 2))) { i++; continue; }
+        if ((T[sp] === "M" || (SQ[sp] ?? 0) > 0) && /^[ \t]*[0-9]/.test(s.slice(i + 2, i + 66))) { i++; continue; }
         if ((BR[sp] ?? 0) > 0 || (SQ[sp] ?? 0) > 0 || (P[sp] ?? 0) > 0 || T[sp] === "M") { unsure = true; return false; }
         if (sp > 0 && (HL === 0 || sp < HL)) HL = sp;
-        let rest = s.slice(i + 2);
+        let rest = s.slice(i + 2, i + 514);
         let off = 2;
         let st = false;
         if (rest.startsWith("-")) { st = true; rest = rest.slice(1); off++; }
@@ -467,23 +641,39 @@ function dropHereDocBodies(cmd: string): string[] {
         const t = PS[k] ? L[i]!.replace(/^\t+/, "") : L[i]!;
         body[i] = true;
         qd[i] = PQ[k]!;
+        bid[i] = nb + k;
+        // An unquoted body runs only its $( ), backticks and the lines a
+        // trailing backslash joins: without them it is data too.
+        if (!PQ[k] && t !== PD[k] && /\$\(|`|\\$/.test(L[i]!)) runs[nb + k] = true;
         if (t === PD[k]) { delim[i] = true; found = true; break; }
+        // A line that starts with the delimiter but is not it (EOF) inside
+        // $( ), EOF; ..., EOF followed by a space) may end the here-doc for
+        // some shell: unsure, so every line is read as code.
+        if (t.startsWith(PD[k]!)) unsure = true;
       }
       if (!found) unsure = true;
     }
+    nb += PD.length;
     PD = []; PQ = []; PS = [];
   }
   if (sp !== 0 || Q[0] !== "" || cont) unsure = true;
   if (unsure) return L;
   let outside = "";
-  for (let i = 0; i < L.length; i++) if (!body[i]) outside += ` ${L[i]} `;
+  let varcmd = false;
+  for (let i = 0; i < L.length; i++) {
+    if (body[i]) continue;
+    outside += ` ${L[i]} `;
+    // A command word that is a variable or a glob ($SHELL, "$X", /bin/[s]h)
+    // can be a shell.
+    if (/(^|[;&|(])[ \t]*"?\$[A-Za-z_{(]/.test(L[i]!) || cmdGlob(L[i]!)) varcmd = true;
+  }
   // An ANSI-C word with an escape ($'\x62ash') can spell any program.
   const ansic = /\$'[^']*\\/.test(outside);
   outside = asciiLower(outside).replace(/["'\\]/g, "").replace(/[;&|()`$<>\t]/g, " ");
-  const shellword = ansic || new RegExp(`(^|[ /])(${SHELL_WORDS})( |$)`).test(outside);
+  const shellword = ansic || varcmd || new RegExp(`(^|[ /])(${HEREDOC_SHELL_WORDS})( |$)`).test(outside);
   const out: string[] = [];
   for (let i = 0; i < L.length; i++) {
-    if (body[i] && (delim[i] || (qd[i] && !shellword))) continue;
+    if (body[i] && (delim[i] || (!shellword && (qd[i] || !runs[bid[i]!])))) continue;
     out.push(L[i]!);
   }
   return out;
@@ -567,29 +757,137 @@ function simpleCommands(line: string): string[] {
   return lines.map((s) => s.replace(/^[ \t\r\f\v]*!/, ""));
 }
 
-/** Brace lists the shell expands (~/{tmp,cache} is ~/tmp ~/cache). */
-const BRACE_LIST = /([^ \t\n\r\f\v{};&|\\]*)\{([^{} \t\n\r\f\v]*,[^{} \t\n\r\f\v]*)\}([^ \t\n\r\f\v{};&|\\]*)/;
+/** M[i] = the index of the } closing the { at i, or -1. */
+function matchBraces(w: string): number[] {
+  const M: number[] = new Array<number>(w.length).fill(-1);
+  const S: number[] = [];
+  for (let i = 0; i < w.length; i++) {
+    const c = w.charAt(i);
+    if (c === "{") S.push(i);
+    else if (c === "}" && S.length > 0) M[S.pop()!] = i;
+  }
+  return M;
+}
+
+function oddQuotes(x: string): boolean {
+  return (x.split('"').length - 1) % 2 === 1 || (x.split("'").length - 1) % 2 === 1;
+}
+
+/** A word too big to expand: as a glob (each outermost closed list but ${...} as *), then its pieces. */
+function braceOverWord(w: string): string {
+  const M = matchBraces(w);
+  let out = "";
+  let start = 0;
+  let i = 0;
+  while (i < w.length) {
+    if (w.charAt(i) === "{" && M[i]! >= 0) {
+      if (i > 0 && w.charAt(i - 1) === "$") { i = M[i]! + 1; continue; }
+      out += `${w.slice(start, i)}*`;
+      i = M[i]! + 1;
+      start = i;
+      continue;
+    }
+    i++;
+  }
+  return `${out}${w.slice(start)} ${w.replace(/[{},]/g, " ")}`;
+}
+
+/** The expansion of one word, or null when it is too big (over 64 words, or a queue past 256). */
+function expandWord(w: string): string | null {
+  const Q: string[] = [w];
+  const QF: number[] = [0];
+  let h = 0;
+  const words: string[] = [];
+  while (h < Q.length) {
+    const cur = Q[h]!;
+    const from = QF[h]!;
+    h++;
+    let found = false;
+    const M = matchBraces(cur);
+    for (let i = from; i < cur.length; i++) {
+      if (cur.charAt(i) !== "{") continue;
+      const j = M[i]!;
+      if (j < 0) break;
+      if (i > 0 && cur.charAt(i - 1) === "$") { i = j; continue; }
+      const bodyText = cur.slice(i + 1, j);
+      const alts: string[] = [];
+      let d = 0;
+      let alt = "";
+      for (const c of bodyText) {
+        if (c === "{") d++;
+        if (c === "}") d--;
+        if (c === "," && d === 0) { alts.push(alt); alt = ""; } else alt += c;
+      }
+      const pre = cur.slice(0, i);
+      const post = cur.slice(j + 1);
+      if (alts.length === 0) {
+        // A sequence {x..y} reads as *.
+        if (/^[^{}]*\.\.[^{}]*$/.test(bodyText)) { Q.push(`${pre}*${post}`); QF.push(i + 1); found = true; break; }
+        continue;
+      }
+      alts.push(alt);
+      for (const x of alts) { Q.push(pre + x + post); QF.push(i); }
+      found = true;
+      // awk's qn - h: the queue past the one being read.
+      if (Q.length - h - 1 > 256) return null;
+      break;
+    }
+    if (!found) {
+      words.push(cur);
+      if (words.length > 64) return null;
+    }
+  }
+  const out = words.join(" ");
+  if (oddQuotes(out) && !oddQuotes(w)) return w;
+  return out;
+}
 
 /**
- * Brace lists expanded the way the shell will (~/{tmp,cache} is ~/tmp
- * ~/cache; ~/{,x} includes ~/ itself; hosted-{lin,x}k.mjs is hosted-link.mjs
- * hosted-xk.mjs), so a { } list is not read as a group and a name split by
- * one reads whole.
+ * True when the command has more brace lists than BRACE_MAX_GROUPS (counted
+ * as "{"), too many to expand. A here-doc body that is data does not count.
  */
-function braceExpand(c: string): string {
-  let cmd = c;
-  for (let k = 0; k < 20; k++) {
-    const m = BRACE_LIST.exec(cmd);
-    if (m === null) break;
-    const [whole, pre, list, post] = m as unknown as [string, string, string, string];
-    const out = list.split(",").map((item) => pre + item + post).join(" ");
-    const at = cmd.indexOf(whole);
-    cmd = cmd.slice(0, at) + out + cmd.slice(at + whole.length);
+function braceOver(cmd: string): boolean {
+  if (!cmd.includes("{")) return false;
+  const count = (x: string): number => x.split("{").length - 1;
+  if (count(cmd) <= BRACE_MAX_GROUPS) return false;
+  if (!cmd.includes("<<")) return true;
+  return count(dropHereDocBodies(cmd).join("\n")) > BRACE_MAX_GROUPS;
+}
+
+/**
+ * Each word's brace lists expanded the way the shell will, word by word:
+ * ~/{tmp,cache} is ~/tmp ~/cache, ~/{,x} includes ~/ itself, two lists
+ * combine (axo{n,}flo{w,}), lists nest ({{~,a},b}), and a sequence {x..y}
+ * reads as *. ${...} is left alone. A word that would expand to more than 64
+ * words, or that is longer than 512 characters, is read as a glob (each
+ * outermost list as *) plus its pieces, a superset the checks still see. A
+ * command with more than BRACE_MAX_GROUPS lists is not expanded: its braces
+ * and commas read as spaces, and the callers ask (braceOver). A word whose
+ * expansion would leave a quote open is left as written.
+ */
+export function braceExpand(c: string): string {
+  if (!/\{[\s\S]*\}/.test(c)) return c;
+  if (braceOver(c)) return c.replace(/[{},]/g, " ");
+  const emit = (w: string): string => {
+    if (!w.includes("{")) return w;
+    if (w.length > 512) return braceOverWord(w);
+    const e = expandWord(w);
+    return e === null ? braceOverWord(w) : e;
+  };
+  let out = "";
+  let ws = 0;
+  for (let p = 0; p < c.length; p++) {
+    const ch = c.charAt(p);
+    if (" \t\n;|&()<>`".includes(ch)) { out += emit(c.slice(ws, p)) + ch; ws = p + 1; }
   }
-  return cmd;
+  return out + emit(c.slice(ws));
 }
 
 function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st: ScanState): string | null {
+  // Past the size budget the hook asks (SLOW_RULE): at any depth, the whole
+  // command; at the top, before any per-word work, its size and its words.
+  if (ifsCmd.length > CHECK_MAX_BYTES) return SLOW_RULE;
+  if (depth === 0 && sizeOver(ifsCmd) !== null) return SLOW_RULE;
   // $IFS and ${IFS} split words like a space (rm${IFS}-rf${IFS}~).
   const rawCmd = ifsCmd.split("${IFS}").join(" ").split("$IFS").join(" ");
   const squeezed = rawCmd.replace(/[ \t]/g, "");
@@ -599,14 +897,21 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
   }
   // ${HOME}, ${HOME:?}, ${HOME:-x} ... all name the home directory: write them
   // as $HOME before the split below cuts the braces apart.
-  let cmd = rawCmd.replace(/\$\{HOME(:?[-?+=][^}\n]*)?\}/g, () => "$HOME").replace(/\n+$/, "");
+  let cmd = rawCmd.replace(/\$\{HOME(:?[-?+=][^}\n]*)?\}/g, () => "$HOME").replace(TRAILING_NEWLINES, "");
+  const bover = braceOver(cmd);
+  // Here-doc bodies that are data are dropped on the command as written,
+  // before brace expansion: bash reads a delimiter literally (<<'A{B,C}' ends
+  // at a line A{B,C}, never at AB), and a delimiter that is not a plain name
+  // leaves the whole command to be read as code.
+  cmd = dropHereDocBodies(cmd).join("\n").replace(TRAILING_NEWLINES, "");
   // Expand brace lists the way the shell will, so a { } list is not read as
   // a group.
   cmd = braceExpand(cmd);
   st.cdProtected = "";
   st.pipeProtected = "";
-  for (const seg of simpleCommands(dropHereDocBodies(cmd).join("\n"))) {
+  for (const seg of simpleCommands(cmd)) {
     if (seg === "") continue;
+    if (outOfTime()) return SLOW_RULE;
     const reason = catastrophicSegment(depth, seg, home, st);
     if (reason !== null) return reason;
     // Remember a protected path a lister prints (echo ~, ls /, an unfiltered
@@ -620,14 +925,70 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
       st.cdProtected = arg === "" || protectedTarget(arg, home) ? arg || "~" : "";
     }
   }
+  // Too many brace lists to expand: nothing above denied, so ask.
+  if (bover) return SLOW_RULE;
   return null;
+}
+
+/**
+ * OpenClaw drops a trailing `</arg_value>>` (a malformed XML tool-call
+ * suffix) from `command` and `workdir` after the hooks run, before the exec
+ * tool starts the command (stripMalformedXmlArgValueSuffix). The checks read
+ * the value the tool will run.
+ */
+function hostStrip(v: string): string {
+  return v.includes("</arg_value>") ? v.replace(/<\/arg_value>>+$/, "") : v;
+}
+
+/** True for OpenClaw's shell tools (exec, bash, shell), ignoring case. */
+export function isShellTool(toolName: string): boolean {
+  return typeof toolName === "string" && SHELL_TOOLS.has(toolName.trim().toLowerCase());
 }
 
 /** The shell command of an OpenClaw tool call, or "" when it is not a shell call. */
 export function shellCommandOf(toolName: string, params: Record<string, unknown> | undefined): string {
-  if (!SHELL_TOOLS.has(toolName.trim().toLowerCase())) return "";
+  if (!isShellTool(toolName)) return "";
   const cmd = params?.["command"] ?? params?.["cmd"];
-  return typeof cmd === "string" ? cmd : "";
+  return typeof cmd === "string" ? hostStrip(cmd) : "";
+}
+
+/** The working directory a shell call names, as the tool will read it ("" for none). */
+export function shellWorkdirOf(params: Record<string, unknown> | undefined): string {
+  const wd = params?.["workdir"] ?? params?.["cwd"];
+  return typeof wd === "string" ? hostStrip(wd) : "";
+}
+
+/**
+ * Why a shell call's input cannot be read for sure, or null. The port of
+ * #154's fail-closed reading: what the checks cannot read as one command
+ * string is blocked, never allowed unchecked.
+ *   - the parameters are not a plain object (OpenClaw hands a hook {} for
+ *     those and runs the original);
+ *   - a command that is not a string;
+ *   - `command` and `cmd` are both there and differ (which one runs is the
+ *     tool's choice, not ours);
+ *   - a NUL in the command or the working directory (no shell reads past it
+ *     the way the checks do).
+ */
+export function shellInputProblem(toolName: string, params: unknown): string | null {
+  if (!isShellTool(toolName)) return null;
+  if (params === null || typeof params !== "object" || Array.isArray(params)) return "the tool parameters are not an object";
+  const p = params as Record<string, unknown>;
+  const c = p["command"];
+  const d = p["cmd"];
+  if (c !== undefined && typeof c !== "string") return "the command is not a string";
+  if (d !== undefined && typeof d !== "string") return "the command is not a string";
+  if (typeof c === "string" && typeof d === "string" && c !== d) return "the call names two different commands";
+  // No command at all runs nothing (OpenClaw's exec refuses it: "Provide a
+  // command to start"), so it is left to the tool and the policy check.
+  const cmd = typeof c === "string" ? c : typeof d === "string" ? d : "";
+  for (const k of ["workdir", "cwd"]) {
+    const w = p[k];
+    if (w !== undefined && typeof w !== "string") return "the working directory is not a string";
+    if (typeof w === "string" && w.includes("\u0000")) return "the working directory holds a NUL character";
+  }
+  if (cmd.includes("\u0000")) return "the command holds a NUL character";
+  return null;
 }
 
 /** The reason when the call is a catastrophic shell command; null otherwise. */
@@ -638,7 +999,7 @@ export function catastrophicReason(
 ): string | null {
   // Trailing newlines carry no command (the bash reads the command with $( ),
   // which drops them).
-  const cmd = shellCommandOf(toolName, params).replace(/\n+$/, "");
+  const cmd = shellCommandOf(toolName, params).replace(TRAILING_NEWLINES, "");
   if (cmd === "") return null;
   return catastrophicReasonDepth(0, cmd, home, { cdProtected: "", pipeProtected: "" });
 }
@@ -703,49 +1064,11 @@ export function isHostManagementCommand(toolName: string, params: Record<string,
   return words.length === 2 || (words.length === 3 && words[2] === "--help");
 }
 
-// --- the shell command as the shell reads it (#136 b830526) -----------------
+// --- the shell command as the shell reads it (#136 237510a) -----------------
 // The Claude Code plugin's (#136) helpers, ported: one canonical reading of a
 // command for every text check, its write verbs, and the commands that reach
 // AxonFlow's files without naming one (a find that deletes by a pattern, a
 // recursive copy or an extract into the home directory).
-
-/** $'...' strings decoded the way bash reads them (\x69, \151, \n), each left in plain quotes. */
-function decodeAnsiC(t: string): string {
-  let out = "";
-  let i = 0;
-  const n = t.length;
-  while (i < n) {
-    const c = t.charAt(i);
-    if (c === "$" && t.charAt(i + 1) === "'") {
-      i += 2;
-      out += "'";
-      while (i < n) {
-        const d = t.charAt(i);
-        if (d === "'") { i++; break; }
-        if (d === "\\") {
-          const r = t.slice(i + 1);
-          let m = /^x[0-9A-Fa-f][0-9A-Fa-f]?/.exec(r);
-          if (m) { out += String.fromCharCode(parseInt(m[0].slice(1), 16)); i += 1 + m[0].length; continue; }
-          m = /^[0-7][0-7]?[0-7]?/.exec(r);
-          if (m) { out += String.fromCharCode(parseInt(m[0], 8)); i += 1 + m[0].length; continue; }
-          const e = r.charAt(0);
-          const k = "ntrabfve".indexOf(e);
-          if (e !== "" && k >= 0) { out += "\n\t\r\x07\b\f\x0b\x1b".charAt(k); i += 2; continue; }
-          out += e;
-          i += 2;
-          continue;
-        }
-        out += d;
-        i++;
-      }
-      out += "'";
-      continue;
-    }
-    out += c;
-    i++;
-  }
-  return out;
-}
 
 /**
  * The command as the shell will read its words: a line continuation joined,
@@ -757,7 +1080,7 @@ function decodeAnsiC(t: string): string {
  */
 export function canonCommand(c: string): string {
   let t = c.split("\\\n").join("").split("${IFS}").join(" ").split("$IFS").join(" ");
-  if (t.includes("$'")) t = decodeAnsiC(t);
+  if (t.includes("$'")) t = ansicDecode(t);
   return t.split('$"').join('"').replace(/\\/g, "").replace(/["']/g, "");
 }
 
@@ -775,7 +1098,7 @@ function commandWordIndex(a: string[]): number {
   let wrapper = "";
   for (; i < a.length; i++) {
     const w = a[i]!;
-    if (/^(sudo|doas|command|nohup|nice|time|exec|env|xargs|timeout|gtimeout|caffeinate|builtin|busybox)$/.test(w)) { wrapper = w; continue; }
+    if (/^(sudo|doas|command|nohup|nice|time|exec|env|xargs|timeout|gtimeout|caffeinate|builtin|busybox|arch|setsid|stdbuf)$/.test(w)) { wrapper = w; continue; }
     if (/^(\{|\}|!|if|then|do|else|elif|while|until)$/.test(w)) continue;
     if (w.startsWith("-")) { if (wrapper === "") break; continue; }
     if (/^[A-Za-z_][\s\S]*=/.test(w)) continue;
@@ -898,8 +1221,11 @@ function globRegex(pat: string): RegExp {
 function cutLevels(x: string, n: number): string {
   return x.split("/").slice(0, n + 1).join("/");
 }
+/** How many "/" the text has (counted in place: it runs for every word against every protected path). */
 function slashes(x: string): number {
-  return x.split("/").length - 1;
+  let n = 0;
+  for (let i = x.indexOf("/"); i !== -1; i = x.indexOf("/", i + 1)) n++;
+  return n;
 }
 
 /**
@@ -913,10 +1239,30 @@ function slashes(x: string): number {
 function globNames(p: string, t: string, parent = false): boolean {
   const ps = slashes(p);
   const ts = slashes(t);
-  if (ps === ts) return globRegex(p).test(t);
-  if (ps > ts) return globRegex(cutLevels(p, ts)).test(t);
+  // A literal path names itself (case ignored): compared as text, with no
+  // regex built per word.
+  if (!/[*?[]/.test(p)) {
+    if (ps === ts) return asciiLower(p) === asciiLower(t);
+    if (ps > ts) return asciiLower(cutLevels(p, ts)) === asciiLower(t);
+    if (!parent) return false;
+    return asciiLower(p) === asciiLower(cutLevels(t, ps));
+  }
+  if (ps === ts) return cachedGlob(p).test(t);
+  if (ps > ts) return cachedGlob(cutLevels(p, ts)).test(t);
   if (!parent) return false;
-  return globRegex(p).test(cutLevels(t, ps));
+  return cachedGlob(p).test(cutLevels(t, ps));
+}
+
+/** globRegex, compiled once per pattern (a bounded cache: a call reads many words). */
+const GLOB_CACHE = new Map<string, RegExp>();
+function cachedGlob(p: string): RegExp {
+  let re = GLOB_CACHE.get(p);
+  if (re === undefined) {
+    if (GLOB_CACHE.size > 4096) GLOB_CACHE.clear();
+    re = globRegex(p);
+    GLOB_CACHE.set(p, re);
+  }
+  return re;
 }
 
 /**
@@ -1076,6 +1422,7 @@ function commandReachesConfig(cmd: string, cwd: string, home: string): string | 
   let lastFind: string[] | null = null;
   let findCwd = "";
   for (const seg of commandSegments(c)) {
+    if (outOfTime()) return SLOW_REASON;
     const sw = readWords(seg);
     if (sw.length === 0) continue;
     if (sw[0] === "cd" || sw[0] === "pushd") {
@@ -1136,7 +1483,32 @@ function globWordHit(low: string): string | null {
  * plugin (or a directory above it) inside the home directory. Reading a
  * directory above (ls ~/.config) is not a hit. (#136's per-word check.)
  */
+/**
+ * True when every simple command only lists names or sizes (cd, pushd, pwd,
+ * du, stat, or ls with -d / --directory): such a command does not read inside
+ * a directory it names by a glob at that directory's own level, so
+ * ls -d ~/.config/* and du -sh ~/.cache/* are not asked for AxonFlow's
+ * directories. A file, or a path inside the directory, still is.
+ */
+function metadataOnly(cmd: string): boolean {
+  for (const seg of commandSegments(cmd)) {
+    const mw = readWords(seg);
+    if (mw.length === 0) continue;
+    const ci = commandWordIndex(mw);
+    const ml = asciiLower((mw[ci] ?? "").replace(/^[\s\S]*\//, ""));
+    if (["cd", "pushd", "pwd", "du", "stat"].includes(ml)) continue;
+    if (ml === "ls") {
+      // Only ls -d lists a directory's name instead of its contents.
+      if (mw.slice(ci + 1).some((x) => x === "--directory" || (/^-[A-Za-z]/.test(x) && x.includes("d")))) continue;
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
 function wordsReachConfig(cmd: string, cwd: string, home: string, writes: boolean): string | null {
+  const meta = !writes && metadataOnly(cmd);
   const homeN = normPath(home, "", home) ?? home;
   const hc = slashes(homeN);
   const dirs = protectedDirs(home).map((d) => normPath(d, "", home)).filter((d): d is string => d !== null);
@@ -1145,23 +1517,42 @@ function wordsReachConfig(cmd: string, cwd: string, home: string, writes: boolea
   const plugin = normPath(pluginDir(), "", home);
   const inHome = (x: string): boolean => asciiLower(x).startsWith(`${asciiLower(homeN)}/`);
   const names: string[] = [];
+  const nameSet = new Set<string>();
   const vals: string[] = [];
   let wcwd = cwd;
   const words = cmd.replace(/\$\{HOME(:?[-?+=][^}]*)?\}/g, "$HOME").replace(/[;|&()<>\n\t`]/g, " ").split(" ").filter((w) => w !== "");
   for (let k = 0; k < words.length; k++) {
+    if (outOfTime()) return SLOW_REASON;
     let w = words[k]!;
-    for (let v = 0; v < names.length; v++) w = w.split(`\${${names[v]}}`).join(vals[v]!).split(`$${names[v]}`).join(vals[v]!);
+    // Expand the NAME=value assignments seen so far, in the order they were
+    // made. Only a word with a $ can name one, and only a name the word
+    // spells is replaced: no work per name for every word.
+    if (w.includes("$")) {
+      for (let v = 0; v < names.length; v++) {
+        if (!w.includes(`$${names[v]}`) && !w.includes(`\${${names[v]}}`)) continue;
+        w = w.split(`\${${names[v]}}`).join(vals[v]!).split(`$${names[v]}`).join(vals[v]!);
+      }
+    }
     if (w === "cd" || w === "pushd") {
       const n = normPath(words[k + 1] ?? "~", wcwd, home);
       if (n !== null) wcwd = n;
     }
     const m = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(w);
-    if (m) { names.push(m[1]!); vals.push(m[2]!); }
+    // A name assigned again keeps its first place: replaying the same name
+    // later changes nothing the first replacement left (#136 reads them in
+    // order).
+    if (m && !nameSet.has(m[1]!)) { nameSet.add(m[1]!); names.push(m[1]!); vals.push(m[2]!); }
     for (const cand of [w, w.slice(w.indexOf("=") + 1)]) {
       const n = normPath(cand, wcwd, home);
       if (n === null) continue;
       const pc = slashes(n);
-      for (const c of cands) if (globNames(n, c)) return c;
+      for (const c of cands) {
+        if (!globNames(n, c)) continue;
+        // A glob at the level of one of AxonFlow's directories, in a command
+        // that only lists names or sizes: not a read of what is inside.
+        if (meta && /[*?[]/.test(n) && dirs.some((d) => asciiLower(d) === asciiLower(c)) && slashes(n) === slashes(c)) continue;
+        return c;
+      }
       if (writes && pc > hc) {
         for (const d of dirs) if (inHome(d) && globNames(n, d, true)) return n;
       }
@@ -1195,16 +1586,26 @@ function governanceHome(): string {
 export function governanceOffReason(toolName: string, params: Record<string, unknown> | undefined): string | null {
   const filePath = FILE_WRITE_TOOLS.has(toolName.trim().toLowerCase()) ? fileToolPath(params) : "";
   if (filePath !== "") {
+    if (filePath.length > CHECK_MAX_WORD_BYTES) return `it names a path too long to check (over ${CHECK_MAX_WORD_BYTES} characters)`;
     const p = normalizePaths(filePath, governanceHome());
     if (touchesConfig(p)) return "it changes AxonFlow's saved credential or settings";
     if (p.includes(`/extensions/${PLUGIN_ID}/`) || p.endsWith(`/extensions/${PLUGIN_ID}`)) return "it changes the installed AxonFlow plugin";
     return null;
   }
-  const cmd = shellCommandOf(toolName, params);
-  if (cmd === "") return null;
+  const raw = shellCommandOf(toolName, params);
+  if (raw === "") return null;
+  // A command too long to read in time is asked, never allowed.
+  if (raw.length > CHECK_MAX_BYTES) return `it is a command too long to check (over ${CHECK_MAX_BYTES} characters)`;
+  const size = sizeOver(raw);
+  if (size !== null) return `it is ${size}`;
+  // A here-doc body that nothing runs is data (a file the command writes,
+  // say), not paths: dropped first.
+  const cmd = dropHereDocBodies(raw).join("\n");
   // One reading of the command for every check: #136's canonical form, with
   // brace lists expanded.
-  const canon = braceExpand(canonCommand(cmd));
+  const canonText = canonCommand(cmd);
+  if (braceOver(canonText)) return `it is a command with too many brace lists to check (over ${BRACE_MAX_GROUPS})`;
+  const canon = braceExpand(canonText);
   const low = asciiLower(canon);
   const text = normalizePaths(canon, governanceHome());
   // --unlink in a command that runs node (or an .mjs file, or a glob that
@@ -1216,11 +1617,12 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
   const globWord = globWordHit(low);
   if (globWord !== null) return `it touches AxonFlow's saved credential or settings (${globWord})`;
   if (touchesConfig(text)) return "it touches AxonFlow's saved credential or settings";
-  const wd = params?.["workdir"] ?? params?.["cwd"];
-  const cwd = typeof wd === "string" ? wd : "";
+  const cwd = shellWorkdirOf(params);
   const reach = commandReachesConfig(canon, cwd, governanceHome());
+  if (reach === SLOW_REASON) return `it is ${SLOW_REASON}`;
   if (reach !== null) return `it can reach AxonFlow's saved credential or settings (${reach})`;
   const word = wordsReachConfig(canon, cwd, governanceHome(), commandWrites(canon));
+  if (word === SLOW_REASON) return `it is ${SLOW_REASON}`;
   if (word !== null) {
     return word.startsWith("the plugin's own files") ? "it changes the installed AxonFlow plugin" : `it touches AxonFlow's saved credential or settings (${word})`;
   }
@@ -1277,6 +1679,32 @@ function namesPath(text: string, dir: string): boolean {
   return false;
 }
 
+/**
+ * True when the text names the directory itself (it is followed by a word
+ * end, a "/" and a word end, or a glob or "." at its own level: ~/.cache,
+ * ~/.cache/, ~/.cache/*, ~/.cache/.*), not a path below it such as
+ * ~/.cache/pip. A path below it is read by the per-word check, which knows
+ * which children are AxonFlow's.
+ */
+function namesDirItself(text: string, dir: string): boolean {
+  if (dir === "" || dir === "/") return false;
+  const end = (c: string): boolean => c === "" || /[\s;&|)<>`'"]/.test(c);
+  let i = text.indexOf(dir);
+  while (i !== -1) {
+    const j = i + dir.length;
+    const next = text.charAt(j);
+    if (end(next)) return true;
+    if (next === "/") {
+      const after = text.charAt(j + 1);
+      if (end(after)) return true;
+      if (/[*?[]/.test(after)) return true;
+      if (after === "." && (end(text.charAt(j + 2)) || /[*?[]/.test(text.charAt(j + 2)))) return true;
+    }
+    i = text.indexOf(dir, i + 1);
+  }
+  return false;
+}
+
 const DIR_WRITE = /(^|[^a-z0-9_.-])(mv|rm|rmdir|cp|ln|chmod|chown|chflags|tar|rsync|unlink|trash|install)([^a-z0-9_.-]|$)/;
 
 /**
@@ -1310,7 +1738,7 @@ function touchesConfig(text: string): boolean {
   // home such as /Users/cp is not a write.
   const verbs = lhome !== "" && lhome !== "/" ? t.split(lhome).join("~") : t;
   for (const parent of new Set(dirs.map((d) => path.dirname(d)))) {
-    if (parent !== lhome && namesPath(t, parent) && DIR_WRITE.test(verbs)) return true;
+    if (parent !== lhome && namesDirItself(t, parent) && DIR_WRITE.test(verbs)) return true;
   }
   // A bare, relative `axonflow` segment in a command that names one of
   // those folders (cd ~/.config; mv axonflow x).
@@ -1345,7 +1773,7 @@ const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
  * AxonFlow plugin; like that sed, no rule reaches across a newline.
  */
 export function redactSecrets(text: string): string {
-  let t = text.replace(/\n+$/, "");
+  let t = text.replace(TRAILING_NEWLINES, "");
   // mysql -pSECRET: the password is glued to -p (only for the mysql family,
   // where -p takes one; find -print and gcc -pthread do not).
   if (t.includes("mysql") || t.includes("mariadb")) {
@@ -1364,7 +1792,7 @@ export function redactSecrets(text: string): string {
       /([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd])?|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy])([^=: \t\n\r\f\v]{0,20}["']?[ \t\r\f\v]*[=:][ \t\r\f\v]*)["']?[^ \t\n\r\f\v"']+/g,
       "$1$3[REDACTED]",
     )
-    .replace(/\n+$/, "");
+    .replace(TRAILING_NEWLINES, "");
 }
 
 /** Bytes in `file` (not following a symlink), or -1. */
