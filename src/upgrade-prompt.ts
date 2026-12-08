@@ -102,8 +102,8 @@ export interface V1RateLimitEnvelope {
  * fails the allow-list below. */
 export const SAAS_PRICING_URL = "https://getaxonflow.com/saas-pricing/";
 
-const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T[0-9:.]+(Z|[+-][0-9:]+)$/;
-const UPGRADE_URL_RE = /^https:\/\/([a-z0-9-]+\.)*getaxonflow\.com(\/[A-Za-z0-9._~/?=&%-]*)?$/;
+const RFC3339_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$/;
+const UPGRADE_URL_RE = /^https:\/\/([a-z0-9][a-z0-9-]*\.)*getaxonflow\.com(\/[A-Za-z0-9._~/?=&%-]*)?$/;
 
 /** A server-supplied plan name, safe to print: letters, digits and single
  * spaces only, at most 40 characters. Null when nothing is left. */
@@ -113,9 +113,17 @@ export function safePlanName(value: unknown): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
-/** A server-supplied RFC 3339 time, or null when it is not one. */
+/** A server-supplied RFC 3339 time, or null when it is not one. The length
+ * is checked before the pattern, and every field must be in range. */
 export function safeTimestamp(value: unknown): string | null {
-  return typeof value === "string" && value.length <= 40 && RFC3339_RE.test(value) ? value : null;
+  if (typeof value !== "string" || value.length > 40) return null;
+  const m = RFC3339_RE.exec(value);
+  if (m === null) return null;
+  const [mo, d, h, mi, se] = [m[2], m[3], m[4], m[5], m[6]].map(Number) as [number, number, number, number, number];
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) return null;
+  const tz = m[8] ?? "Z";
+  if (tz !== "Z" && (Number(tz.slice(1, 3)) > 23 || Number(tz.slice(4, 6)) > 59)) return null;
+  return value;
 }
 
 /** A server-supplied upgrade link when it is an https getaxonflow.com URL;
@@ -161,7 +169,7 @@ export function planLimitLine(body: unknown, limitType?: unknown): string | null
   const type = limitType ?? b["limit_type"];
   const periodLimit = type === "daily_quota" || type === "monthly_governed_events";
   const reset = safeTimestamp(periodLimit ? b["period_resets_at"] : b["resets_at"]) ?? "the limit resets";
-  const limit = typeof b["limit"] === "number" && Number.isInteger(b["limit"]) && b["limit"] >= 0
+  const limit = typeof b["limit"] === "number" && Number.isSafeInteger(b["limit"]) && b["limit"] >= 0
     ? `, limit ${b["limit"]}`
     : "";
   return `Your ${plan} plan reached its limit (${limitFactText(type)}${limit}). Governed tool calls pause until ${reset} or an upgrade: ${safeUpgradeUrl(b["upgrade_url"])}`;

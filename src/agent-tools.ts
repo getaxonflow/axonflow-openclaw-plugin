@@ -535,9 +535,12 @@ export function limitFacts(env: import("./upgrade-prompt.js").V1RateLimitEnvelop
 function limitText(facts: Record<string, unknown>): string {
   if (typeof facts["notice"] === "string") return facts["notice"];
   const parts = [`AxonFlow Free-tier limit reached (${String(facts["limit_type"])}`];
-  if (typeof facts["limit"] === "number") parts[0] += `, limit ${facts["limit"]}`;
+  if (typeof facts["limit"] === "number" && Number.isSafeInteger(facts["limit"]) && facts["limit"] >= 0) {
+    parts[0] += `, limit ${facts["limit"]}`;
+  }
   parts[0] += ").";
-  if (typeof facts["resets_at"] === "string") parts.push(`It resets at ${facts["resets_at"]}.`);
+  const resetsAt = safeTimestamp(facts["resets_at"]);
+  if (resetsAt !== null) parts.push(`It resets at ${resetsAt}.`);
   parts.push(`Plans: ${PRICING_URL}`);
   return parts.join(" ");
 }

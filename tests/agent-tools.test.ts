@@ -575,3 +575,31 @@ describe("throttled agent-tool reply", () => {
     expect((result as { details?: Record<string, unknown> }).details?.["throttled"]).toBe(true);
   });
 });
+
+describe("agent-tool limit text without a plan name (R3 hardening)", () => {
+  it("prints neither an unchecked reset time nor a huge limit", async () => {
+    const ref = makeClientRef();
+    for (const [limit, resets_at] of [
+      [1e300, "2027-01-01T" + ":".repeat(1024 * 1024) + "Z"],
+      [Number.MAX_SAFE_INTEGER + 2, "9999-99-99T99:99:99Z"],
+      [-1, "2027-01-01T:Z"],
+    ] as const) {
+      const envelope = {
+        error: "limit",
+        limit_type: "active_policies",
+        tier: "Free",
+        limit,
+        remaining: 0,
+        resets_at,
+        upgrade: { tier: "HostedStarter", wording: "W", compare_url: "c", buy_url: "b" },
+      } as V1RateLimitEnvelope;
+      jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({ kind: "envelope", envelope });
+      const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+      const text = JSON.stringify(result.content);
+      expect(text.length).toBeLessThan(400);
+      expect(text).not.toContain("It resets at");
+      expect(text).not.toContain("e+");
+      expect(text).toContain("(active_policies)");
+    }
+  });
+});

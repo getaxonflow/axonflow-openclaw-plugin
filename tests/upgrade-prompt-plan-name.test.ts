@@ -13,6 +13,7 @@ import {
   LIMIT_REACHED_LINE,
   planLimitLine,
   safePlanName,
+  safeTimestamp,
   safeUpgradeUrl,
   SAAS_PRICING_URL,
   type V1RateLimitEnvelope,
@@ -127,5 +128,50 @@ describe("plan-named limit notice", () => {
     const old = limitFacts(base);
     expect(old["notice"]).toBeUndefined();
     expect(old["plan_display_name"]).toBeUndefined();
+  });
+});
+
+describe("plan-named limit notice: R3 hardening", () => {
+  const planned = {
+    ...base,
+    plan_display_name: "Hosted Team",
+    upgrade_url: "https://getaxonflow.com/saas-pricing/",
+  };
+
+  it.each([
+    ["a 1 MB value", "2027-01-01T" + ":".repeat(1024 * 1024) + "Z"],
+    ["an empty time", "2027-01-01T:Z"],
+    ["out-of-range fields", "9999-99-99T99:99:99Z"],
+    ["hour 24", "2027-01-01T24:00:00Z"],
+    ["offset out of range", "2027-01-01T00:00:00+99:00"],
+  ])("does not print %s as a reset time", (_name, value) => {
+    expect(safeTimestamp(value)).toBeNull();
+    const lines = run({ ...planned, period_resets_at: value, resets_at: value });
+    expect(lines).toHaveLength(1);
+    expect((lines[0] ?? "").length).toBeLessThan(400);
+    expect(lines[0]).toContain("until the limit resets or an upgrade");
+    const old = run({ ...base, resets_at: value });
+    expect(old[0]).toBe(LIMIT_REACHED_LINE);
+    const tool = limitFacts({ ...base, limit_type: "active_policies", resets_at: value });
+    expect(tool["notice"]).toBeUndefined();
+  });
+
+  it("accepts a well-formed time with fraction and offset", () => {
+    expect(safeTimestamp("2027-01-31T23:59:59.123456789+05:30")).toBe("2027-01-31T23:59:59.123456789+05:30");
+  });
+
+  it("rejects an upgrade URL whose host label starts with a hyphen", () => {
+    expect(safeUpgradeUrl("https://-x.getaxonflow.com/")).toBe(SAAS_PRICING_URL);
+    expect(safeUpgradeUrl("https://a.-x.getaxonflow.com/")).toBe(SAAS_PRICING_URL);
+    expect(safeUpgradeUrl("https://portal.getaxonflow.com/")).toBe("https://portal.getaxonflow.com/");
+  });
+
+  it("never prints a huge or unsafe limit", () => {
+    for (const limit of [1e300, Number.MAX_SAFE_INTEGER + 2, -1, 1.5, Infinity]) {
+      const line = planLimitLine({ ...planned, limit });
+      expect(line).toContain("(daily governed-event limit)");
+      expect(line).not.toContain("e+");
+      expect(line).not.toContain("Infinity");
+    }
   });
 });
