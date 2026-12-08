@@ -11,6 +11,7 @@ import {
   catastrophicReason,
   processTexts,
   resetDegradedNoticesForTests,
+  resetProcessLinesForTests,
   setGovernanceHomeForTests,
   setSeatbeltHomeForTests,
   shellInputProblem,
@@ -44,6 +45,7 @@ beforeEach(() => {
   process.env["AXONFLOW_CACHE_DIR"] = path.join(tmp, "cache");
   process.env["OPENCLAW_STATE_DIR"] = path.join(tmp, "state");
   resetDegradedNoticesForTests();
+  resetProcessLinesForTests();
   setSeatbeltHomeForTests(path.join(tmp, "home"));
   setGovernanceHomeForTests(HOME);
   warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -148,6 +150,71 @@ describe("B2: the process tool's input to a running shell is read as a command",
     expect(shellInputProblem("process", params)).not.toBeNull();
     const r = await handler()({ toolName: "process", params });
     expect(r?.block).toBe(true);
+  });
+});
+
+describe("R3 round 2: a command split across process writes is read whole", () => {
+  const w = (data: string, sessionId = "s1") => ({ toolName: "process", params: { action: "write", sessionId, data } });
+
+  it.each<[string, Array<{ toolName: string; params: Record<string, unknown> }>]>([
+    ["write then write", [w("rm -rf "), w("~\n")]],
+    ["three writes", [w("rm "), w("-rf "), w("~\n")]],
+    ["write then paste", [w("rm -rf "), { toolName: "process", params: { action: "paste", sessionId: "s1", text: "~\n" } }]],
+    ["write then send-keys", [w("rm -rf "), { toolName: "process", params: { action: "send-keys", sessionId: "s1", keys: ["~", "Enter"] } }]],
+    ["write then write, no newline yet", [w("rm -rf "), w("~")]],
+  ])("%s: the last call is blocked", async (_n, calls) => {
+    const h = handler();
+    let r: unknown;
+    for (const c of calls) r = await h(c);
+    expect((r as { block?: boolean } | undefined)?.block).toBe(true);
+  });
+
+  it("controls: another session, a finished line, and a killed session start clean", async () => {
+    const h = handler();
+    expect(await h(w("rm -rf ", "a"))).toBeUndefined();
+    expect(await h(w("~\n", "b"))).toBeUndefined();
+    expect(await h(w("echo x\n", "c"))).toBeUndefined();
+    expect(await h(w("rm -rf ./build\n", "c"))).toBeUndefined();
+    expect(await h(w("rm -rf ", "d"))).toBeUndefined();
+    expect(await h({ toolName: "process", params: { action: "kill", sessionId: "d" } })).toBeUndefined();
+    expect(await h(w("~\n", "d"))).toBeUndefined();
+  });
+
+  it("submit after an allowed partial line reads the line whole", async () => {
+    const h = handler();
+    expect(await h(w("echo hi; rm -rf "))).toBeUndefined();
+    expect(await h(w("~/build"))).toBeUndefined();
+    expect(await h({ toolName: "process", params: { action: "submit", sessionId: "s1" } })).toBeUndefined();
+    expect(await h(w("rm -rf "))).toBeUndefined();
+    expect((await h(w("/")))?.block).toBe(true);
+  });
+
+  it("a blocked write does not extend the line", async () => {
+    const h = handler();
+    expect((await h(w("rm -rf ~ ")))?.block).toBe(true);
+    expect(await h(w("echo ok\n"))).toBeUndefined();
+  });
+
+  it("an unfinished line past the 64 KB cap is asked, and stays asked until a line ends", async () => {
+    const h = handler();
+    expect(await h(w("echo " + "a ".repeat(20000)))).toBeUndefined();
+    const r = await h(w("b ".repeat(20000)));
+    expect(r?.requireApproval?.timeoutBehavior).toBe("deny");
+    expect((await h(w("c")))?.requireApproval).toBeDefined();
+    expect((await h(w("\n")))?.requireApproval).toBeDefined();
+    expect(await h(w("ls\n"))).toBeUndefined();
+  });
+});
+
+describe("R3 round 2: B5 and B6 variants", () => {
+  it.each(["${HOME:0}", "${HOME:0:200}", "${HOME: -50}", "${HOME:(0)}"])("rm -rf %s", (hp) => {
+    expect(sb(`rm -rf ${hp}`)).toBe("a recursive rm of $HOME");
+  });
+  it.each(["f() ( f | f & ); f", "f(){ { f|f& }; }; f", "f(){ if true; then f|f& fi; }; f", "function f ( f & f ); f", "f(){ { true; }; f|f& }; f", "f() ( (true); f | f & ); f"])("denies %j", (cmd) => {
+    expect(sb(cmd)).toBe("a fork bomb");
+  });
+  it.each(["f() ( echo hi ); f", "f(){ { echo a | cat & }; }; f", "f(){ { f; }; }; f"])("allows %j", (cmd) => {
+    expect(sb(cmd)).toBeNull();
   });
 });
 

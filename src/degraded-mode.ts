@@ -284,7 +284,7 @@ const FORMATTERS = /^(mkfs|mkfs\.[\s\S]*|newfs|newfs_[\s\S]*|mke2fs|mkswap|wipef
 const DISKUTIL_ERASE = new Set(["erasedisk", "erasevolume", "zerodisk", "randomdisk", "secureerase", "partitiondisk", "reformat", "apfs"]);
 const DISK_DEVICE_OF = /^of=\/dev\/(disk|rdisk|sd|hd|nvme|xvd|vd|mmcblk|mapper\/|dm-)/;
 /** ${HOME} with any parameter operator: :- := :? :+ - = ? + % %% # ## / // ^ ^^ , ,, (B5). */
-const HOME_PARAM = /\$\{HOME(:?[-?+=][^}\n]*|[%#/^,][^}\n]*)?\}/g;
+const HOME_PARAM = /\$\{HOME(:?[-?+=][^}\n]*|[%#/^,][^}\n]*|:[ \t(]*-?[0-9][^}\n]*)?\}/g;
 
 /** The command without one trailing backslash that escapes nothing (an odd run at the very end). */
 function dropTrailingBackslash(c: string): string {
@@ -298,15 +298,29 @@ function dropTrailingBackslash(c: string): string {
  * `&` between, called after it is defined. `f() { echo hi; }; f` is not.
  */
 function forkBomb(cmd: string): boolean {
-  const def = /(?:\bfunction[ \t]+([A-Za-z_][\w.:-]*)[ \t]*(?:\([ \t]*\))?|(?:^|[\s;&|(])([A-Za-z_.:][\w.:-]*)[ \t]*\([ \t]*\))[ \t\n]*\{([^{}]*)\}/g;
-  for (const m of cmd.matchAll(def)) {
+  const head = /(?:\bfunction[ \t]+([A-Za-z_][\w.:-]*)[ \t]*(?:\([ \t]*\))?|(?:^|[\s;&|(])([A-Za-z_.:][\w.:-]*)[ \t]*\([ \t]*\))[ \t\n]*([{(])/g;
+  for (const m of cmd.matchAll(head)) {
     const name = m[1] ?? m[2] ?? "";
-    const body = m[3] ?? "";
-    if (name === "" || !/[|&]/.test(body)) continue;
+    if (name === "") continue;
+    // The body, matched balanced: { ... } or a subshell ( ... ), nested
+    // brackets of the same kind included.
+    const open = m[3]!;
+    const close = open === "{" ? "}" : ")";
+    const start = (m.index ?? 0) + m[0].length;
+    let depth = 1;
+    let end = -1;
+    for (let i = start; i < cmd.length; i++) {
+      const c = cmd.charAt(i);
+      if (c === open) depth++;
+      else if (c === close && --depth === 0) { end = i; break; }
+    }
+    if (end === -1) continue;
+    const body = cmd.slice(start, end);
+    if (!/[|&]/.test(body)) continue;
     const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const word = new RegExp(`(^|[\\s;&|(!])${esc}(?=$|[\\s;&|)])`, "g");
+    const word = new RegExp(`(^|[\\s;&|(!{])${esc}(?=$|[\\s;&|)}])`, "g");
     if ((body.match(word) ?? []).length < 2) continue;
-    if (word.test(cmd.slice((m.index ?? 0) + m[0].length))) return true;
+    if (new RegExp(word.source).test(cmd.slice(end + 1))) return true;
   }
   return false;
 }
@@ -1103,8 +1117,13 @@ export function catastrophicReason(
   // The process tool writes text to a running shell's stdin (B2): each text
   // it would send is read as a command.
   if (isProcessTool(toolName)) {
-    for (const text of processTexts(params)) {
-      const t = text.replace(TRAILING_NEWLINES, "");
+    // Each text is read joined to the session's unfinished line, so a
+    // command split across writes (`rm -rf ` then `~\n`) is read whole.
+    let pending = processPending(params);
+    for (const text of processSessionTexts(params)) {
+      pending += text;
+      if (pending.length > CHECK_MAX_CMD_BYTES) return SLOW_RULE;
+      const t = pending.replace(TRAILING_NEWLINES, "");
       if (t.trim() === "") continue;
       const r = catastrophicReasonDepth(0, t, home, { cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false });
       if (r !== null) return r;
@@ -1118,6 +1137,58 @@ export function catastrophicReason(
   const wd = shellWorkdirOf(params);
   const cwd = /^(\/|~|\$HOME|\$\{HOME\})/.test(wd) ? resolveFrom(wd, "") : "";
   return catastrophicReasonDepth(0, cmd, home, { cdProtected: "", pipeProtected: "", cwd, cwdFromCd: false });
+}
+
+/**
+ * Each process session's unfinished line: the text written since its last
+ * carriage return or line feed, kept so the next write is read joined to it.
+ * Bounded: CHECK_MAX_CMD_BYTES + 1 characters per session (past the cap every
+ * later write to that line is asked) and PROCESS_SESSIONS_MAX sessions
+ * (the oldest is dropped first).
+ */
+const PROCESS_LINES = new Map<string, string>();
+const PROCESS_SESSIONS_MAX = 256;
+
+function processSessionKey(params: Record<string, unknown> | undefined): string {
+  const sid = params?.["sessionId"];
+  return typeof sid === "string" ? sid : "";
+}
+
+/** The session's unfinished line, read only. */
+function processPending(params: Record<string, unknown> | undefined): string {
+  return PROCESS_LINES.get(processSessionKey(params)) ?? "";
+}
+
+/** The texts a process call sends, `submit` (a carriage return) included. */
+function processSessionTexts(params: Record<string, unknown> | undefined): string[] {
+  const out = processTexts(params);
+  if (params?.["action"] === "submit") out.push("\r");
+  return out;
+}
+
+/**
+ * After a process call the seatbelt let through: keep the session's new
+ * unfinished line. A session that is killed or removed is forgotten.
+ */
+export function recordProcessInput(toolName: string, params: Record<string, unknown> | undefined): void {
+  if (!isProcessTool(toolName)) return;
+  const key = processSessionKey(params);
+  const action = params?.["action"];
+  if (action === "kill" || action === "remove") { PROCESS_LINES.delete(key); return; }
+  let pending = processPending(params);
+  for (const text of processSessionTexts(params)) pending += text;
+  const cut = Math.max(pending.lastIndexOf("\n"), pending.lastIndexOf("\r"));
+  let line = cut === -1 ? pending : pending.slice(cut + 1);
+  if (line.length > CHECK_MAX_CMD_BYTES) line = line.slice(0, CHECK_MAX_CMD_BYTES + 1);
+  PROCESS_LINES.delete(key);
+  if (line === "") return;
+  PROCESS_LINES.set(key, line);
+  if (PROCESS_LINES.size > PROCESS_SESSIONS_MAX) PROCESS_LINES.delete(PROCESS_LINES.keys().next().value!);
+}
+
+/** Tests only: forget every session's unfinished line. */
+export function resetProcessLinesForTests(): void {
+  PROCESS_LINES.clear();
 }
 
 /** OpenClaw's process tool, which writes to a backgrounded or pty exec session. */

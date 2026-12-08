@@ -16,6 +16,7 @@ import {
   catastrophicReason,
   errorText,
   governanceOffReason,
+  recordProcessInput,
   shellInputProblem,
   SLOW_RULE,
   SLOW_REASON,
@@ -449,6 +450,10 @@ function decideBeforeToolCall(
       return undefined;
     }
     const seatbelt = catastrophicReason(event.toolName, event.params);
+    // A process write the seatbelt lets through (or asks about: the person may
+    // approve it) extends that session's unfinished line, which the next
+    // write is read joined to.
+    if (seatbelt === null || seatbelt === SLOW_RULE || seatbeltOff()) recordProcessInput(event.toolName, event.params);
     if (seatbeltOff()) {
       // Switched off by the person (~/.config/axonflow/seatbelt-off): every
       // call is logged while the file exists, naming what would be blocked.
