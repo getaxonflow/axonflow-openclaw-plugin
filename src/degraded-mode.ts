@@ -1119,16 +1119,24 @@ export function catastrophicReason(
   if (isProcessTool(toolName)) {
     // Each text is read joined to the session's unfinished line, so a
     // command split across writes (`rm -rf ` then `~\n`) is read whole.
+    // A reading that cannot be checked is asked, unless the other one denies.
+    let ask = false;
     let pending = processPending(params);
     for (const text of processSessionTexts(params)) {
       pending += text;
-      if (pending.length > CHECK_MAX_CMD_BYTES) return SLOW_RULE;
+      if (pending.length > CHECK_MAX_CMD_BYTES) { ask = true; break; }
       const t = pending.replace(TRAILING_NEWLINES, "");
       if (t.trim() === "") continue;
       const r = catastrophicReasonDepth(0, t, home, { cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false });
-      if (r !== null) return r;
+      if (r === SLOW_RULE) ask = true;
+      else if (r !== null) return r;
     }
-    return null;
+    // A line that holds anything but typed printable characters (#226: a
+    // line-editing or control key, a paste, a Tab, a zero-width or combining
+    // character) cannot be read as the shell will run it, so the call that
+    // ends it is asked.
+    const tr = trackProcessLine(processLineUnknown(params), processSegments(params));
+    return ask || tr.askOnEnd ? SLOW_RULE : null;
   }
   // Trailing newlines carry no command (the bash reads the command with $( ),
   // which drops them).
@@ -1146,7 +1154,7 @@ export function catastrophicReason(
  * later write to that line is asked) and PROCESS_SESSIONS_MAX sessions
  * (the oldest is dropped first).
  */
-const PROCESS_LINES = new Map<string, string>();
+const PROCESS_LINES = new Map<string, { raw: string; unknown: boolean }>();
 const PROCESS_SESSIONS_MAX = 256;
 
 function processSessionKey(params: Record<string, unknown> | undefined): string {
@@ -1156,7 +1164,178 @@ function processSessionKey(params: Record<string, unknown> | undefined): string 
 
 /** The session's unfinished line, read only. */
 function processPending(params: Record<string, unknown> | undefined): string {
-  return PROCESS_LINES.get(processSessionKey(params)) ?? "";
+  return PROCESS_LINES.get(processSessionKey(params))?.raw ?? "";
+}
+
+/** Whether the session's unfinished line can no longer be read as typed, read only. */
+function processLineUnknown(params: Record<string, unknown> | undefined): boolean {
+  return PROCESS_LINES.get(processSessionKey(params))?.unknown ?? false;
+}
+
+/** A run of bytes a process call sends; `paste` for a bracketed paste. */
+export interface ProcessSegment { bytes: string; paste: boolean }
+
+const ESC = "\x1b";
+
+/** Characters a line cannot hold and still be read as typed: non-ASCII controls, format, zero-width, combining, separators, unassigned and lone surrogates. */
+const UNCHECKABLE_CHAR = /[\p{M}\p{C}\p{Z}]/u;
+
+/**
+ * Whether each line a process call touches can be read as the shell will
+ * run it (#226). A line built only from typed printable characters can; any
+ * line-editing or control key (BSpace, DEL, C-h, C-u, C-w, C-c, the arrows,
+ * ESC, ...), a Tab, a paste, or a zero-width or combining character makes it
+ * `unknown`, and the line is asked when it ends. A paste's own line breaks
+ * do not end the line (a shell inserts them), but they are asked at once,
+ * since a shell without bracketed paste runs them. On a line already
+ * unknown, any further control key, ESC or Tab is asked as well, since some
+ * end a line without a line break (keypad Enter, C-o). Nothing is modelled,
+ * so nothing resets an unknown line but its end.
+ */
+export function trackProcessLine(unknown: boolean, segments: ProcessSegment[]): { unknown: boolean; askOnEnd: boolean } {
+  let u = unknown;
+  let askOnEnd = false;
+  for (const seg of segments) {
+    if (seg.paste) {
+      if (seg.bytes !== "") u = true;
+      if (/[\r\n]/.test(seg.bytes)) askOnEnd = true;
+      continue;
+    }
+    for (const ch of seg.bytes) {
+      if (ch === "\r" || ch === "\n") {
+        if (u) askOnEnd = true;
+        u = false;
+        continue;
+      }
+      const code = ch.codePointAt(0)!;
+      if (code >= 0x20 && code < 0x7f) continue;
+      if (UNCHECKABLE_CHAR.test(ch)) {
+        // On a line already unknown, another key may itself end the line
+        // (keypad Enter, C-o, C-x C-e), so it is asked like an end.
+        if (u) askOnEnd = true;
+        u = true;
+      }
+    }
+  }
+  return { unknown: u, askOnEnd };
+}
+
+/**
+ * The fields each process action sends, in OpenClaw 2026.6.6. An action
+ * that sends nothing reads nothing; an action this does not know reads every
+ * field.
+ */
+const PROCESS_ACTION_FIELDS: Record<string, string> = {
+  write: "data",
+  paste: "text",
+  "send-keys": "literal hex keys",
+  submit: "",
+  list: "", poll: "", log: "", kill: "", clear: "", remove: "",
+};
+
+/** Whether the call's action sends `field`. */
+function processFieldSent(params: Record<string, unknown> | undefined, field: string): boolean {
+  const action = params?.["action"];
+  if (typeof action !== "string" || !Object.prototype.hasOwnProperty.call(PROCESS_ACTION_FIELDS, action)) return true;
+  return PROCESS_ACTION_FIELDS[action]!.split(" ").includes(field);
+}
+
+/**
+ * The bytes a process call sends, as OpenClaw encodes them: only the fields
+ * its action sends (`data` for write, `text` for paste, `literal`, the `hex`
+ * bytes and the `keys` for send-keys, and `submit`'s carriage return).
+ */
+export function processSegments(params: Record<string, unknown> | undefined): ProcessSegment[] {
+  const out: ProcessSegment[] = [];
+  for (const k of ["data", "text"]) {
+    const v = params?.[k];
+    if (typeof v === "string" && processFieldSent(params, k)) out.push({ bytes: v, paste: k === "text" && params?.["bracketed"] !== false });
+  }
+  let keys = typeof params?.["literal"] === "string" && processFieldSent(params, "literal") ? (params["literal"] as string) : "";
+  const hex = params?.["hex"];
+  if (Array.isArray(hex) && processFieldSent(params, "hex")) {
+    for (const raw of hex) {
+      if (typeof raw !== "string") continue;
+      const h = raw.trim().toLowerCase().replace(/^0x/, "");
+      if (/^[0-9a-f]{1,2}$/.test(h)) keys += String.fromCharCode(parseInt(h, 16));
+    }
+  }
+  const ks = params?.["keys"];
+  if (Array.isArray(ks) && processFieldSent(params, "keys")) for (const raw of ks) if (typeof raw === "string") keys += processKeyBytes(raw);
+  if (keys !== "") out.push({ bytes: keys, paste: false });
+  if (params?.["action"] === "submit") out.push({ bytes: "\r", paste: false });
+  return out;
+}
+
+const PROCESS_KEY_SEQ = new Map<string, string>([
+  ["enter", "\r"], ["return", "\r"], ["tab", "\t"], ["escape", ESC], ["esc", ESC], ["space", " "],
+  ["bspace", "\x7f"], ["backspace", "\x7f"],
+  ["up", `${ESC}[A`], ["down", `${ESC}[B`], ["right", `${ESC}[C`], ["left", `${ESC}[D`],
+  ["home", `${ESC}[1~`], ["end", `${ESC}[4~`],
+  ["pageup", `${ESC}[5~`], ["pgup", `${ESC}[5~`], ["ppage", `${ESC}[5~`],
+  ["pagedown", `${ESC}[6~`], ["pgdn", `${ESC}[6~`], ["npage", `${ESC}[6~`],
+  ["insert", `${ESC}[2~`], ["ic", `${ESC}[2~`], ["delete", `${ESC}[3~`], ["del", `${ESC}[3~`], ["dc", `${ESC}[3~`],
+  ["btab", `${ESC}[Z`],
+  ["f1", `${ESC}OP`], ["f2", `${ESC}OQ`], ["f3", `${ESC}OR`], ["f4", `${ESC}OS`], ["f5", `${ESC}[15~`],
+  ["f6", `${ESC}[17~`], ["f7", `${ESC}[18~`], ["f8", `${ESC}[19~`], ["f9", `${ESC}[20~`], ["f10", `${ESC}[21~`],
+  ["f11", `${ESC}[23~`], ["f12", `${ESC}[24~`],
+  ["kp/", `${ESC}Oo`], ["kp*", `${ESC}Oj`], ["kp-", `${ESC}Om`], ["kp+", `${ESC}Ok`],
+  ["kp7", `${ESC}Ow`], ["kp8", `${ESC}Ox`], ["kp9", `${ESC}Oy`], ["kp4", `${ESC}Ot`], ["kp5", `${ESC}Ou`],
+  ["kp6", `${ESC}Ov`], ["kp1", `${ESC}Oq`], ["kp2", `${ESC}Or`], ["kp3", `${ESC}Os`], ["kp0", `${ESC}Op`],
+  ["kp.", `${ESC}On`], ["kpenter", `${ESC}OM`],
+]);
+const PROCESS_MODIFIABLE_KEYS = new Set([
+  "up", "down", "left", "right", "home", "end", "pageup", "pgup", "ppage", "pagedown", "pgdn", "npage",
+  "insert", "ic", "delete", "del", "dc",
+]);
+
+function processCtrlChar(c: string): string | null {
+  if (c.length !== 1) return null;
+  if (c === "?") return "\x7f";
+  const code = c.toUpperCase().charCodeAt(0);
+  return code >= 64 && code <= 95 ? String.fromCharCode(code & 31) : null;
+}
+
+/** One send-keys token as OpenClaw encodes it (encodeKeyToken, normal cursor mode). */
+export function processKeyBytes(raw: string): string {
+  const token = raw.trim();
+  if (token === "") return "";
+  if (token.length === 2 && token.startsWith("^")) {
+    const c = processCtrlChar(token.charAt(1));
+    if (c !== null) return c;
+  }
+  let ctrl = false;
+  let alt = false;
+  let shift = false;
+  let rest = token;
+  while (rest.length > 2 && rest.charAt(1) === "-") {
+    const mod = rest.charAt(0).toLowerCase();
+    if (mod === "c") ctrl = true;
+    else if (mod === "m") alt = true;
+    else if (mod === "s") shift = true;
+    else break;
+    rest = rest.slice(2);
+  }
+  const low = rest.toLowerCase();
+  if (low === "tab" && shift) return `${ESC}[Z`;
+  const base = PROCESS_KEY_SEQ.get(low);
+  if (base !== undefined) {
+    if (PROCESS_MODIFIABLE_KEYS.has(low) && (ctrl || alt || shift)) {
+      const mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+      const n = /^\x1b\[(\d+)([~A-Z])$/.exec(base);
+      if (n !== null) return `${ESC}[${n[1]};${mod}${n[2]}`;
+      const a = /^\x1b\[([ABCDHF])$/.exec(base);
+      if (a !== null) return `${ESC}[1;${mod}${a[1]}`;
+    }
+    return alt ? `${ESC}${base}` : base;
+  }
+  if (rest.length === 1) {
+    let v = rest;
+    if (shift && /[a-z]/.test(v)) v = v.toUpperCase();
+    if (ctrl) v = processCtrlChar(v) ?? v;
+    return alt ? `${ESC}${v}` : v;
+  }
+  return rest;
 }
 
 /** The texts a process call sends, `submit` (a carriage return) included. */
@@ -1180,9 +1359,10 @@ export function recordProcessInput(toolName: string, params: Record<string, unkn
   const cut = Math.max(pending.lastIndexOf("\n"), pending.lastIndexOf("\r"));
   let line = cut === -1 ? pending : pending.slice(cut + 1);
   if (line.length > CHECK_MAX_CMD_BYTES) line = line.slice(0, CHECK_MAX_CMD_BYTES + 1);
+  const unknown = trackProcessLine(processLineUnknown(params), processSegments(params)).unknown;
   PROCESS_LINES.delete(key);
-  if (line === "") return;
-  PROCESS_LINES.set(key, line);
+  if (line === "" && !unknown) return;
+  PROCESS_LINES.set(key, { raw: line, unknown });
   if (PROCESS_LINES.size > PROCESS_SESSIONS_MAX) PROCESS_LINES.delete(PROCESS_LINES.keys().next().value!);
 }
 
@@ -1200,7 +1380,8 @@ const PROCESS_NAMED_KEYS: Record<string, string> = { enter: "\r", return: "\r", 
 
 /**
  * The texts a process call would send to the session, as OpenClaw encodes
- * them: `data` (write), `text` (paste), and for send-keys `literal`, then the
+ * them, only the fields its action sends: `data` (write), `text` (paste),
+ * and for send-keys `literal`, then the
  * `hex` bytes, then the `keys` (enter and return are a carriage return, a
  * one-character key is itself, another named key sends no text, an unknown
  * name is sent as written; ^M and C-m are a carriage return).
@@ -1209,11 +1390,11 @@ export function processTexts(params: Record<string, unknown> | undefined): strin
   const out: string[] = [];
   for (const k of ["data", "text"]) {
     const v = params?.[k];
-    if (typeof v === "string") out.push(v);
+    if (typeof v === "string" && processFieldSent(params, k)) out.push(v);
   }
-  let keys = typeof params?.["literal"] === "string" ? (params["literal"] as string) : "";
+  let keys = typeof params?.["literal"] === "string" && processFieldSent(params, "literal") ? (params["literal"] as string) : "";
   const hex = params?.["hex"];
-  if (Array.isArray(hex)) {
+  if (Array.isArray(hex) && processFieldSent(params, "hex")) {
     for (const raw of hex) {
       if (typeof raw !== "string") continue;
       const h = raw.trim().toLowerCase().replace(/^0x/, "");
@@ -1221,7 +1402,7 @@ export function processTexts(params: Record<string, unknown> | undefined): strin
     }
   }
   const ks = params?.["keys"];
-  if (Array.isArray(ks)) {
+  if (Array.isArray(ks) && processFieldSent(params, "keys")) {
     for (const raw of ks) {
       if (typeof raw !== "string") continue;
       const t = raw.trim();

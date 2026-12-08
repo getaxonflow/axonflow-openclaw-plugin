@@ -133,7 +133,10 @@ describe("B2: the process tool's input to a running shell is read as a command",
     ["send-keys arrows", { action: "send-keys", sessionId: "s", keys: ["Up", "Enter"] }],
   ])("control: %s is not blocked", async (_n, params) => {
     const r = await handler()({ toolName: "process", params });
-    expect(r).toBeUndefined();
+    expect(r?.block).toBeUndefined();
+    // #226: a line ended after a control key (the arrows here) is asked.
+    if (params["keys"] !== undefined) expect(r?.requireApproval).toBeDefined();
+    else expect(r).toBeUndefined();
   });
 
   it("decodes keys the way OpenClaw sends them", () => {
