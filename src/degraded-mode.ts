@@ -1136,6 +1136,14 @@ export function catastrophicReason(
     // character) cannot be read as the shell will run it, so the call that
     // ends it is asked.
     const tr = trackProcessLine(processLineUnknown(params), processSegments(params));
+    // A typed line bash's history expansion can rewrite (#229: `^x^`, `!!`,
+    // `!$`, `fc -s`) runs a command this never read, so the call that ends
+    // it is asked.
+    if (!ask && !tr.askOnEnd) {
+      const lines = (processPending(params) + processSessionTexts(params).join("")).split(/[\r\n]/);
+      lines.pop();
+      if (lines.some(historyRewrites)) ask = true;
+    }
     return ask || tr.askOnEnd ? SLOW_RULE : null;
   }
   // Trailing newlines carry no command (the bash reads the command with $( ),
@@ -1170,6 +1178,35 @@ function processPending(params: Record<string, unknown> | undefined): string {
 /** Whether the session's unfinished line can no longer be read as typed, read only. */
 function processLineUnknown(params: Record<string, unknown> | undefined): boolean {
   return PROCESS_LINES.get(processSessionKey(params))?.unknown ?? false;
+}
+
+/**
+ * Whether bash's history expansion can rewrite a typed interactive line
+ * (#229): a line that starts with `^` (quick substitution), that runs `fc`
+ * (at its start or after `;`, `&`, `|`, `(`, `{`, a backquote or `$(`), or
+ * that holds a `!` designator outside single quotes and not escaped with a
+ * backslash. A `!` followed by a blank, `=`, `(` or a double quote, or at the
+ * end of the line, is not expanded by bash and is not counted.
+ */
+export function historyRewrites(line: string): boolean {
+  if (/^[ \t]*\^/.test(line)) return true;
+  if (/(?:^|[;&|({`]|\$\()[ \t]*fc(?:[ \t]|$)/.test(line)) return true;
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const c = line.charAt(i);
+    if (quote === "'") {
+      if (c === "'") quote = "";
+      continue;
+    }
+    if (c === "\\") { i++; continue; }
+    if (c === '"') { quote = quote === '"' ? "" : '"'; continue; }
+    if (c === "'" && quote === "") { quote = "'"; continue; }
+    if (c === "!") {
+      const n = line.charAt(i + 1);
+      if (n !== "" && n !== " " && n !== "\t" && n !== "=" && n !== "(" && n !== '"') return true;
+    }
+  }
+  return false;
 }
 
 /** A run of bytes a process call sends; `paste` for a bracketed paste. */
