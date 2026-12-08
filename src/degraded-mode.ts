@@ -1119,16 +1119,32 @@ export function catastrophicReason(
   if (isProcessTool(toolName)) {
     // Each text is read joined to the session's unfinished line, so a
     // command split across writes (`rm -rf ` then `~\n`) is read whole.
+    // A reading that cannot be checked is asked, unless the other one denies.
+    let ask = false;
     let pending = processPending(params);
     for (const text of processSessionTexts(params)) {
       pending += text;
-      if (pending.length > CHECK_MAX_CMD_BYTES) return SLOW_RULE;
+      if (pending.length > CHECK_MAX_CMD_BYTES) { ask = true; break; }
       const t = pending.replace(TRAILING_NEWLINES, "");
       if (t.trim() === "") continue;
       const r = catastrophicReasonDepth(0, t, home, { cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false });
-      if (r !== null) return r;
+      if (r === SLOW_RULE) ask = true;
+      else if (r !== null) return r;
     }
-    return null;
+    // Read a second time with the line-editing keys applied (#226), as the
+    // session's line editor would apply them: `rm -rf ~x` then BSpace runs
+    // `rm -rf ~`. A line ended after an edit this cannot model is asked.
+    const ed = editProcessLine(processEditState(params), processSegments(params));
+    if (ed.text.length > CHECK_MAX_CMD_BYTES) ask = true;
+    else {
+      const et = ed.text.replace(TRAILING_NEWLINES, "");
+      if (et.trim() !== "") {
+        const r = catastrophicReasonDepth(0, et, home, { cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false });
+        if (r === SLOW_RULE) ask = true;
+        else if (r !== null) return r;
+      }
+    }
+    return ask || ed.askOnEnd ? SLOW_RULE : null;
   }
   // Trailing newlines carry no command (the bash reads the command with $( ),
   // which drops them).
@@ -1146,7 +1162,7 @@ export function catastrophicReason(
  * later write to that line is asked) and PROCESS_SESSIONS_MAX sessions
  * (the oldest is dropped first).
  */
-const PROCESS_LINES = new Map<string, string>();
+const PROCESS_LINES = new Map<string, { raw: string; edit: EditLine }>();
 const PROCESS_SESSIONS_MAX = 256;
 
 function processSessionKey(params: Record<string, unknown> | undefined): string {
@@ -1156,7 +1172,253 @@ function processSessionKey(params: Record<string, unknown> | undefined): string 
 
 /** The session's unfinished line, read only. */
 function processPending(params: Record<string, unknown> | undefined): string {
-  return PROCESS_LINES.get(processSessionKey(params)) ?? "";
+  return PROCESS_LINES.get(processSessionKey(params))?.raw ?? "";
+}
+
+/** The session's unfinished line as its line editor holds it, read only. */
+function processEditState(params: Record<string, unknown> | undefined): EditLine {
+  return PROCESS_LINES.get(processSessionKey(params))?.edit ?? EMPTY_EDIT_LINE;
+}
+
+/**
+ * A process session's unfinished line as the shell's line editor holds it
+ * (#226). `away`: the cursor has moved off the end of the line. `lost`: a
+ * history key replaced the line with text this does not know. `unknown`: an
+ * edit was made that this cannot model exactly, so the line is asked when it
+ * ends.
+ */
+export interface EditLine { line: string; away: boolean; lost: boolean; unknown: boolean }
+const EMPTY_EDIT_LINE: EditLine = { line: "", away: false, lost: false, unknown: false };
+
+/** A run of bytes a process call sends; `paste` for a bracketed paste. */
+export interface ProcessSegment { bytes: string; paste: boolean }
+
+const ESC = "\x1b";
+
+/**
+ * Applies the bytes a process call sends to a session's unfinished line, as a
+ * readline line editor (or a terminal's own line discipline) applies them.
+ * Modelled exactly: inserting at the end of the line; BSpace, DEL and C-h
+ * (delete the last character); C-u (clear the line); C-w (delete the last
+ * word); C-c (discard the line); a cursor move and its return to the end (End,
+ * C-e). Any other edit, and any edit made while the cursor is off the end or
+ * after a history recall, sets `unknown`. Returns the new state, the text to
+ * read (each line the call ends, then the unfinished line, joined by line
+ * feeds) and whether a line it ended was `unknown`.
+ */
+export function editProcessLine(start: EditLine, segments: ProcessSegment[]): { edit: EditLine; text: string; askOnEnd: boolean } {
+  const e: EditLine = { ...start };
+  const done: string[] = [];
+  let askOnEnd = false;
+  const edit = (apply: () => void): void => {
+    if (e.away || e.lost) e.unknown = true;
+    else if (!e.unknown) apply();
+  };
+  const endLine = (): void => {
+    if (e.unknown) askOnEnd = true;
+    done.push(e.line);
+    e.line = ""; e.away = false; e.lost = false; e.unknown = false;
+  };
+  const moveBack = (): void => { if (e.line !== "" || e.lost) e.away = true; };
+  const seq = /\x1b(?:\[([0-9;]*)([\x40-\x7e])|O([\x40-\x7e])|([^\r\n]))?/y;
+  for (const seg of segments) {
+    const b = seg.bytes;
+    for (let i = 0; i < b.length; i++) {
+      const c = b.charAt(i);
+      if (c === "\r" || c === "\n") { endLine(); continue; }
+      if (c === ESC) {
+        seq.lastIndex = i;
+        const m = seq.exec(b)!;
+        i += m[0].length - 1;
+        const final = m[2] ?? m[3];
+        const num = m[1] === undefined ? "" : m[1].split(";")[0]!;
+        if (m[2] !== undefined && (num === "200" || num === "201") && final === "~") continue;
+        if (final !== undefined && (m[2] === undefined || num === "" || num === "1")) {
+          // A cursor or history key: CSI or SS3, plain or modified.
+          if (final === "A" || final === "B") { e.lost = true; continue; }
+          if (final === "D" || final === "H") { moveBack(); continue; }
+          if (final === "F") { e.away = false; continue; }
+          if (final === "C") continue;
+          if (final === "M" && m[3] !== undefined) { e.unknown = true; endLine(); continue; }
+        }
+        if (m[2] === "~") {
+          if (num === "1" || num === "7") { moveBack(); continue; }
+          if (num === "4" || num === "8") { e.away = false; continue; }
+          if (num === "5" || num === "6") { e.lost = true; continue; }
+          if (num === "3") { if (e.away) e.unknown = true; continue; }
+        }
+        if (m[4] === "b" || m[4] === "B") { moveBack(); continue; }
+        if (m[4] === "f" || m[4] === "F") continue;
+        // Any other escape: a meta key, a function key, a bare ESC.
+        e.unknown = true;
+        continue;
+      }
+      const code = c.charCodeAt(0);
+      if (code >= 0x20 && code !== 0x7f) { edit(() => { e.line += c; }); continue; }
+      switch (c) {
+        case "\t":
+          // Inside a bracketed paste, or as indentation, a tab is itself;
+          // after text it completes, which cannot be modelled.
+          if (seg.paste || (!e.away && !e.lost && !e.unknown && e.line.trim() === "")) edit(() => { e.line += c; });
+          else e.unknown = true;
+          break;
+        case "\x7f":
+        case "\x08":
+          edit(() => {
+            const n = e.line.length;
+            const low = e.line.charCodeAt(n - 1);
+            const high = e.line.charCodeAt(n - 2);
+            const pair = n >= 2 && low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
+            e.line = e.line.slice(0, pair ? n - 2 : n - 1);
+          });
+          break;
+        case "\x15":
+          // C-u at the end of the line clears all of it, a recalled line too.
+          if (e.away || e.unknown) e.unknown = true;
+          else { e.line = ""; e.lost = false; }
+          break;
+        case "\x17":
+          edit(() => {
+            let j = e.line.length;
+            while (j > 0 && (e.line.charAt(j - 1) === " " || e.line.charAt(j - 1) === "\t")) j--;
+            while (j > 0 && e.line.charAt(j - 1) !== " " && e.line.charAt(j - 1) !== "\t") j--;
+            e.line = e.line.slice(0, j);
+          });
+          break;
+        case "\x03":
+          e.line = ""; e.away = false; e.lost = false; e.unknown = false;
+          break;
+        case "\x01":
+        case "\x02":
+          moveBack();
+          break;
+        case "\x05":
+          e.away = false;
+          break;
+        case "\x06":
+        case "\x07":
+        case "\x0c":
+          break;
+        case "\x04":
+        case "\x0b":
+          // Forward deletes: nothing at the end of the line.
+          if (e.away) e.unknown = true;
+          break;
+        case "\x0e":
+        case "\x10":
+          e.lost = true;
+          break;
+        case "\x0f":
+          // C-o: run the line, then recall the next one.
+          endLine();
+          e.lost = true;
+          break;
+        default:
+          e.unknown = true;
+      }
+    }
+  }
+  if (e.line.length > CHECK_MAX_CMD_BYTES) { e.line = e.line.slice(0, CHECK_MAX_CMD_BYTES + 1); e.unknown = true; }
+  done.push(e.line);
+  return { edit: e, text: done.join("\n"), askOnEnd };
+}
+
+/**
+ * The bytes a process call sends, as OpenClaw encodes them: `data` (write),
+ * `text` (paste), then for send-keys `literal`, the `hex` bytes and the
+ * `keys`, and `submit`'s carriage return.
+ */
+export function processSegments(params: Record<string, unknown> | undefined): ProcessSegment[] {
+  const out: ProcessSegment[] = [];
+  for (const k of ["data", "text"]) {
+    const v = params?.[k];
+    if (typeof v === "string") out.push({ bytes: v, paste: k === "text" && params?.["bracketed"] !== false });
+  }
+  let keys = typeof params?.["literal"] === "string" ? (params["literal"] as string) : "";
+  const hex = params?.["hex"];
+  if (Array.isArray(hex)) {
+    for (const raw of hex) {
+      if (typeof raw !== "string") continue;
+      const h = raw.trim().toLowerCase().replace(/^0x/, "");
+      if (/^[0-9a-f]{1,2}$/.test(h)) keys += String.fromCharCode(parseInt(h, 16));
+    }
+  }
+  const ks = params?.["keys"];
+  if (Array.isArray(ks)) for (const raw of ks) if (typeof raw === "string") keys += processKeyBytes(raw);
+  if (keys !== "") out.push({ bytes: keys, paste: false });
+  if (params?.["action"] === "submit") out.push({ bytes: "\r", paste: false });
+  return out;
+}
+
+const PROCESS_KEY_SEQ = new Map<string, string>([
+  ["enter", "\r"], ["return", "\r"], ["tab", "\t"], ["escape", ESC], ["esc", ESC], ["space", " "],
+  ["bspace", "\x7f"], ["backspace", "\x7f"],
+  ["up", `${ESC}[A`], ["down", `${ESC}[B`], ["right", `${ESC}[C`], ["left", `${ESC}[D`],
+  ["home", `${ESC}[1~`], ["end", `${ESC}[4~`],
+  ["pageup", `${ESC}[5~`], ["pgup", `${ESC}[5~`], ["ppage", `${ESC}[5~`],
+  ["pagedown", `${ESC}[6~`], ["pgdn", `${ESC}[6~`], ["npage", `${ESC}[6~`],
+  ["insert", `${ESC}[2~`], ["ic", `${ESC}[2~`], ["delete", `${ESC}[3~`], ["del", `${ESC}[3~`], ["dc", `${ESC}[3~`],
+  ["btab", `${ESC}[Z`],
+  ["f1", `${ESC}OP`], ["f2", `${ESC}OQ`], ["f3", `${ESC}OR`], ["f4", `${ESC}OS`], ["f5", `${ESC}[15~`],
+  ["f6", `${ESC}[17~`], ["f7", `${ESC}[18~`], ["f8", `${ESC}[19~`], ["f9", `${ESC}[20~`], ["f10", `${ESC}[21~`],
+  ["f11", `${ESC}[23~`], ["f12", `${ESC}[24~`],
+  ["kp/", `${ESC}Oo`], ["kp*", `${ESC}Oj`], ["kp-", `${ESC}Om`], ["kp+", `${ESC}Ok`],
+  ["kp7", `${ESC}Ow`], ["kp8", `${ESC}Ox`], ["kp9", `${ESC}Oy`], ["kp4", `${ESC}Ot`], ["kp5", `${ESC}Ou`],
+  ["kp6", `${ESC}Ov`], ["kp1", `${ESC}Oq`], ["kp2", `${ESC}Or`], ["kp3", `${ESC}Os`], ["kp0", `${ESC}Op`],
+  ["kp.", `${ESC}On`], ["kpenter", `${ESC}OM`],
+]);
+const PROCESS_MODIFIABLE_KEYS = new Set([
+  "up", "down", "left", "right", "home", "end", "pageup", "pgup", "ppage", "pagedown", "pgdn", "npage",
+  "insert", "ic", "delete", "del", "dc",
+]);
+
+function processCtrlChar(c: string): string | null {
+  if (c.length !== 1) return null;
+  if (c === "?") return "\x7f";
+  const code = c.toUpperCase().charCodeAt(0);
+  return code >= 64 && code <= 95 ? String.fromCharCode(code & 31) : null;
+}
+
+/** One send-keys token as OpenClaw encodes it (encodeKeyToken, normal cursor mode). */
+export function processKeyBytes(raw: string): string {
+  const token = raw.trim();
+  if (token === "") return "";
+  if (token.length === 2 && token.startsWith("^")) {
+    const c = processCtrlChar(token.charAt(1));
+    if (c !== null) return c;
+  }
+  let ctrl = false;
+  let alt = false;
+  let shift = false;
+  let rest = token;
+  while (rest.length > 2 && rest.charAt(1) === "-") {
+    const mod = rest.charAt(0).toLowerCase();
+    if (mod === "c") ctrl = true;
+    else if (mod === "m") alt = true;
+    else if (mod === "s") shift = true;
+    else break;
+    rest = rest.slice(2);
+  }
+  const low = rest.toLowerCase();
+  if (low === "tab" && shift) return `${ESC}[Z`;
+  const base = PROCESS_KEY_SEQ.get(low);
+  if (base !== undefined) {
+    if (PROCESS_MODIFIABLE_KEYS.has(low) && (ctrl || alt || shift)) {
+      const mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+      const n = /^\x1b\[(\d+)([~A-Z])$/.exec(base);
+      if (n !== null) return `${ESC}[${n[1]};${mod}${n[2]}`;
+      const a = /^\x1b\[([ABCDHF])$/.exec(base);
+      if (a !== null) return `${ESC}[1;${mod}${a[1]}`;
+    }
+    return alt ? `${ESC}${base}` : base;
+  }
+  if (rest.length === 1) {
+    let v = rest;
+    if (shift && /[a-z]/.test(v)) v = v.toUpperCase();
+    if (ctrl) v = processCtrlChar(v) ?? v;
+    return alt ? `${ESC}${v}` : v;
+  }
+  return rest;
 }
 
 /** The texts a process call sends, `submit` (a carriage return) included. */
@@ -1180,9 +1442,10 @@ export function recordProcessInput(toolName: string, params: Record<string, unkn
   const cut = Math.max(pending.lastIndexOf("\n"), pending.lastIndexOf("\r"));
   let line = cut === -1 ? pending : pending.slice(cut + 1);
   if (line.length > CHECK_MAX_CMD_BYTES) line = line.slice(0, CHECK_MAX_CMD_BYTES + 1);
+  const edit = editProcessLine(processEditState(params), processSegments(params)).edit;
   PROCESS_LINES.delete(key);
-  if (line === "") return;
-  PROCESS_LINES.set(key, line);
+  if (line === "" && edit.line === "" && !edit.away && !edit.lost && !edit.unknown) return;
+  PROCESS_LINES.set(key, { raw: line, edit });
   if (PROCESS_LINES.size > PROCESS_SESSIONS_MAX) PROCESS_LINES.delete(PROCESS_LINES.keys().next().value!);
 }
 
