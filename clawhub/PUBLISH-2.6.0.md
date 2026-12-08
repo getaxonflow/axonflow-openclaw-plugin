@@ -1,5 +1,7 @@
 # Manual ClawHub skill publication: 2.6.0
 
+> **Superseded by [PUBLISH-2.7.0.md](PUBLISH-2.7.0.md).** Kept as the record of the 2.6.0 publication; do not run it again.
+
 This updates the separately published `@axonflow/governance-policies` skill. It does **not** publish the `@axonflow/openclaw` code plugin to npm or ClawHub.
 
 ## Reviewed bundle

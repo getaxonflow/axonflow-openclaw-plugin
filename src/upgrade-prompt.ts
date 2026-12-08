@@ -67,8 +67,8 @@ export const V1_LIMIT_TYPES = [
 
 export type V1LimitType = typeof V1_LIMIT_TYPES[number];
 
-/** The only link the upgrade line ever names: the public pricing page. */
-export const DEFAULT_UPGRADE_COMPARE_URL = "https://getaxonflow.com/pricing/";
+/** The only link the upgrade line ever names: the Hosted plans page. */
+export const DEFAULT_UPGRADE_COMPARE_URL = "https://getaxonflow.com/saas-pricing/";
 
 /** The plugin's own limit line where a limit blocks (a self-hosted endpoint);
  * the server's upgrade wording is never logged. */

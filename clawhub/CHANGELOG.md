@@ -2,6 +2,16 @@
 
 ## @axonflow/governance-policies
 
+### 2.7.0 (unreleased)
+
+Shows the four Hosted plans and the behaviour of `@axonflow/openclaw` 2.13.0.
+
+**Four Hosted plans.** Free ($0, 1,000 governed events per UTC day), Hosted Starter ($9.99 per month), Hosted Team ($99.99 per month) and Hosted Scale ($499.99 per month), with their event, rate, seat and retention allowances, and one link to the Hosted pricing page.
+
+**Plugin floor bumped** from `@axonflow/openclaw` 2.10.4 to **2.13.0**. Until a Hosted install is linked, nothing is sent to AxonFlow and calls run unchecked with a warning naming the link command. With no active Hosted plan or over a Hosted request limit, each request is sent and refused, and the call then runs unchecked with a warning naming the fix. Every such call is logged locally. An installation that has run linked blocks governed calls if its credential goes missing or expires. A local check blocks catastrophic shell commands in every mode.
+
+This candidate is source-only. Upload `clawhub/2.7.0/SKILL.md` manually as version 2.7.0 of `@axonflow/governance-policies`, after `@axonflow/openclaw` 2.13.0 is published (see `PUBLISH-2.7.0.md`).
+
 ### 2.6.0 (2026-11-09)
 
 Replaces the obsolete one-time Plugin Pro offer with the live Hosted Starter monthly purchase and OpenClaw linking journey.

@@ -327,7 +327,7 @@ describe("upgrade-prompt", () => {
       });
       expect(infos).toEqual([
         "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.",
-        "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)",
+        "[AxonFlow] Upgrade: https://getaxonflow.com/saas-pricing/ (Hosted Starter)",
       ]);
     });
 
@@ -335,18 +335,18 @@ describe("upgrade-prompt", () => {
       expect(promptFor({
         tier: "HostedStarter", wording: "W",
         compare_url: "https://example.test/compare", buy_url: "https://buy.stripe.com/retired-link",
-      })).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
+      })).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/saas-pricing/ (Hosted Starter)"]);
       expect(promptFor({
         tier: "HostedStarter", wording: "W",
         compare_url: "https://Buy.Stripe.com/other", buy_url: "https://buy.stripe.com/retired-link",
-      })).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
+      })).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/saas-pricing/ (Hosted Starter)"]);
     });
 
     it("uses the pricing page with only a compare_url, and with neither link", () => {
       expect(promptFor({ tier: "HostedStarter", wording: "W", compare_url: "https://example.test/compare", buy_url: "" }))
-        .toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
+        .toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/saas-pricing/ (Hosted Starter)"]);
       const bare = promptFor({ tier: "HostedStarter" }, { error: "" });
-      expect(bare).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)"]);
+      expect(bare).toEqual(["[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.", "[AxonFlow] Upgrade: https://getaxonflow.com/saas-pricing/ (Hosted Starter)"]);
       for (const line of bare) {
         expect(line).not.toMatch(/\bPro\b|\$\d|licen[cs]e token/i);
       }

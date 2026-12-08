@@ -63,7 +63,7 @@ describe("plan-named limit notice", () => {
     const lines = run(base);
     expect(lines).toEqual([
       `${LIMIT_REACHED_LINE} It resets at 2099-06-16T00:00:00Z.`,
-      "[AxonFlow] Upgrade: https://getaxonflow.com/pricing/ (Hosted Starter)",
+      "[AxonFlow] Upgrade: https://getaxonflow.com/saas-pricing/ (Hosted Starter)",
     ]);
   });
 
