@@ -70,9 +70,17 @@ export type V1LimitType = typeof V1_LIMIT_TYPES[number];
 /** The only link the upgrade line ever names: the public pricing page. */
 export const DEFAULT_UPGRADE_COMPARE_URL = "https://getaxonflow.com/pricing/";
 
-/** The plugin's own limit line; the server's upgrade wording is never logged. */
+/** The plugin's own limit line where a limit blocks (a self-hosted endpoint);
+ * the server's upgrade wording is never logged. */
 export const LIMIT_REACHED_LINE =
   "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.";
+
+/** On Hosted, a request limit with no usable plan name: the call runs degraded. */
+export const HOSTED_LIMIT_DEGRADED_LINE =
+  "[AxonFlow] A Hosted limit was reached on AxonFlow. AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally.";
+
+/** On Hosted, a feature or count limit with no usable plan name: nothing degrades. */
+export const HOSTED_LIMIT_REACHED_LINE = "[AxonFlow] A Hosted plan limit was reached on AxonFlow.";
 
 export interface V1UpgradeBlock {
   tier: string;
@@ -521,7 +529,12 @@ export function handleEnvelope(opts: {
     } else {
       const resetsAt = safeTimestamp(envelope.resets_at);
       const resets = resetsAt !== null ? ` It resets at ${resetsAt}.` : "";
-      logger.info(`${LIMIT_REACHED_LINE}${resets}`);
+      // On Hosted the line never says "Free-tier" or that calls pause: a
+      // request limit runs the call degraded, warned and logged locally.
+      const line = opts.hosted !== true
+        ? LIMIT_REACHED_LINE
+        : isRequestVolumeLimit(envelope.limit_type) ? HOSTED_LIMIT_DEGRADED_LINE : HOSTED_LIMIT_REACHED_LINE;
+      logger.info(`${line}${resets}`);
     }
     if (planLine === null && envelope.upgrade?.tier === "HostedStarter") {
       logger.info(`[AxonFlow] Upgrade: ${DEFAULT_UPGRADE_COMPARE_URL} (Hosted Starter)`);

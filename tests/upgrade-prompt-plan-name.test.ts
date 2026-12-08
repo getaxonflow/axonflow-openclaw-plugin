@@ -10,6 +10,8 @@ import * as path from "path";
 
 import {
   handleEnvelope,
+  HOSTED_LIMIT_DEGRADED_LINE,
+  HOSTED_LIMIT_REACHED_LINE,
   LIMIT_REACHED_LINE,
   planLimitLine,
   safePlanName,
@@ -186,12 +188,12 @@ describe("plan-named limit notice: R3 hardening", () => {
 });
 
 describe("plan-named limit notice: Hosted wording and sanitised tool details", () => {
-  function runHosted(envelope: V1RateLimitEnvelope) {
+  function runHosted(envelope: V1RateLimitEnvelope, hosted = true) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "axonflow-plan-name-hosted-"));
     const lines: string[] = [];
     try {
       handleEnvelope({
-        status: 429, body: envelope, cacheDir: dir, hosted: true, now: new Date("2099-06-15T12:00:00Z"),
+        status: 429, body: envelope, cacheDir: dir, hosted, now: new Date("2099-06-15T12:00:00Z"),
         logger: { info: (m: string) => lines.push(m), error: (m: string) => lines.push(m) },
       });
     } finally {
@@ -223,8 +225,33 @@ describe("plan-named limit notice: Hosted wording and sanitised tool details", (
     }
   });
 
-  it("Hosted without plan_display_name: the earlier wording", () => {
-    expect(runHosted(base)[0]).toBe(`${LIMIT_REACHED_LINE} It resets at 2099-06-16T00:00:00Z.`);
+  const runSelfHosted = (envelope: V1RateLimitEnvelope) => runHosted(envelope, false);
+
+  it("Hosted request limit without plan_display_name: the degrade line, never Free-tier or a pause", () => {
+    const lines = runHosted(base);
+    expect(lines[0]).toBe(
+      "[AxonFlow] A Hosted limit was reached on AxonFlow. AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally. It resets at 2099-06-16T00:00:00Z.",
+    );
+    expect(lines[0]).toBe(`${HOSTED_LIMIT_DEGRADED_LINE} It resets at 2099-06-16T00:00:00Z.`);
+    for (const limit_type of ["per_minute"] as const) {
+      const [line] = runHosted({ ...base, limit_type });
+      expect(line?.startsWith(HOSTED_LIMIT_DEGRADED_LINE)).toBe(true);
+    }
+    for (const bad of ["", "   ", 42]) {
+      expect(runHosted({ ...base, plan_display_name: bad as never })[0]?.startsWith(HOSTED_LIMIT_DEGRADED_LINE)).toBe(true);
+    }
+  });
+
+  it("Hosted feature or count limit without plan_display_name: names the limit, never says governance stopped", () => {
+    for (const limit_type of ["active_policies", "hitl_approvals_window", "feature_pro_only", "decision_list_size"] as const) {
+      const [line] = runHosted({ ...base, limit_type });
+      expect(line?.startsWith(HOSTED_LIMIT_REACHED_LINE)).toBe(true);
+      expect(line).not.toMatch(/Free-tier|not governing|pause/);
+    }
+  });
+
+  it("self-hosted without plan_display_name keeps the pause line", () => {
+    expect(runSelfHosted(base)[0]).toBe(`${LIMIT_REACHED_LINE} It resets at 2099-06-16T00:00:00Z.`);
   });
 
   it("limitFacts copies only sanitised values into the tool details", () => {
