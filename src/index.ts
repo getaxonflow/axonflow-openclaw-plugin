@@ -46,9 +46,11 @@ import { resetMetrics } from "./metrics.js";
 import { runPluginVersionCheck } from "./plugin-version-check.js";
 import { buildAgentTools, type AgentToolDef } from "./agent-tools.js";
 import { axonflowConfigDir } from "./cache-dir.js";
+import { markLinkedInstall } from "./install-linked.js";
 import { writePluginRuntimeState } from "./plugin-runtime-state.js";
 import { RETIRED_LICENSE_TOKEN_INIT_LINE } from "./status.js";
 import { VERSION } from "./version.js";
+import { errorText } from "./degraded-mode.js";
 
 /** Plugin version — re-exported from version.ts so non-index consumers
  * (axonflow-client.ts, etc.) can read it without circular-dep risk. */
@@ -146,7 +148,31 @@ export type {
  * creates the AxonFlow client, verifies connectivity, registers five
  * governance/audit hooks, and sends a telemetry ping.
  */
-export function registerAxonFlowGovernance(api: {
+type GovernanceApi = Parameters<typeof registerAxonFlowGovernanceInner>[0];
+
+/**
+ * Fail closed: if registration throws, every tool call is blocked and every
+ * message cancelled (naming the error), so a half-loaded plugin never leaves
+ * the gateway ungoverned. The error is still thrown to the gateway.
+ */
+export function registerAxonFlowGovernance(api: GovernanceApi): void {
+  try {
+    registerAxonFlowGovernanceInner(api);
+  } catch (err) {
+    const why = errorText(err);
+    const reason = `AxonFlow governance blocked: the plugin failed to load (${why}), so tool calls are blocked and messages cancelled. Fix the AxonFlow plugin configuration and restart the OpenClaw gateway.`;
+    try {
+      api.on("before_tool_call", () => ({ block: true, blockReason: reason }), { priority: 1000 });
+      api.on("message_sending", () => ({ cancel: true }), { priority: 1000 });
+      api.logger.error(`[AxonFlow] ${reason}`);
+    } catch {
+      // nothing more can be done here
+    }
+    throw err;
+  }
+}
+
+function registerAxonFlowGovernanceInner(api: {
   pluginConfig?: Record<string, unknown>;
   logger: { info: (msg: string) => void; error: (msg: string) => void; warn?: (msg: string) => void };
   on: (
@@ -305,7 +331,7 @@ export function registerAxonFlowGovernance(api: {
       },
     }).then((result) => {
       if (result?.source === "link-required") {
-        const msg = "AxonFlow Hosted account required. New and existing Hosted users: visit https://getaxonflow.com/saas-pricing/, sign in or verify your email, then run the installed plugin link script (README: Activate Hosted Starter) and approve its device code in the Portal. AXONFLOW_LEGACY_AUTO_REGISTER=1 no longer creates Hosted tenants. Governed tools and outbound messages stay blocked until the client is linked.";
+        const msg = "AxonFlow Hosted account required. New and existing Hosted users: visit https://getaxonflow.com/saas-pricing/, sign in or verify your email, then run the installed plugin link script (README: Activate Hosted Starter) and approve its device code in the Portal. AXONFLOW_LEGACY_AUTO_REGISTER=1 no longer creates Hosted tenants. Until the client is linked, governance is OFF: tool calls and outbound messages run unchecked (a local catastrophic-command check stays on) and are logged locally.";
         if (api.logger.warn) api.logger.warn(msg);
         else api.logger.error(msg);
         return;
@@ -315,7 +341,7 @@ export function registerAxonFlowGovernance(api: {
         (api.logger.warn ?? api.logger.error)(
           "[AxonFlow] The AxonFlow config directory could not be used, so no Hosted credential was loaded. " +
             "It must be a directory owned by the current user with mode 0700 (set AXONFLOW_CONFIG_DIR to choose another). " +
-            "Governed tools and outbound messages stay blocked until the client is linked.",
+            "Until the client is linked, governance is OFF: tool calls and outbound messages run unchecked (a local catastrophic-command check stays on) and are logged locally.",
         );
         return;
       }
@@ -323,7 +349,7 @@ export function registerAxonFlowGovernance(api: {
         const detail = result.source === "rate-limited"
           ? "rate-limited (will retry)"
           : "failed (network error or non-2xx response)";
-        const msg = `AxonFlow Hosted credential load ${detail}. Visit https://getaxonflow.com/saas-pricing/ and run the installed plugin link script (README: Activate Hosted Starter). Governed tools and outbound messages stay blocked until the client is linked.`;
+        const msg = `AxonFlow Hosted credential load ${detail}. Visit https://getaxonflow.com/saas-pricing/ and run the installed plugin link script (README: Activate Hosted Starter). Until the client is linked, governance is OFF: tool calls and outbound messages run unchecked (a local catastrophic-command check stays on) and are logged locally.`;
         if (api.logger.warn) {
           api.logger.warn(msg);
         } else {
@@ -333,11 +359,12 @@ export function registerAxonFlowGovernance(api: {
       }
       if (result.source === "opted-out") {
         // Operator set AXONFLOW_COMMUNITY_SAAS=0. The plugin loaded but
-        // is not linked to Hosted. Keep the Hosted link gate closed even
-        // under onError=allow until an explicit self-hosted endpoint is set.
+        // is not linked to Hosted: calls run degraded (warned, logged
+        // locally) until an explicit self-hosted endpoint is set or the
+        // client is linked.
         const msg =
           "AxonFlow Community SaaS auto-bootstrap skipped (AXONFLOW_COMMUNITY_SAAS=0). " +
-          "Governed tools and outbound messages stay blocked until the client is linked. " +
+          "Until the client is linked, governance is OFF: tool calls and outbound messages run unchecked (a local catastrophic-command check stays on) and are logged locally. " +
           "Set AXONFLOW_ENDPOINT or pluginConfig.endpoint to a self-hosted AxonFlow " +
           "instance, or unset the opt-out env var and link a verified Hosted account through the website.";
         if (api.logger.warn) {
@@ -380,6 +407,9 @@ export function registerAxonFlowGovernance(api: {
       clientRef.current.setUpgradePromptLogger(api.logger);
       clientRef.hostedLinkRequired = false;
       clientRef.hostedAuditLinkRequired = result.needsHostedMigration === true;
+      // From now on a lost credential blocks instead of degrading
+      // (install-linked.ts); only the person's --unlink clears it.
+      markLinkedInstall();
       api.logger.info(
         `[AxonFlow] ${result.source === "fresh-registration" ? "Community SaaS registration complete" : "Hosted credential loaded from cache"} (tenant=${result.clientId.slice(0, 16)}...)`,
       );
@@ -404,7 +434,7 @@ export function registerAxonFlowGovernance(api: {
       // contacted, so "unreachable" would be the wrong word for it.
     } else {
       const behavior = clientRef.hostedLinkRequired
-        ? "stay blocked until the client is linked"
+        ? "let calls run unchecked (governance OFF, logged locally) until the client is linked"
         : "require native approval for governed tool calls until it answers" +
           ((config.failOpenTools ?? []).length > 0
             ? ` (except the ${(config.failOpenTools ?? []).length} tool(s) in failOpenTools, which run ungoverned)`

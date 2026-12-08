@@ -210,7 +210,45 @@ export function isThrottleActive(
     safeUnlink(file);
     return false;
   }
+  // A stamp is a file anything on the machine can write: one further away
+  // than its limit can be, or (for the auth-failure cooldown) older than
+  // the cooldown, is ignored, so a forged one cannot hold calls off forever.
+  const limitType = firstLine.split(/\s+/)[1] ?? "";
+  const aheadMs = epochSeconds * 1000 - now;
+  if (limitType === "auth_failure") {
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(file).mtimeMs;
+    } catch {
+      return false;
+    }
+    if (mtimeMs > now || now - mtimeMs > 300_000 || aheadMs > 300_000) return false;
+  } else if (limitType === "per_minute" || limitType === "rate_limited") {
+    if (aheadMs > 120_000) return false;
+  } else if (aheadMs > 32 * 24 * 3600_000) {
+    return false;
+  }
   return true;
+}
+
+/** The throttle stamp's deadline (epoch ms) and limit type, or null when there
+ * is no readable future stamp. Read-only: used to word the degraded-mode
+ * warning, never to skip a governed check. */
+export function readThrottleStamp(
+  cacheDir: string = axonflowCacheDir(),
+  now: number = Date.now(),
+): { deadlineMs: number; limitType: string } | null {
+  if (!cacheDir) return null;
+  let raw: string;
+  try {
+    raw = fs.readFileSync(path.join(cacheDir, "throttle-until"), "utf8");
+  } catch {
+    return null;
+  }
+  const [epochRaw = "", limitType = ""] = (raw.split(/\r?\n/, 1)[0] ?? "").split(/\s+/);
+  const epochSeconds = parseInt(epochRaw, 10);
+  if (Number.isNaN(epochSeconds) || epochSeconds * 1000 <= now) return null;
+  return { deadlineMs: epochSeconds * 1000, limitType };
 }
 
 /** Stamp the throttle deadline file. Format: `<epoch-seconds> <limit_type>\n`. */

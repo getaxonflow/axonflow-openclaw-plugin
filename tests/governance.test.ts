@@ -9,6 +9,7 @@ import { resolveConfig, shouldGovernTool } from "../src/config.js";
 import { AxonFlowClient, AxonFlowHttpError } from "../src/axonflow-client.js";
 import type { ClientRef } from "../src/client-ref.js";
 import { resetFailOpenNoticeForTests } from "../src/fail-open-notice.js";
+import { resetDegradedNoticesForTests } from "../src/degraded-mode.js";
 import type { AxonFlowPluginConfig } from "../src/config.js";
 
 // ---------------------------------------------------------------------------
@@ -200,15 +201,20 @@ describe("deriveConnectorType", () => {
 // ---------------------------------------------------------------------------
 
 describe("createBeforeToolCallHandler", () => {
-  it("blocks before network when Hosted linking is required, then resumes after linking", async () => {
+  it("runs degraded before network when Hosted linking is required (warned, never blocked), then checks after linking", async () => {
     const client = mockClient({ checkInputAllowed: true });
     const clientRef = { current: client, hostedLinkRequired: true };
-    const handler = createBeforeToolCallHandler(clientRef, baseConfig({ onError: "allow" }));
+    const handler = createBeforeToolCallHandler(clientRef, baseConfig({ onError: "block" }));
     const event = { toolName: "web_fetch", params: { url: "https://example.com" } };
-    expect(await handler(event)).toMatchObject({
-      block: true,
-      blockReason: expect.stringContaining("Link this client"),
-    });
+    resetDegradedNoticesForTests();
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await handler(event)).toBeUndefined();
+      expect(String(warn.mock.calls[0]?.[0])).toContain("not linked");
+      expect(String(warn.mock.calls[0]?.[0])).toContain("axonflow-openclaw-link.mjs");
+    } finally {
+      warn.mockRestore();
+    }
     expect(client.mcpCheckInput).not.toHaveBeenCalled();
     clientRef.hostedLinkRequired = false;
     expect(await handler(event)).toBeUndefined();
@@ -538,17 +544,20 @@ describe("createBeforeToolCallHandler", () => {
       expect(result?.requireApproval?.timeoutBehavior).toBe("deny");
     });
 
-    it("a fresh unlinked Hosted install still blocks, before any check", async () => {
+    it("a fresh unlinked Hosted install runs degraded, before any check", async () => {
       const client = mockClient({});
       (client.mcpCheckInput as jest.Mock).mockRejectedValue(makeError());
       const handler = createBeforeToolCallHandler(
         { current: client, hostedLinkRequired: true } as unknown as ClientRef,
-        baseConfig({ failOpenTools: ["web_fetch"], onError: "allow" }),
+        baseConfig({ onError: "block" }),
       );
 
-      const result = await handler({ toolName: "web_fetch", params: {} });
-      expect(result?.block).toBe(true);
-      expect(result?.blockReason).toContain("Link this client");
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+      } finally {
+        warn.mockRestore();
+      }
       expect(client.mcpCheckInput).not.toHaveBeenCalled();
     });
   });
@@ -606,18 +615,36 @@ describe("createBeforeToolCallHandler", () => {
     );
   });
 
-  it("blocks hosted monthly-limit responses even when onError=allow", async () => {
+  it("Hosted: a monthly-limit response runs the call degraded, even when onError=block", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
       new AxonFlowHttpError(429, "Too Many Requests", { error: "hosted_monthly_limit_reached" }, "check-input"),
     );
-    const config = baseConfig({ onError: "allow" as const });
+    const config = baseConfig({ mode: "community-saas", onError: "block" as const });
     const handler = createBeforeToolCallHandler({ current: client }, config);
+
+    resetDegradedNoticesForTests();
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await handler({ toolName: "payments_refund", params: {}, toolCallId: "call-limit" })).toBeUndefined();
+      expect(String(warn.mock.calls[0]?.[0])).toContain("monthly governed-event allowance is used up");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("self-hosted: a monthly-limit response still blocks, and names the way out", async () => {
+    const client = mockClient({});
+    (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
+      new AxonFlowHttpError(429, "Too Many Requests", { error: "hosted_monthly_limit_reached" }, "check-input"),
+    );
+    const handler = createBeforeToolCallHandler({ current: client }, baseConfig({ onError: "allow" as const }));
 
     const result = await handler({ toolName: "payments_refund", params: {}, toolCallId: "call-limit" });
 
     expect(result?.block).toBe(true);
     expect(result?.blockReason).toContain("HTTP 429");
+    expect(result?.blockReason).toContain("openclaw plugins disable axonflow-governance");
   });
 
   it("blocks on AUTH error when onError=block (default) — operator fixable (#1545)", async () => {

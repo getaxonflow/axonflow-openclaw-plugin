@@ -239,7 +239,7 @@ const posix = process.platform !== "win32";
     expect(lines.filter((l) => l.includes("names an endpoint that is not used"))).toHaveLength(0);
   });
 
-  it("a symbolic link in place of the credential file is not used, and says why", async () => {
+  it("a symbolic link in place of the credential file is not used, and says why (the call runs degraded, unchecked)", async () => {
     writeCredential("https://eu.try.getaxonflow.com");
     const real = path.join(dir, "cfg", "try-registration.json");
     const moved = path.join(dir, "cfg", "real.json");
@@ -248,8 +248,12 @@ const posix = process.platform !== "win32";
     const stderr = jest.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
       const { tool } = await start({});
-      const result = (await tool({ toolName: "exec", params: {} })) as { block?: boolean };
-      expect(result?.block).toBe(true);
+      urls.length = 0;
+      const result = (await tool({ toolName: "exec", params: {} })) as { block?: boolean } | undefined;
+      // Not linked: degrade with a warning, never block (operator ruling 2026-12-06).
+      // The credential is still not used: nothing is sent for a check.
+      expect(result).toBeUndefined();
+      expect(urls.filter((u) => u.includes("/api/v1/mcp/check-input"))).toHaveLength(0);
       expect(stderr.mock.calls.some((c) => String(c[0]).includes("not a regular file"))).toBe(true);
     } finally {
       stderr.mockRestore();

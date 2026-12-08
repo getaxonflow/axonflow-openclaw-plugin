@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Link this client to a paid Hosted account without copying a secret from the browser.
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, writeFileSync, chmodSync, linkSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, writeFileSync, chmodSync, linkSync, unlinkSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { axonflowConfigDir } from '../dist/cache-dir.js';
+import { installMarkers } from '../dist/install-linked.js';
 import { fetchBuffered } from '../dist/bounded-fetch.js';
 
 const defaultPortal = 'https://portal.try.getaxonflow.com';
@@ -37,7 +38,7 @@ async function post(url, value) {
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--help')) {
-    process.stdout.write('Usage: axonflow-openclaw-link [--portal HTTPS_ORIGIN --endpoint HTTPS_ORIGIN] [--replace]\n');
+    process.stdout.write('Usage: axonflow-openclaw-link [--portal HTTPS_ORIGIN --endpoint HTTPS_ORIGIN] [--replace]\n       axonflow-openclaw-link --unlink   (stop using AxonFlow Hosted on this installation)\n');
     return;
   }
   let portal = defaultPortal;
@@ -45,10 +46,12 @@ async function main() {
   let explicitPortal = false;
   let explicitEndpoint = false;
   let replace = false;
+  let unlink = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--portal' && args[i + 1]) { portal = args[++i]; explicitPortal = true; }
     else if (args[i] === '--endpoint' && args[i + 1]) { endpoint = args[++i]; explicitEndpoint = true; }
     else if (args[i] === '--replace') replace = true;
+    else if (args[i] === '--unlink') unlink = true;
     else throw new Error('Unknown or incomplete option');
   }
   if (explicitPortal !== explicitEndpoint) throw new Error('Specify both --portal and --endpoint for a nondefault environment');
@@ -57,6 +60,14 @@ async function main() {
   const configDir = axonflowConfigDir();
   if (!configDir) throw new Error('No secure AxonFlow config directory is available');
   const destination = join(configDir, 'try-registration.json');
+  // Once this installation ran linked, a missing credential blocks every
+  // call (dist/install-linked.js). Unlinking on purpose is the person's step.
+  if (unlink) {
+    if (args.length !== 1) throw new Error('--unlink takes no other option');
+    for (const target of [destination, ...installMarkers()]) rmSync(target, { force: true });
+    process.stdout.write(`Unlinked. Removed ${destination} and the linked marker. Tool calls and messages now run without AxonFlow governance, with a warning, until you link again.\n`);
+    return;
+  }
   if (existsSync(destination) && !replace) {
     throw new Error('A client credential already exists. Use --replace to switch this installation to a new link.');
   }

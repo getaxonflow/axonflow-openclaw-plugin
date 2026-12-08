@@ -6,6 +6,7 @@
  */
 
 import type { AxonFlowPluginConfig } from "./config.js";
+import { clampRequestTimeoutMs } from "./config.js";
 import {
   handleEnvelope as handleV1Envelope,
   isThrottleActive,
@@ -262,6 +263,8 @@ export interface MCPCheckInputResponse {
   allowed: boolean;
   block_reason?: string;
   policies_evaluated: number;
+  /** Set only on the plugin's own answer for a recognised limit envelope: not a policy decision. */
+  governed_limit?: boolean;
   /**
    * The engine-masked statement, when an allowed statement carried PII under a
    * redact-not-block policy (ADR-056 / platform #2563).
@@ -305,6 +308,8 @@ export interface MCPCheckInputResponse {
 export interface MCPCheckOutputResponse {
   allowed: boolean;
   block_reason?: string;
+  /** Set only on the plugin's own answer for a recognised limit envelope: not a policy decision. */
+  governed_limit?: boolean;
   redacted_data?: unknown;
   /**
    * Whether the response redactor RAN (spec: MCPCheckOutputResponse.
@@ -484,11 +489,19 @@ const noopUpgradePromptLogger: UpgradePromptLogger = {
   error: () => {},
 };
 
+/**
+ * The answer for a recognised limit envelope. `governed_limit` marks it as a
+ * limit, not a policy decision: since the operator ruling of 2026-12-06 the
+ * caller runs the call degraded (warned and logged locally) instead of
+ * blocking it. The limit type and deadline are in the throttle stamp that
+ * handleEnvelope just wrote.
+ */
 function deniedGovernedLimit() {
   return {
     allowed: false,
     block_reason: "AxonFlow tier limit reached; this action cannot proceed without governance.",
     policies_evaluated: 0,
+    governed_limit: true,
   };
 }
 
@@ -559,7 +572,9 @@ export class AxonFlowClient {
     let ep = config.endpoint;
     while (ep.endsWith("/")) ep = ep.slice(0, -1);
     this.endpoint = ep;
-    this.requestTimeoutMs = config.requestTimeoutMs ?? 8000;
+    // Capped here too, so a client built from a config object made any other
+    // way cannot wait on a hung endpoint without end.
+    this.requestTimeoutMs = clampRequestTimeoutMs(config.requestTimeoutMs);
     this.allowInsecureHttp = config.allowInsecureHttpEndpoint === true;
     const credentials = Buffer.from(
       `${config.clientId}:${config.clientSecret}`,

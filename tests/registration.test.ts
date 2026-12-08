@@ -81,14 +81,14 @@ describe("registerAxonFlowGovernance", () => {
     );
   });
 
-  it("blocks unlinked Hosted tool and message calls even with onError=allow", async () => {
+  it("runs unlinked Hosted tool and message calls degraded, with no register call", async () => {
     const previousLegacy = process.env.AXONFLOW_LEGACY_AUTO_REGISTER;
     delete process.env.AXONFLOW_LEGACY_AUTO_REGISTER;
     try {
       const logger = { info: jest.fn(), error: jest.fn(), warn: jest.fn() };
       const hooks = new Map<string, (event: any) => Promise<any>>();
       registerAxonFlowGovernance({
-        pluginConfig: { onError: "allow" },
+        pluginConfig: { onError: "block" },
         logger,
         on: jest.fn((name: string, handler: (event: any) => Promise<any>) => {
           hooks.set(name, handler);
@@ -96,12 +96,13 @@ describe("registerAxonFlowGovernance", () => {
       });
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(
-        "Governed tools and outbound messages stay blocked until the client is linked",
+        "Until the client is linked, governance is OFF",
       ));
+      // Not linked: degrade with a warning, never block (operator ruling 2026-12-06).
       expect(await hooks.get("before_tool_call")!({ toolName: "exec", params: { command: "true" } }))
-        .toMatchObject({ block: true, blockReason: expect.stringContaining("Link this client") });
+        .toBeUndefined();
       expect(await hooks.get("message_sending")!({ to: "user", content: "Hello" }))
-        .toEqual({ cancel: true });
+        .toBeUndefined();
       expect(mockFetch.mock.calls.filter(([url]) => String(url).includes("/api/v1/register")))
         .toHaveLength(0);
     } finally {
@@ -110,14 +111,14 @@ describe("registerAxonFlowGovernance", () => {
     }
   });
 
-  it("blocks fresh Hosted calls under the legacy flag without registering", async () => {
+  it("runs fresh Hosted calls degraded under the legacy flag, without registering", async () => {
     const previousLegacy = process.env.AXONFLOW_LEGACY_AUTO_REGISTER;
     process.env.AXONFLOW_LEGACY_AUTO_REGISTER = "1";
     try {
       const logger = { info: jest.fn(), error: jest.fn(), warn: jest.fn() };
       const hooks = new Map<string, (event: any) => Promise<any>>();
       registerAxonFlowGovernance({
-        pluginConfig: { onError: "allow" },
+        pluginConfig: { onError: "block" },
         logger,
         on: jest.fn((name: string, handler: (event: any) => Promise<any>) => {
           hooks.set(name, handler);
@@ -127,10 +128,11 @@ describe("registerAxonFlowGovernance", () => {
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(
         "New and existing Hosted users",
       ));
+      // Not linked: degrade with a warning, never block (operator ruling 2026-12-06).
       expect(await hooks.get("before_tool_call")!({ toolName: "web_fetch", params: {} }))
-        .toMatchObject({ block: true, blockReason: expect.stringContaining("Link this client") });
+        .toBeUndefined();
       expect(await hooks.get("message_sending")!({ to: "user", content: "Hello" }))
-        .toEqual({ cancel: true });
+        .toBeUndefined();
       expect(mockFetch.mock.calls.filter(([url]) => String(url).includes("/api/v1/register")))
         .toHaveLength(0);
     } finally {
@@ -139,7 +141,7 @@ describe("registerAxonFlowGovernance", () => {
     }
   });
 
-  it("keeps the unlinked Hosted gate closed when bootstrap is opted out", async () => {
+  it("runs unlinked calls degraded, and sends nothing, when bootstrap is opted out", async () => {
     const previousOptOut = process.env.AXONFLOW_COMMUNITY_SAAS;
     const previousEndpoint = process.env.AXONFLOW_ENDPOINT;
     process.env.AXONFLOW_COMMUNITY_SAAS = "0";
@@ -148,7 +150,7 @@ describe("registerAxonFlowGovernance", () => {
       const logger = { info: jest.fn(), error: jest.fn(), warn: jest.fn() };
       const hooks = new Map<string, (event: any) => Promise<any>>();
       registerAxonFlowGovernance({
-        pluginConfig: { onError: "allow" },
+        pluginConfig: { onError: "block" },
         logger,
         on: jest.fn((name: string, handler: (event: any) => Promise<any>) => {
           hooks.set(name, handler);
@@ -156,12 +158,13 @@ describe("registerAxonFlowGovernance", () => {
       });
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(
-        "Governed tools and outbound messages stay blocked until the client is linked",
+        "Until the client is linked, governance is OFF",
       ));
+      // Not linked: degrade with a warning, never block (operator ruling 2026-12-06).
       expect(await hooks.get("before_tool_call")!({ toolName: "exec", params: { command: "secret" } }))
-        .toMatchObject({ block: true, blockReason: expect.stringContaining("Link this client") });
+        .toBeUndefined();
       expect(await hooks.get("message_sending")!({ to: "user", content: "secret" }))
-        .toEqual({ cancel: true });
+        .toBeUndefined();
       expect(mockFetch.mock.calls.filter(([url]) => /\/api\/v1\/(register|policies\/evaluate|messages\/scan)/.test(String(url))))
         .toHaveLength(0);
     } finally {
@@ -353,5 +356,13 @@ describe("registerAxonFlowGovernance", () => {
     expect(() => registerAxonFlowGovernance(api)).toThrow(
       "'clientId' is required when 'clientSecret' is set",
     );
+    // Fail closed: the failed load still registers hooks that block every
+    // tool call and cancel every message.
+    const hooks = new Map(api.on.mock.calls.map((c: unknown[]) => [c[0] as string, c[1] as (...a: unknown[]) => unknown]));
+    expect(hooks.get("before_tool_call")?.({ toolName: "exec", params: {} })).toMatchObject({
+      block: true,
+      blockReason: expect.stringContaining("the plugin failed to load (AxonFlow plugin: 'clientId' is required"),
+    });
+    expect(hooks.get("message_sending")?.({ to: "u", content: "x" })).toEqual({ cancel: true });
   });
 });

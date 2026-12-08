@@ -214,7 +214,11 @@ export interface AxonFlowPluginConfig {
   /**
    * Timeout for AxonFlow HTTP calls in milliseconds.
    * Applies to policy checks, output scans, audit writes, and health checks.
-   * Defaults to 8000ms.
+   * Defaults to 8000ms; a larger value is capped at
+   * `MAX_REQUEST_TIMEOUT_MS` (30000ms). OpenClaw sets no time limit on a
+   * before_tool_call hook, so without the cap a hung endpoint could hold a
+   * tool call forever. A timed-out check is a failed check: the call needs
+   * approval, never runs unchecked.
    */
   requestTimeoutMs?: number;
 
@@ -243,6 +247,17 @@ export interface AxonFlowPluginConfig {
  *
  * This constant is the single place the default lives.
  */
+/** The default timeout for AxonFlow HTTP calls, in milliseconds. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
+/** The longest timeout for AxonFlow HTTP calls, in milliseconds. */
+export const MAX_REQUEST_TIMEOUT_MS = 30_000;
+
+/** A configured timeout as used: the default unless a positive finite number, then at most the cap. */
+export function clampRequestTimeoutMs(v: unknown): number {
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return DEFAULT_REQUEST_TIMEOUT_MS;
+  return Math.min(v, MAX_REQUEST_TIMEOUT_MS);
+}
+
 export const POLICY_CHECK_FAILURE_DEFAULT: "approval" | "allow" = "approval";
 
 /** Tool names from a raw config list: strings only, trimmed, blanks dropped, de-duplicated. */
@@ -400,12 +415,7 @@ export function resolveConfig(
         : "execute",
     onError:
       safe["onError"] === "allow" ? "allow" : "block",
-    requestTimeoutMs:
-      typeof safe["requestTimeoutMs"] === "number" &&
-      Number.isFinite(safe["requestTimeoutMs"]) &&
-      (safe["requestTimeoutMs"] as number) > 0
-        ? (safe["requestTimeoutMs"] as number)
-        : 8000,
+    requestTimeoutMs: clampRequestTimeoutMs(safe["requestTimeoutMs"]),
   };
 }
 

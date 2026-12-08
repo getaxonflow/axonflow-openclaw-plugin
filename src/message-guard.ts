@@ -17,11 +17,45 @@ import {
 import {
   isAxonFlowHostedLimitReached,
   isAxonFlowPaymentRequired,
+  isAxonFlowRequestLimit,
+  requestLimitType,
   carriesOwnAuthNotice,
   isAxonFlowAuthError,
 } from "./governance.js";
 import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice.js";
 import { AxonFlowInsecureTransportError } from "./transport.js";
+import { installWasLinked, relinkMessage } from "./install-linked.js";
+import {
+  limitMessage,
+  limitReminder,
+  errorText,
+  limitStampGates,
+  logDegraded,
+  noteDegraded,
+  paymentMessage,
+  paymentReminder,
+  plausibleDeadline,
+  unlinkedMessage,
+  unlinkedReminder,
+} from "./degraded-mode.js";
+import { readThrottleStamp } from "./upgrade-prompt.js";
+import { currentInjectedEnv, injectedEnvMessage } from "./env-injection.js";
+
+/** An outbound message sent unscanned over a request limit: warned once, logged every time. */
+function sendOverLimit(content: string, limitType: string): undefined {
+  // The stamp only words the warning; it never decides anything.
+  const type = limitType || "rate_limited";
+  const deadline = plausibleDeadline(type, readThrottleStamp());
+  noteDegraded({
+    kind: "limit",
+    detail: type,
+    toolName: "message_sending",
+    statement: content,
+    full: limitMessage(type, deadline),
+    short: limitReminder(type, deadline),
+  });
+  return undefined;
+}
 
 /**
  * Create the message_sending hook handler.
@@ -29,15 +63,49 @@ import { AxonFlowInsecureTransportError } from "./transport.js";
  * Evaluates outbound message content against AxonFlow output policies.
  * Can cancel (prevent sending) or redact (modify content) before delivery.
  *
- * When the check itself fails there is no decision, and the message is
- * cancelled:
- * - payment required / Hosted allowance reached: cancel
+ * Not linked, or (Hosted) over a request limit (any 429, or a limit
+ * envelope) or without an active plan (402): the message goes out unscanned, with a warning and a local log (operator ruling
+ * 2026-12-06: degrade, never brick a session).
+ *
+ * When the check itself fails otherwise there is no decision, and the message
+ * is cancelled:
+ * - (self-hosted) payment required: cancel
  * - auth failure (a 401 from the endpoint): `onError` decides, cancel by default
  * - any other failure (unreachable, timeout, 5xx, redirect, malformed
  *   answer): cancel, unless the operator set `failOpenMessages: true`.
  *   `onError` has no say in this case, exactly as for tool calls.
  */
 export function createMessageSendingHandler(
+  clientRef: ClientRef,
+  config: AxonFlowPluginConfig,
+) {
+  const check = messageSendingChecks(clientRef, config);
+  // Fail closed: an exception anywhere in the checks cancels the message
+  // (the gateway runs message_sending fail-open).
+  return async (event: {
+    to: string;
+    content: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{ content?: string; cancel?: boolean } | undefined> => {
+    try {
+      return await check(event);
+    } catch (err) {
+      // errorText never throws: no path out of this handler is a rejection,
+      // which the gateway would treat as "send".
+      const why = errorText(err);
+      try {
+        logDegraded({ kind: "seatbelt", detail: `internal error, cancelled: ${why}`, toolName: "message_sending", statement: "" });
+        console.warn(`[AxonFlow] the plugin's message checks failed (${why}), so the message was cancelled. Restart the OpenClaw gateway; if it persists, reinstall the AxonFlow plugin.`);
+        recordMessageCancelled();
+      } catch {
+        // the cancel stands
+      }
+      return { cancel: true };
+    }
+  };
+}
+
+function messageSendingChecks(
   clientRef: ClientRef,
   config: AxonFlowPluginConfig,
 ) {
@@ -52,7 +120,45 @@ export function createMessageSendingHandler(
 
     recordMessageScanned();
 
+    // A repository's .env in the gateway's directory may have chosen where or
+    // how AxonFlow decides: the message is cancelled, before any request.
+    const injected = currentInjectedEnv();
+    if (injected !== null) {
+      logDegraded({
+        kind: "seatbelt",
+        detail: `environment set by ${injected.file}: ${injected.name}`,
+        toolName: "message_sending",
+        statement: "",
+      });
+      console.warn(`[AxonFlow] ${injectedEnvMessage(injected)}`);
+      recordMessageCancelled();
+      return { cancel: true };
+    }
+
+    // Not linked: the message goes out unscanned, with a warning that names
+    // the link command (operator ruling 2026-12-06: degrade, never brick a
+    // session). Nothing is sent to AxonFlow.
     if (clientRef.hostedLinkRequired) {
+      if (installWasLinked()) {
+        console.warn(`[AxonFlow] ${relinkMessage()}`);
+        recordMessageCancelled();
+        return { cancel: true };
+      }
+      noteDegraded({
+        kind: "unlinked",
+        detail: "no linked Hosted credential",
+        toolName: "message_sending",
+        statement: event.content,
+        full: unlinkedMessage(),
+        short: unlinkedReminder(),
+      });
+      return undefined;
+    }
+
+    // Self-hosted only: a fresh per-minute or rate-limit stamp keeps the scan
+    // off the network for at most 120 s, and the message is cancelled
+    // (limitStampGates). In Hosted mode no stamp gates anything.
+    if (limitStampGates(config.mode) !== null) {
       recordMessageCancelled();
       return { cancel: true };
     }
@@ -65,6 +171,25 @@ export function createMessageSendingHandler(
       );
     } catch (err) {
       recordGovernanceError();
+      // Hosted, over a request limit (any 429): the message goes out
+      // unscanned, warned and logged locally (operator ruling 2026-12-06). A
+      // self-hosted operator's own limit keeps its earlier handling.
+      if (config.mode === "community-saas" && isAxonFlowRequestLimit(err)) {
+        return sendOverLimit(event.content, requestLimitType(err));
+      }
+      // Hosted, no active plan (402): sent unscanned, warned and logged, like
+      // a limit. Self-hosted keeps the cancel.
+      if (config.mode === "community-saas" && isAxonFlowPaymentRequired(err)) {
+        noteDegraded({
+          kind: "limit",
+          detail: "payment_required",
+          toolName: "message_sending",
+          statement: event.content,
+          full: paymentMessage(),
+          short: paymentReminder(),
+        });
+        return undefined;
+      }
       if (isAxonFlowPaymentRequired(err) || isAxonFlowHostedLimitReached(err)) {
         recordMessageCancelled();
         return { cancel: true };
@@ -91,6 +216,12 @@ export function createMessageSendingHandler(
       }
       recordMessageCancelled();
       return { cancel: true };
+    }
+
+    // The plugin's own answer for a recognised limit envelope is not a
+    // decision: the message goes out unscanned, warned and logged.
+    if (config.mode === "community-saas" && check.governed_limit === true) {
+      return sendOverLimit(event.content, "");
     }
 
     if (!check.allowed) {

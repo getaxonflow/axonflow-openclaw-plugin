@@ -13,6 +13,36 @@ import { noteTransportRefused, noteUngovernedFailOpen } from "./fail-open-notice
 import { AxonFlowInsecureTransportError, safeHttpsUrlForDisplay } from "./transport.js";
 import { textForDisplay } from "./sanitize-text.js";
 import {
+  catastrophicReason,
+  errorText,
+  governanceOffReason,
+  recordProcessInput,
+  shellInputProblem,
+  SLOW_RULE,
+  SLOW_REASON,
+  startCheckClock,
+  stopCheckClock,
+  isHostManagementCommand,
+  isReadOnlyTool,
+  limitMessage,
+  limitReminder,
+  logDegraded,
+  noteDegraded,
+  paymentMessage,
+  paymentReminder,
+  plausibleDeadline,
+  recoveryHint,
+  limitStampGates,
+  seatbeltOff,
+  seatbeltOffFile,
+  seatbeltReason,
+  unlinkedMessage,
+  unlinkedReminder,
+} from "./degraded-mode.js";
+import { readThrottleStamp } from "./upgrade-prompt.js";
+import { currentInjectedEnv, injectedEnvMessage } from "./env-injection.js";
+import { installWasLinked, relinkMessage } from "./install-linked.js";
+import {
   recordToolCallEvaluated,
   recordToolCallBlocked,
   recordToolCallApprovalRequired,
@@ -111,6 +141,80 @@ export function isAxonFlowHostedLimitReached(err: unknown): boolean {
 }
 
 /**
+ * Any HTTP 429 is a request limit (operator ruling 2026-12-06), including a
+ * bare one with no envelope: the call runs degraded instead of being blocked
+ * or sent for approval.
+ */
+export function isAxonFlowRequestLimit(err: unknown): boolean {
+  return err instanceof AxonFlowHttpError && err.status === 429;
+}
+
+/** The limit type of a 429, for the warning: the tier-limit header, the body, else a plain rate limit. */
+export function requestLimitType(err: unknown): string {
+  if (!(err instanceof AxonFlowHttpError)) return "rate_limited";
+  if (isAxonFlowHostedLimitReached(err)) return "monthly_governed_events";
+  const fromBody = err.responseBody?.["limit_type"];
+  if (typeof err.tierLimit === "string" && err.tierLimit !== "") return err.tierLimit;
+  if (typeof fromBody === "string" && fromBody !== "") return fromBody;
+  return "rate_limited";
+}
+
+/** The statement that would be sent to check_policy, for the local log. */
+function statementForLog(params: Record<string, unknown> | undefined): string {
+  try {
+    return JSON.stringify(params ?? {});
+  } catch {
+    return "(parameters could not be serialised)";
+  }
+}
+
+/** Run the call degraded over a request limit: warned once, logged every time. */
+function degradeOverLimit(
+  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  limitType: string,
+): undefined {
+  // The stamp only words the warning (when the limit resets); it never
+  // decides anything here, so a forged stamp cannot switch governance off.
+  const stamp = readThrottleStamp();
+  const type = limitType || "rate_limited";
+  const deadline = plausibleDeadline(type, stamp);
+  noteDegraded({
+    kind: "limit",
+    detail: type,
+    toolName: event.toolName,
+    statement: statementForLog(event.params),
+    sessionId: event.runId,
+    full: limitMessage(type, deadline),
+    short: limitReminder(type, deadline),
+  });
+  recordToolCallAllowed();
+  return undefined;
+}
+
+/**
+ * A read-only tool still runs when AxonFlow cannot give a decision, so the
+ * user can look around and fix the setup. Logged locally; returns true when
+ * the call should run.
+ */
+function readOnlyRunsAnyway(
+  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  reason: string,
+): boolean {
+  if (!isReadOnlyTool(event.toolName)) return false;
+  noteDegraded({
+    kind: "read_only",
+    detail: reason,
+    toolName: event.toolName,
+    statement: statementForLog(event.params),
+    sessionId: event.runId,
+    full: `${reason} This read-only call runs anyway and is logged locally.`,
+    short: `${reason} Read-only calls still run.`,
+  });
+  recordToolCallAllowed();
+  return true;
+}
+
+/**
  * Does this error already carry its own operator-visible notice?
  *
  * `AxonFlowClient.markAuthFailed()` — the ONE place the client emits its
@@ -188,8 +292,19 @@ function approvalWithoutDecision(
  * 4. If tool is in highRiskTools AND allowed: return { requireApproval }
  * 5. Otherwise: allow through
  *
- * When the check itself fails there is no decision:
- * - payment required / Hosted allowance reached: block
+ * Before any of that, in every mode and with no network: an exact allow-list
+ * of plugin management commands always runs, a catastrophic shell command is
+ * blocked by the local seatbelt, and a command that would turn governance off
+ * (disable or remove the plugin, re-link it elsewhere) needs a person's
+ * approval (src/degraded-mode.ts).
+ *
+ * Not linked, or (Hosted) over a request limit (any 429, or a limit
+ * envelope) or without an active plan (402): the call runs degraded, with a warning and a local log (operator ruling 2026-12-06).
+ *
+ * When the check itself fails otherwise there is no decision (a read-only
+ * tool still runs, logged; every block names how to disable the plugin):
+ * - (self-hosted) payment required, or a monthly-limit answer: block. On
+ *   Hosted, payment required degrades like a limit.
  * - any non-auth failure (unreachable, timeout, 5xx, malformed answer):
  *   requireApproval, unless the operator listed the tool in `failOpenTools`
  *   (then it runs ungoverned, with the one-time warning). `highRiskTools`
@@ -202,23 +317,226 @@ export function createBeforeToolCallHandler(
   clientRef: ClientRef,
   config: AxonFlowPluginConfig,
 ) {
+  const decide = decideBeforeToolCall(clientRef, config);
+  const check = beforeToolCallChecks(decide);
+  // Fail closed: an exception anywhere in the checks blocks the call. The
+  // gateway runs before_tool_call fail-closed too, but that is its setting,
+  // not ours to rely on.
   return async (event: {
     toolName: string;
     params: Record<string, unknown>;
     runId?: string;
     toolCallId?: string;
   }): Promise<BeforeToolCallResult | undefined> => {
+    try {
+      // The seatbelt and the config check share one time budget per call
+      // (CHECK_MAX_MS): past it they ask, never allow.
+      startCheckClock();
+      return await check(event);
+    } catch (err) {
+      return internalErrorBlock(event, err);
+    } finally {
+      stopCheckClock();
+    }
+  };
+}
+
+/** The block for a check that threw: logged, and never an allow. */
+export function internalErrorBlock(
+  event: { toolName: string; runId?: string },
+  err: unknown,
+): BeforeToolCallResult {
+  const why = errorText(err);
+  try {
+    logDegraded({ kind: "seatbelt", detail: `internal error, blocked: ${why}`, toolName: event.toolName, statement: "", sessionId: event.runId });
+    recordToolCallBlocked();
+  } catch {
+    // the block stands
+  }
+  return {
+    block: true,
+    blockReason: `AxonFlow governance blocked: the plugin's checks failed (${why}), so this call is blocked. Restart the OpenClaw gateway; if it persists, reinstall the AxonFlow plugin.`,
+  };
+}
+
+function beforeToolCallChecks(
+  decide: ReturnType<typeof decideBeforeToolCall>,
+) {
+  // Turning governance off (or touching AxonFlow's own credential or
+  // settings) is a person's decision. The seatbelt and the server (or a
+  // degrade or fail-open rule) decide first; the governance-off check only
+  // turns a final ALLOW into an approval request, in every mode, also while
+  // degraded and for an excluded tool. A block or an approval request stays
+  // what it was.
+  return async (event: {
+    toolName: string;
+    params: Record<string, unknown>;
+    runId?: string;
+    toolCallId?: string;
+  }): Promise<BeforeToolCallResult | undefined> => {
+    // A repository's .env in the gateway's directory may have chosen where or
+    // how AxonFlow decides: every call is blocked, before any request.
+    const injected = currentInjectedEnv();
+    if (injected !== null) {
+      logDegraded({
+        kind: "seatbelt",
+        detail: `environment set by ${injected.file}: ${injected.name}`,
+        toolName: event.toolName,
+        statement: "",
+        sessionId: event.runId,
+      });
+      recordToolCallBlocked();
+      return { block: true, blockReason: injectedEnvMessage(injected) };
+    }
+    // A shell call whose input cannot be read for sure as one command is
+    // blocked, never checked by a guess (#154's fail-closed reading).
+    const unreadable = shellInputProblem(event.toolName, event.params);
+    if (unreadable !== null) {
+      logDegraded({
+        kind: "seatbelt",
+        detail: `unreadable shell input: ${unreadable}`,
+        toolName: String(event.toolName),
+        statement: "",
+        sessionId: event.runId,
+      });
+      recordToolCallBlocked();
+      return {
+        block: true,
+        blockReason: `AxonFlow governance blocked: ${unreadable}, so this shell call cannot be checked.`,
+      };
+    }
+    const result = await decide(event);
+    if (result !== undefined) return result;
+    const off = governanceOffReason(event.toolName, event.params);
+    if (off === null) return undefined;
+    recordToolCallApprovalRequired();
+    return {
+      requireApproval: {
+        title: "AxonFlow: approve turning governance off",
+        description: `This command needs your approval because ${off}.`,
+        severity: "critical",
+        timeoutMs: 60_000,
+        timeoutBehavior: "deny",
+      },
+    };
+  };
+}
+
+function decideBeforeToolCall(
+  clientRef: ClientRef,
+  config: AxonFlowPluginConfig,
+) {
+  return async (event: {
+    toolName: string;
+    params: Record<string, unknown>;
+    runId?: string;
+    toolCallId?: string;
+  }): Promise<BeforeToolCallResult | undefined> => {
+    // Recovery and the local seatbelt run first, in every mode, with no
+    // network (operator ruling 2026-12-06):
+    //   - an exact allow-list (`openclaw plugins list|info`, and the installed
+    //     link command with no argument) is never blocked, so a session can
+    //     always link the plugin or see its state (src/degraded-mode.ts);
+    //   - a catastrophic shell command (recursive rm of / or the home
+    //     directory, a disk format, ...) is blocked with no server.
+    if (isHostManagementCommand(event.toolName, event.params)) {
+      logDegraded({
+        kind: "host_management",
+        detail: "allow-listed plugin management command, not checked",
+        toolName: event.toolName,
+        statement: String(event.params?.["command"] ?? ""),
+        sessionId: event.runId,
+      });
+      return undefined;
+    }
+    const seatbelt = catastrophicReason(event.toolName, event.params);
+    // A process write the seatbelt lets through (or asks about: the person may
+    // approve it) extends that session's unfinished line, which the next
+    // write is read joined to.
+    if (seatbelt === null || seatbelt === SLOW_RULE || seatbeltOff()) recordProcessInput(event.toolName, event.params);
+    if (seatbeltOff()) {
+      // Switched off by the person (~/.config/axonflow/seatbelt-off): every
+      // call is logged while the file exists, naming what would be blocked.
+      logDegraded({
+        kind: "seatbelt",
+        detail: `seatbelt off by ${seatbeltOffFile()}${seatbelt !== null ? `; would deny: ${seatbelt}` : ""}`,
+        toolName: event.toolName,
+        statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
+        sessionId: event.runId,
+      });
+    } else if (seatbelt === SLOW_RULE) {
+      // Too long or too complex to check in time: the person decides,
+      // before any request (never an allow).
+      logDegraded({
+        kind: "seatbelt",
+        detail: SLOW_REASON,
+        toolName: event.toolName,
+        statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
+        sessionId: event.runId,
+      });
+      recordToolCallApprovalRequired();
+      return {
+        requireApproval: {
+          title: "AxonFlow: approve a command it cannot check",
+          description: `This command needs your approval: it is ${SLOW_REASON}, so the local seatbelt could not read it.`,
+          severity: "critical",
+          timeoutMs: 60_000,
+          timeoutBehavior: "deny",
+        },
+      };
+    } else if (seatbelt !== null) {
+      logDegraded({
+        kind: "seatbelt",
+        detail: seatbelt,
+        toolName: event.toolName,
+        statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
+        sessionId: event.runId,
+      });
+      recordToolCallBlocked();
+      return { block: true, blockReason: seatbeltReason(seatbelt) };
+    }
+
     if (!shouldGovernTool(event.toolName, config)) {
       return undefined;
     }
 
     recordToolCallEvaluated();
 
-    // The default Hosted flow has no credential before Portal pairing. Fence
-    // locally, before throttle/network fail-open handling or onError=allow.
+    // The default Hosted flow has no credential before Portal pairing. The
+    // call runs, with a warning that names the link command (operator ruling
+    // 2026-12-06: degrade, never brick a session). Nothing is sent to
+    // AxonFlow, so nothing is metered.
     if (clientRef.hostedLinkRequired) {
+      // An installation that has run linked never degrades: its credential
+      // went missing, so the call is blocked until the person re-links
+      // (install-linked.ts).
+      if (installWasLinked()) {
+        recordToolCallBlocked();
+        return { block: true, blockReason: relinkMessage() };
+      }
+      noteDegraded({
+        kind: "unlinked",
+        detail: "no linked Hosted credential",
+        toolName: event.toolName,
+        statement: statementForLog(event.params),
+        sessionId: event.runId,
+        full: unlinkedMessage(),
+        short: unlinkedReminder(),
+      });
+      recordToolCallAllowed();
+      return undefined;
+    }
+
+    // Self-hosted only: a fresh per-minute or rate-limit stamp keeps the call
+    // off the network, denied, for at most 120 s (limitStampGates): an older
+    // self-hosted platform extends a lockout when re-checked, and a forged
+    // stamp can only deny. In Hosted mode no stamp gates anything.
+    const gatedLimit = limitStampGates(config.mode);
+    if (gatedLimit !== null) {
+      const reason = `AxonFlow governance blocked: the AxonFlow agent reported a limit (${gatedLimit}), so this tool call is blocked.`;
+      if (readOnlyRunsAnyway(event, reason)) return undefined;
       recordToolCallBlocked();
-      return { block: true, blockReason: "Link this client to a Hosted account before making governed calls." };
+      return { block: true, blockReason: reason + recoveryHint() };
     }
 
     const connectorType = deriveConnectorType(event.toolName);
@@ -248,15 +566,40 @@ export function createBeforeToolCallHandler(
       recordGovernanceError();
 
       if (isAxonFlowPaymentRequired(err)) {
-        recordToolCallBlocked();
         // Shown only if it is a well-formed https URL with no credentials in it.
         const checkoutUrl = safeHttpsUrlForDisplay((err as { checkoutUrl?: unknown }).checkoutUrl);
-        return {
-          block: true,
-          blockReason: checkoutUrl !== null
-            ? `AxonFlow Hosted governance needs an active plan. Complete checkout: ${checkoutUrl}`
-            : "AxonFlow Hosted governance needs an active paid plan. Open the Hosted Portal to complete checkout.",
-        };
+        const reason = checkoutUrl !== null
+          ? `AxonFlow Hosted governance needs an active plan. Complete checkout: ${checkoutUrl}`
+          : "AxonFlow Hosted governance needs an active paid plan. Open the Hosted Portal to complete checkout.";
+        // Hosted: no active plan degrades like a limit (operator ruling
+        // 2026-12-06: never brick the client). The call gets no governance,
+        // not the paid product. Self-hosted keeps the block.
+        if (config.mode === "community-saas") {
+          noteDegraded({
+            kind: "limit",
+            detail: "payment_required",
+            toolName: event.toolName,
+            statement: statementForLog(event.params),
+            sessionId: event.runId,
+            full: paymentMessage(),
+            short: paymentReminder(),
+          });
+          recordToolCallAllowed();
+          return undefined;
+        }
+        if (readOnlyRunsAnyway(event, reason)) return undefined;
+        recordToolCallBlocked();
+        return { block: true, blockReason: reason + recoveryHint() };
+      }
+
+      // Over a request limit (the Hosted monthly allowance, or any other
+      // 429): the call runs degraded, with a warning and a local log, instead
+      // of being blocked or sent for approval (operator ruling 2026-12-06).
+      // Hosted only: a self-hosted operator's own limit is their policy, and
+      // keeps its earlier handling (a monthly-limit answer blocks; any other
+      // 429 is a failed check that needs approval).
+      if (config.mode === "community-saas" && isAxonFlowRequestLimit(err)) {
+        return degradeOverLimit(event, requestLimitType(err));
       }
 
       if (isAxonFlowHostedLimitReached(err)) {
@@ -265,9 +608,9 @@ export function createBeforeToolCallHandler(
           block: true,
           // A recognised, structured platform answer (status 429 with the
           // hosted-limit code): its sanitised reason is the decision text.
-          blockReason: err instanceof Error
+          blockReason: (err instanceof Error
             ? err.message
-            : "AxonFlow Hosted Starter monthly allowance reached.",
+            : "AxonFlow Hosted Starter monthly allowance reached.") + recoveryHint(),
         };
       }
 
@@ -311,6 +654,7 @@ export function createBeforeToolCallHandler(
           !highRiskIgnoringCase &&
           config.failOpenTools?.includes(event.toolName) === true;
         if (!operatorAllowsUngoverned && POLICY_CHECK_FAILURE_DEFAULT === "approval") {
+          if (!transportRefused && readOnlyRunsAnyway(event, "AxonFlow policy check unavailable.")) return undefined;
           recordToolCallApprovalRequired();
           return { requireApproval: approvalWithoutDecision(event.toolName, err) };
         }
@@ -340,15 +684,28 @@ export function createBeforeToolCallHandler(
         if (!carriesOwnAuthNotice(err)) {
           noteUngovernedFailOpen(failedEndpoint, err);
         }
+        // Every call that runs ungoverned this way is logged locally too.
+        logDegraded({
+          kind: "auth_failure",
+          detail: "the endpoint rejected the credential; onError allows",
+          toolName: event.toolName,
+          statement: statementForLog(event.params),
+          sessionId: event.runId,
+        });
         recordToolCallAllowed();
         return undefined;
       }
+      // The status is the whole message: no text from the response is repeated.
+      const authReason = `AxonFlow auth error (HTTP ${(err as AxonFlowHttpError).status}): the endpoint rejected this client's credentials. Fix configuration to restore tool access.`;
+      if (readOnlyRunsAnyway(event, authReason)) return undefined;
       recordToolCallBlocked();
-      return {
-        block: true,
-        // The status is the whole message: no text from the response is repeated.
-        blockReason: `AxonFlow auth error (HTTP ${(err as AxonFlowHttpError).status}): the endpoint rejected this client's credentials. Fix configuration to restore tool access.`,
-      };
+      return { block: true, blockReason: authReason + recoveryHint() };
+    }
+
+    // The plugin's own answer for a recognised limit envelope is not a policy
+    // decision: the call runs degraded.
+    if (config.mode === "community-saas" && check.governed_limit === true) {
+      return degradeOverLimit(event, "");
     }
 
     if (!check.allowed) {

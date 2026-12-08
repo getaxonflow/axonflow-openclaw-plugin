@@ -7,6 +7,7 @@ import {
   type AxonFlowClient,
 } from "../src/axonflow-client.js";
 import { resetFailOpenNoticeForTests } from "../src/fail-open-notice.js";
+import { resetDegradedNoticesForTests } from "../src/degraded-mode.js";
 import type { AxonFlowPluginConfig } from "../src/config.js";
 
 function mockClient(overrides: {
@@ -32,11 +33,18 @@ const baseConfig: AxonFlowPluginConfig = {
 };
 
 describe("createMessageSendingHandler", () => {
-  it("cancels before network when Hosted linking is required, then resumes after linking", async () => {
+  it("sends unscanned (warned, logged) before network when Hosted linking is required, then scans after linking", async () => {
     const client = mockClient();
     const clientRef = { current: client, hostedLinkRequired: true };
-    const handler = createMessageSendingHandler(clientRef, { ...baseConfig, onError: "allow" });
-    expect(await handler({ to: "user", content: "Hello" })).toEqual({ cancel: true });
+    const handler = createMessageSendingHandler(clientRef, { ...baseConfig, onError: "block" });
+    resetDegradedNoticesForTests();
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await handler({ to: "user", content: "Hello" })).toBeUndefined();
+      expect(String(warn.mock.calls[0]?.[0])).toContain("not linked");
+    } finally {
+      warn.mockRestore();
+    }
     expect(client.mcpCheckOutput).not.toHaveBeenCalled();
     clientRef.hostedLinkRequired = false;
     expect(await handler({ to: "user", content: "Hello" })).toBeUndefined();
@@ -185,7 +193,7 @@ describe("createMessageSendingHandler", () => {
     expect(result).toEqual({ cancel: true });
   });
 
-  it("cancels message on hosted monthly limit even when onError=allow", async () => {
+  it("self-hosted: cancels message on a monthly-limit answer even when onError=allow", async () => {
     const client = mockClient();
     (client.mcpCheckOutput as jest.Mock).mockRejectedValueOnce(
       new AxonFlowHttpError(429, "Too Many Requests", { error: "hosted_monthly_limit_reached" }, "check-output"),
@@ -194,5 +202,39 @@ describe("createMessageSendingHandler", () => {
     const handler = createMessageSendingHandler({ current: client }, config);
     const result = await handler({ to: "user", content: "Refund approved" });
     expect(result).toEqual({ cancel: true });
+  });
+
+  it("Hosted: sends the message unscanned on the monthly limit, warned, even when onError=block", async () => {
+    const client = mockClient();
+    (client.mcpCheckOutput as jest.Mock).mockRejectedValueOnce(
+      new AxonFlowHttpError(429, "Too Many Requests", { error: "hosted_monthly_limit_reached" }, "check-output"),
+    );
+    const config = { ...baseConfig, mode: "community-saas" as const, onError: "block" as const };
+    const handler = createMessageSendingHandler({ current: client }, config);
+    resetDegradedNoticesForTests();
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await handler({ to: "user", content: "Refund approved" })).toBeUndefined();
+      expect(String(warn.mock.calls[0]?.[0])).toContain("monthly governed-event allowance is used up");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("Hosted: sends unscanned on payment required, warning with the Portal", async () => {
+    const client = mockClient();
+    (client.mcpCheckOutput as jest.Mock).mockRejectedValueOnce(
+      new AxonFlowHttpError(402, "Payment Required", { error: "payment_required" }, "check-output"),
+    );
+    const config = { ...baseConfig, mode: "community-saas" as const, onError: "block" as const };
+    const handler = createMessageSendingHandler({ current: client }, config);
+    resetDegradedNoticesForTests();
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await handler({ to: "user", content: "Refund approved" })).toBeUndefined();
+      expect(String(warn.mock.calls[0]?.[0])).toContain("https://portal.try.getaxonflow.com/hosted/start");
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

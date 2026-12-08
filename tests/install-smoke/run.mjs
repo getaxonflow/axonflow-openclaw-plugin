@@ -32,7 +32,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -289,10 +289,29 @@ try {
       if (!warnings.some((line) => line.includes('New and existing Hosted users'))) {
         fail(`legacy=${legacyFlag ?? 'unset'}: website/device-link guidance missing`);
       }
+      // Operator ruling 2026-12-06: a never-linked Hosted install degrades.
+      // The call runs and the message goes out, each with a warning and a
+      // local log line, and nothing is sent to AxonFlow to be checked.
       const tool = await hooks.get('before_tool_call')?.({ toolName: 'web_fetch', params: {} });
       const message = await hooks.get('message_sending')?.({ to: 'user', content: 'hello' });
-      if (tool?.block !== true || message?.cancel !== true) {
-        fail(`legacy=${legacyFlag ?? 'unset'}: unlinked Hosted governance did not fail closed`);
+      if (tool !== undefined || message !== undefined ||
+          calls.some((url) => url.includes('/api/v1/mcp/check-'))) {
+        fail(`legacy=${legacyFlag ?? 'unset'}: never-linked Hosted install did not degrade (run with a warning, nothing checked)`);
+      }
+      // An install that ran linked and lost its credential is blocked until
+      // the person re-links.
+      mkdirSync(process.env.AXONFLOW_CONFIG_DIR, { recursive: true, mode: 0o700 });
+      writeFileSync(join(process.env.AXONFLOW_CONFIG_DIR, 'install-linked'), '', { mode: 0o600 });
+      const relinkHooks = new Map();
+      mod.registerAxonFlowGovernance({
+        pluginConfig: { onError: 'allow' },
+        logger: { info() {}, error() {}, warn() {} },
+        on(name, handler) { relinkHooks.set(name, handler); },
+      });
+      const relinkTool = await relinkHooks.get('before_tool_call')?.({ toolName: 'web_fetch', params: {} });
+      const relinkMessage = await relinkHooks.get('message_sending')?.({ to: 'user', content: 'hello' });
+      if (relinkTool?.block !== true || relinkMessage?.cancel !== true) {
+        fail(`legacy=${legacyFlag ?? 'unset'}: a once-linked install without its credential was not blocked`);
       }
     }
     process.env.AXONFLOW_COMMUNITY_SAAS = '0';
@@ -310,9 +329,9 @@ try {
     });
     const optedOutTool = await optedOutHooks.get('before_tool_call')?.({ toolName: 'web_fetch', params: { secret: 'private' } });
     const optedOutMessage = await optedOutHooks.get('message_sending')?.({ to: 'user', content: 'private' });
-    if (optedOutTool?.block !== true || optedOutMessage?.cancel !== true ||
-        optedOutCalls.some((url) => url.includes('/api/v1/register'))) {
-      fail('opted-out default Hosted install did not keep both governance hooks closed');
+    if (optedOutTool !== undefined || optedOutMessage !== undefined ||
+        optedOutCalls.some((url) => url.includes('/api/v1/register') || url.includes('/api/v1/mcp/check-'))) {
+      fail('opted-out default Hosted install did not degrade (run with a warning, nothing registered or checked)');
     }
     delete process.env.AXONFLOW_COMMUNITY_SAAS;
     const bootstrap = await import(join(installed, 'dist', 'community-saas-bootstrap.js'));

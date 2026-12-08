@@ -5,6 +5,7 @@ import { AxonFlowClient } from "../src/axonflow-client.js";
 import { createBeforeToolCallHandler } from "../src/governance.js";
 import { createMessageSendingHandler } from "../src/message-guard.js";
 import type { AxonFlowPluginConfig } from "../src/config.js";
+import { resetDegradedNoticesForTests } from "../src/degraded-mode.js";
 
 const config: AxonFlowPluginConfig = {
   endpoint: "https://try.getaxonflow.com",
@@ -42,40 +43,77 @@ describe("Hosted refusal wire responses", () => {
       ["exact monthly body", '{"error":"hosted_monthly_limit_reached"}', undefined],
       ["truncated monthly body with Agent header", '{"error":', "monthly_governed_events"],
     ] as const) {
-      it(`${hook} denies ${name} even with onError=allow`, async () => {
+      it(`${hook} runs degraded on ${name}: allowed, warned once, never blocked`, async () => {
         const fetchMock = jest.fn().mockResolvedValue(response(429, body, tierLimit));
         globalThis.fetch = fetchMock as typeof fetch;
         const client = new AxonFlowClient(config);
-        if (hook === "tool") {
-          const check = createBeforeToolCallHandler({ current: client }, config);
-          expect(await check({ toolName: "web_fetch", params: { url: "https://example.com" } }))
-            .toMatchObject({ block: true });
-        } else {
-          const check = createMessageSendingHandler({ current: client }, config);
-          expect(await check({ to: "user", content: "hello" })).toEqual({ cancel: true });
+        resetDegradedNoticesForTests();
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+        try {
+          if (hook === "tool") {
+            const check = createBeforeToolCallHandler({ current: client }, config);
+            expect(await check({ toolName: "web_fetch", params: { url: "https://example.com" } }))
+              .toBeUndefined();
+          } else {
+            const check = createMessageSendingHandler({ current: client }, config);
+            expect(await check({ to: "user", content: "hello" })).toBeUndefined();
+          }
+          expect(warn).toHaveBeenCalledTimes(1);
+          const text = String(warn.mock.calls[0]?.[0]);
+          expect(text).toContain("AxonFlow governance is OFF");
+          expect(text).toContain("monthly");
+          expect(text).not.toMatch(/Free[- ]tier/i);
+        } finally {
+          warn.mockRestore();
         }
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(fs.existsSync(path.join(cacheDir, "throttle-until"))).toBe(false);
       });
     }
 
-    it(`${hook} denies a plain-text 402 even with onError=allow`, async () => {
+    it(`${hook} runs degraded on a plain-text 402, with a warning that names the Hosted Portal`, async () => {
       const fetchMock = jest.fn()
         .mockResolvedValueOnce(response(402, "Payment Required"))
         .mockResolvedValueOnce(response(200, '{"checkout_url":"https://checkout.stripe.com/test"}'));
       globalThis.fetch = fetchMock as typeof fetch;
       const client = new AxonFlowClient(config);
+      resetDegradedNoticesForTests();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        if (hook === "tool") {
+          const check = createBeforeToolCallHandler({ current: client }, config);
+          expect(await check({ toolName: "web_fetch", params: {} })).toBeUndefined();
+        } else {
+          const check = createMessageSendingHandler({ current: client }, config);
+          expect(await check({ to: "user", content: "hello" })).toBeUndefined();
+        }
+        const text = String(warn.mock.calls[0]?.[0]);
+        expect(text).toContain("no active plan");
+        expect(text).toContain("complete checkout in the Hosted Portal: https://portal.try.getaxonflow.com/hosted/start");
+        expect(text).not.toContain("checkout.stripe.com");
+      } finally {
+        warn.mockRestore();
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it(`${hook}: self-hosted still refuses a 402`, async () => {
+      const selfHosted = { ...config, mode: "self-hosted" as const };
+      const fetchMock = jest.fn()
+        .mockResolvedValueOnce(response(402, "Payment Required"))
+        .mockResolvedValueOnce(response(200, '{"checkout_url":"https://checkout.stripe.com/test"}'));
+      globalThis.fetch = fetchMock as typeof fetch;
+      const client = new AxonFlowClient(selfHosted);
       if (hook === "tool") {
-        const check = createBeforeToolCallHandler({ current: client }, config);
+        const check = createBeforeToolCallHandler({ current: client }, selfHosted);
         expect(await check({ toolName: "web_fetch", params: {} })).toMatchObject({
           block: true,
           blockReason: expect.stringContaining("Complete checkout: https://checkout.stripe.com/test"),
         });
       } else {
-        const check = createMessageSendingHandler({ current: client }, config);
+        const check = createMessageSendingHandler({ current: client }, selfHosted);
         expect(await check({ to: "user", content: "hello" })).toEqual({ cancel: true });
       }
-      expect(fetchMock).toHaveBeenCalledTimes(2);
     });
   }
 });
