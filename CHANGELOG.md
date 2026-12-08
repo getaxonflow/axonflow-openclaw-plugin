@@ -2,12 +2,45 @@
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-09
+
 ### Changed
 
+- **When AxonFlow cannot govern a call for a reason you can fix, the call runs with a warning instead of being blocked.** A Hosted install that has never been linked, or a Hosted tenant over a request limit (any 429, or a limit envelope) or without an active plan (402), no longer blocks every tool call and outbound message. Each such call runs, a warning names the fix (the link command, or when the limit resets) on the first call and as a short reminder every 20 calls, and nothing is sent to AxonFlow. Each call is recorded in `degraded-audit.jsonl` in AxonFlow's config directory. **An install that has run linked never degrades this way:** if its credential later goes missing, unreadable or expired, every tool call is blocked and every message cancelled until you re-link. To stop using Hosted on purpose, run the link command yourself with `--unlink`.
+- **A local seatbelt blocks catastrophic shell commands in every mode, with no network:**
+  - a recursive `rm` of `/`, a top-level system directory or the home directory, and `rm --no-preserve-root`;
+  - a recursive `chmod`/`chown` of those;
+  - `mkfs`, `newfs`, `wipefs`, `diskutil` erase commands, and `dd` or a redirect onto a disk device (including `/dev/mapper/*` and `/dev/dm-*`);
+  - `find / -delete`, `rsync --delete` into a protected directory, and fork bombs under any name.
+
+  It reads the command the way the shell will: quotes, backslashes, line continuations, brace lists, `$IFS`, `$'...'` escapes, `${HOME}` in any form, wrappers (`sudo`, `env`, `xargs`, `nohup`, `arch`, `setsid`, `stdbuf`, ...), nested shells (`bash -c`, `eval`, `$(...)`, here-documents piped to a shell), and relative targets in the directory the command runs in (the exec tool's `workdir`, then each `cd`). It also reads the text the `process` tool sends to a running shell (only the fields each action sends), joined to the session's unfinished line. A line that holds anything but typed printable characters needs approval when it is submitted. That includes Backspace, Ctrl-U, Ctrl-W, Ctrl-C, the arrow keys or any other control key, a Tab, pasted text, and a zero-width or combining character. A typed line that the shell's history expansion could rewrite needs approval too: a line that starts with `^`, a `!` history reference outside single quotes, `fc` anywhere as a word, zsh's `r` as a command, or a command name built from `$`. If you, not the agent, need to run a blocked command, create `~/.config/axonflow/seatbelt-off` yourself in a terminal, run it, then delete the file; every call made while it exists is logged.
+- **Turning governance off needs your approval.** In every mode, also while degraded and for an excluded tool, these require native OpenClaw approval (denied after 60 seconds without an answer):
+  - a command that disables, uninstalls or removes the AxonFlow plugin, or changes its installed files;
+  - re-linking it with `--replace`, `--unlink`, `--endpoint` or `--portal`;
+  - anything that touches AxonFlow's own config or cache directory, or moves or removes the folders above them.
+- **A command the checks cannot read in time is asked, never allowed:**
+  - a command over 64 KB (data here-document bodies not counted), or a word over 16 KB;
+  - more than 128 brace lists;
+  - shells nested more than three deep;
+  - a check that runs past its 6-second budget.
+
+  A shell call whose input cannot be read as one command (a `command` that is not a string, `command` and `cmd` that differ, a NUL character, parameters that are not an object) is blocked.
+- **The plugin's own pricing link is the Hosted plans page.** A limit result's `pricing_url`, the throttled tool reply and the fallback upgrade line now link https://getaxonflow.com/saas-pricing/. A link a server sends is passed on only when it is an `https://` getaxonflow.com address, as before.
 - **The limit notice names the Hosted plan.** When a limit envelope or a monthly-limit answer carries `plan_display_name`, the plugin names the plan. On Hosted, where a request limit runs the call degraded, the logged notice and the degraded-mode warning say, for example, `Your Hosted Team plan reached its limit (monthly governed-event allowance, limit 1500000). AxonFlow is not governing calls until <period_resets_at> or an upgrade: <upgrade_url>`, and that the call runs with a warning and is logged locally. On a self-hosted endpoint, where a limit blocks, the notice and the block reason say `... Governed tool calls pause until <time> or an upgrade: <upgrade_url>`. A feature or count limit names the plan and the upgrade link only. The billing-period reset is named for the daily and monthly governed-event limits; a per-minute limit names its own `resets_at`. A server that sends no plan name gets the earlier wording. What happens at a limit is unchanged.
 - **Server values in limit notices are validated before they are shown.** The plan name keeps letters, digits and single spaces (at most 40 characters). A reset time is shown only when it is at most 40 characters, matches `YYYY-MM-DDThh:mm:ss[.fraction](Z|+hh:mm)` exactly and is a real date and time (month length and February 29 in leap years, offset hours 00-23 and minutes 00-59); this also applies to `resets_at` in the earlier wording. A limit is shown only when it is a safe whole number. `upgrade_url` is shown only when it is an `https://` getaxonflow.com address whose host labels do not start with `-`; otherwise the notice links https://getaxonflow.com/saas-pricing/.
 - **Agent tool limit results carry only validated values.** The `details` of a limit result hold the sanitised limit type, tier, numbers, reset times, plan name and links, never a raw server value.
 - **README lists the four Hosted plans** (Free, Hosted Starter, Hosted Team, Hosted Scale) with their prices and limits.
+- **`requestTimeoutMs` is capped at 30000** (the default stays 8000). OpenClaw sets no time limit on a tool-call hook, so a hung endpoint could otherwise hold a call open. A policy check that times out still requires approval.
+- **A repository's `.env` cannot redirect governance.** If the gateway's environment was set by a `.env` file in the directory it was started from (an AxonFlow endpoint, credential or switch), every tool call is blocked and every message cancelled until the variable is set in your own environment instead.
+- **The checks fail closed.** An exception in either hook, or at plugin load, blocks the tool call and cancels the message, naming the error.
+
+### Validation
+
+- **Parity:** the seatbelt's verdict and reason match the Claude Code plugin (axonflow-claude-plugin#136 at 237510a) on 985 commands; every row is a test (`tests/fixtures/seatbelt-136-237510a.json`).
+- **False alarms:** none on three sets of everyday developer commands (110, 91 and 103), through the real hook, with no working directory and with three typical ones.
+- **Time:** the hardest shapes at the size limits are answered within 1 second.
+- **Runtime:** `runtime-e2e/local-checks-r7/test.sh` runs the packed plugin in a real OpenClaw host. A blocked command never runs, and a plain one does (control).
+- **Mutation testing:** 160 planted defects in the new checks (74 + 30 for #223, 28 for #226, 28 for #229); 156 are caught and the other 4 change no decision.
 
 ## [2.12.0] - 2026-12-01
 
