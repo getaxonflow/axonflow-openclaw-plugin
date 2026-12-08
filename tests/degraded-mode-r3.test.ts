@@ -175,12 +175,14 @@ describe("R3 round 2: a command split across process writes is read whole", () =
   it("controls: another session, a finished line, and a killed session start clean", async () => {
     const h = handler();
     expect(await h(w("rm -rf ", "a"))).toBeUndefined();
-    expect(await h(w("~\n", "b"))).toBeUndefined();
+    // #229: a lone `~` as a command word is outside the whitelist, so it is
+    // asked; what matters here is that session b's line is not joined to a's.
+    expect((await h(w("~\n", "b")))?.block).toBeUndefined();
     expect(await h(w("echo x\n", "c"))).toBeUndefined();
     expect(await h(w("rm -rf ./build\n", "c"))).toBeUndefined();
     expect(await h(w("rm -rf ", "d"))).toBeUndefined();
     expect(await h({ toolName: "process", params: { action: "kill", sessionId: "d" } })).toBeUndefined();
-    expect(await h(w("~\n", "d"))).toBeUndefined();
+    expect((await h(w("~\n", "d")))?.block).toBeUndefined();
   });
 
   it("submit after an allowed partial line reads the line whole", async () => {

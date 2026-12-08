@@ -1136,6 +1136,14 @@ export function catastrophicReason(
     // character) cannot be read as the shell will run it, so the call that
     // ends it is asked.
     const tr = trackProcessLine(processLineUnknown(params), processSegments(params));
+    // A typed line bash's history expansion can rewrite (#229: `^x^`, `!!`,
+    // `!$`, `fc -s`) runs a command this never read, so the call that ends
+    // it is asked.
+    if (!ask && !tr.askOnEnd) {
+      const lines = (processPending(params) + processSessionTexts(params).join("")).split(/[\r\n]/);
+      lines.pop();
+      if (lines.some(historyRewrites)) ask = true;
+    }
     return ask || tr.askOnEnd ? SLOW_RULE : null;
   }
   // Trailing newlines carry no command (the bash reads the command with $( ),
@@ -1170,6 +1178,112 @@ function processPending(params: Record<string, unknown> | undefined): string {
 /** Whether the session's unfinished line can no longer be read as typed, read only. */
 function processLineUnknown(params: Record<string, unknown> | undefined): boolean {
   return PROCESS_LINES.get(processSessionKey(params))?.unknown ?? false;
+}
+
+/**
+ * The characters a command word may hold and still be read as written
+ * (#229 R3): any other character (`{ } , * ? [ ] $ ~` and the like) can
+ * expand into another command, `fc` included, so the line is asked.
+ */
+const HISTORY_SAFE_COMMAND_WORD = /^[A-Za-z0-9._/+:@%-]+$/;
+
+/** Command words outside the whitelist that are themselves a known command: `test` and bash's conditional. */
+const HISTORY_SAFE_COMMAND_NAMES = new Set(["[", "[["]);
+
+/** Words that run the next word as the command (bash and zsh precommands, keywords). */
+const HISTORY_CMD_PREFIXES = new Set([
+  "builtin", "command", "time", "exec", "nohup", "noglob", "nocorrect", "-", "!",
+  "if", "then", "else", "elif", "do", "while", "until", "{",
+]);
+
+/**
+ * Whether a typed line's command words can re-run history (#229), read
+ * after quotes and backslashes are removed:
+ * - `fc` as a whole word anywhere (also `x=fc`, so an alias for it);
+ * - zsh's `r` as the first word of a command;
+ * - a command word with any character outside HISTORY_SAFE_COMMAND_WORD
+ *   (brace expansion, a glob, `$`, `~`), which can expand into either;
+ * - text that runs later (after `eval`, `alias`, `trap` or `bind`, in a
+ *   PROMPT_COMMAND or PS0-PS4 value, or in a zsh hook or TRAP function)
+ *   with any word outside the whitelist, or the bare word `r`.
+ * A command starts at the line's start or after `;`, `&`, `|`, `(`, `{`,
+ * `}`, `)` or a backquote, past precommands, keywords, options and
+ * assignments.
+ */
+function historyCommandWords(plain: string): boolean {
+  if (/(?:^|[\s;&|(){}<>`=])fc(?=$|[\s;&|(){}<>`])/.test(plain)) return true;
+  let start = true;
+  // Once text that runs LATER has begun (eval, alias, trap, a prompt hook),
+  // every later word is checked like a command word (#229 R3 round 4).
+  let deferred = false;
+  for (const tok of plain.match(/[;&|(){}`]|[^\s;&|(){}`]+/g) ?? []) {
+    if (tok.length === 1 && ";&|(){}`".includes(tok) && tok !== "{") { start = true; continue; }
+    if (deferred) {
+      if (!historyDeferredWordSafe(tok)) return true;
+      continue;
+    }
+    const hook = HISTORY_DEFERRED_ASSIGNMENT.exec(tok);
+    if (hook !== null) {
+      deferred = true;
+      if (!historyDeferredWordSafe(tok.slice(hook[0].length))) return true;
+      continue;
+    }
+    if (HISTORY_DEFERRED_HOOK.test(tok)) { deferred = true; continue; }
+    if (!start) continue;
+    if (HISTORY_CMD_PREFIXES.has(tok) || tok.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+    if (tok === "r" || (!HISTORY_SAFE_COMMAND_NAMES.has(tok) && !HISTORY_SAFE_COMMAND_WORD.test(tok))) return true;
+    if (HISTORY_DEFERRED_COMMANDS.has(tok)) deferred = true;
+    start = false;
+  }
+  return false;
+}
+
+/** Commands whose later words run as a command later: eval now, alias and trap when used. */
+const HISTORY_DEFERRED_COMMANDS = new Set(["eval", "alias", "trap", "bind"]);
+
+/** Assignments whose value bash runs or expands at each prompt. */
+const HISTORY_DEFERRED_ASSIGNMENT = /^(?:PROMPT_COMMAND|PS0|PS1|PS2|PS4)(?:\[[^\]]*\])?\+?=/;
+
+/** zsh hooks that run at each prompt or command, and zsh's TRAP functions. */
+const HISTORY_DEFERRED_HOOK = /^(?:precmd|preexec|chpwd|periodic|zshaddhistory)(?:_functions)?(?:\+?=|$)|^TRAP[A-Z0-9]+$/;
+
+/**
+ * Whether a word of text that runs later reads as written: split on `=`
+ * (an alias or assignment), each part is empty or a whitelisted command
+ * word, and none is zsh's `r`.
+ */
+function historyDeferredWordSafe(word: string): boolean {
+  return word.split("=").every((part) => part === "" ||
+    (part !== "r" && (HISTORY_SAFE_COMMAND_NAMES.has(part) || HISTORY_SAFE_COMMAND_WORD.test(part))));
+}
+
+/**
+ * Whether bash's history expansion can rewrite a typed interactive line
+ * (#229): a line whose command words can re-run history
+ * (historyCommandWords; a line that starts with `^`, quick substitution, has
+ * `^` in its command word and is asked there), or that holds a `!`
+ * designator outside single quotes and not escaped with a backslash. A `!`
+ * followed by a blank, `=`, `(` or a double quote, or at the end of the
+ * line, is not expanded by bash and is not counted.
+ */
+export function historyRewrites(line: string): boolean {
+  if (historyCommandWords(line.replace(/['"\\]/g, ""))) return true;
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const c = line.charAt(i);
+    if (quote === "'") {
+      if (c === "'") quote = "";
+      continue;
+    }
+    if (c === "\\") { i++; continue; }
+    if (c === '"') { quote = quote === '"' ? "" : '"'; continue; }
+    if (c === "'" && quote === "") { quote = "'"; continue; }
+    if (c === "!") {
+      const n = line.charAt(i + 1);
+      if (n !== "" && n !== " " && n !== "\t" && n !== "=" && n !== "(" && n !== '"') return true;
+    }
+  }
+  return false;
 }
 
 /** A run of bytes a process call sends; `paste` for a bracketed paste. */
