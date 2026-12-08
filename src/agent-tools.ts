@@ -14,7 +14,7 @@
 
 import type { ClientRef } from "./client-ref.js";
 import { AxonFlowHttpError, describeErrorBody, redactErrorBody } from "./axonflow-client.js";
-import { planLimitInfo, safePlanName, safeTimestamp } from "./upgrade-prompt.js";
+import { isRequestVolumeLimit, planLimitInfo, safePlanName, safeTimestamp } from "./upgrade-prompt.js";
 
 interface ToolContent {
   type: "text";
@@ -271,7 +271,7 @@ export function buildListRecentDecisionsTool(clientRef: ClientRef): AgentToolDef
           // public pricing URL (see limitFacts).
           const facts = limitFacts(result.envelope);
           return {
-            content: [{ type: "text", text: limitText(facts) }],
+            content: [{ type: "text", text: limitText(facts, clientIsHosted(clientRef)) }],
             details: { upgrade_required: true, ...facts },
           };
         }
@@ -551,9 +551,31 @@ export function limitFacts(env: import("./upgrade-prompt.js").V1RateLimitEnvelop
   return facts;
 }
 
-function limitText(facts: Record<string, unknown>): string {
+/** Whether the client behind a tool talks to Hosted; a test double without the method is self-hosted. */
+function clientIsHosted(clientRef: ClientRef): boolean {
+  const c = clientRef.current as { isHosted?: () => boolean };
+  return typeof c.isHosted === "function" && c.isHosted() === true;
+}
+
+/**
+ * The tool result's text for a limit. With a plan name: the plan-named
+ * notice. Without one, on Hosted: never "Free-tier"; a request limit says
+ * AxonFlow is not governing calls until it resets (they run with a warning
+ * and are logged locally), a feature or count limit only that a Hosted plan
+ * limit was reached. Self-hosted keeps the earlier wording.
+ */
+function limitText(facts: Record<string, unknown>, hosted = false): string {
   if (typeof facts["notice"] === "string") return facts["notice"];
-  const parts = [`AxonFlow Free-tier limit reached (${String(facts["limit_type"])}`];
+  const limitType = String(facts["limit_type"]);
+  if (hosted) {
+    const limit = typeof facts["limit"] === "number" ? `, limit ${facts["limit"]}` : "";
+    const resets = typeof facts["resets_at"] === "string" ? ` It resets at ${facts["resets_at"]}.` : "";
+    const head = isRequestVolumeLimit(limitType)
+      ? `AxonFlow: a Hosted limit was reached (${limitType}${limit}). AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally.`
+      : `AxonFlow: a Hosted plan limit was reached (${limitType}${limit}).`;
+    return `${head}${resets} Plans: ${PRICING_URL}`;
+  }
+  const parts = [`AxonFlow Free-tier limit reached (${limitType}`];
   if (typeof facts["limit"] === "number") parts[0] += `, limit ${facts["limit"]}`;
   parts[0] += ").";
   if (typeof facts["resets_at"] === "string") parts.push(`It resets at ${facts["resets_at"]}.`);
@@ -568,6 +590,7 @@ function describeMCPCallResult<T>(
     | { kind: "throttled" }
     | { kind: "error"; message: string; status?: number },
   successKey: T,
+  hosted = false,
 ): ToolResult {
   void successKey; // present in the type for future use; intentionally unused at runtime
   if (res.kind === "ok") {
@@ -575,7 +598,7 @@ function describeMCPCallResult<T>(
   }
   if (res.kind === "envelope") {
     const facts = limitFacts(res.envelope);
-    return fail(limitText(facts), facts);
+    return fail(limitText(facts, hosted), facts);
   }
   if (res.kind === "throttled") {
     return fail(
@@ -620,7 +643,7 @@ export function buildRequestApprovalTool(clientRef: ClientRef): AgentToolDef {
     execute: async (_id, args) => {
       try {
         const res = await clientRef.current.callMCPTool("axonflow_request_approval", args);
-        return describeMCPCallResult(res, "approval");
+        return describeMCPCallResult(res, "approval", clientIsHosted(clientRef));
       } catch (e) {
         const { message, details } = describeError(e);
         return fail(message, details);
@@ -661,7 +684,7 @@ export function buildCreateTenantPolicyTool(clientRef: ClientRef): AgentToolDef 
     execute: async (_id, args) => {
       try {
         const res = await clientRef.current.callMCPTool("axonflow_create_tenant_policy", args);
-        return describeMCPCallResult(res, "policy");
+        return describeMCPCallResult(res, "policy", clientIsHosted(clientRef));
       } catch (e) {
         const { message, details } = describeError(e);
         return fail(message, details);
@@ -695,7 +718,7 @@ export function buildGetCostEstimateTool(clientRef: ClientRef): AgentToolDef {
     execute: async (_id, args) => {
       try {
         const res = await clientRef.current.callMCPTool("axonflow_get_cost_estimate", args);
-        return describeMCPCallResult(res, "estimate");
+        return describeMCPCallResult(res, "estimate", clientIsHosted(clientRef));
       } catch (e) {
         const { message, details } = describeError(e);
         return fail(message, details);
@@ -763,7 +786,7 @@ async function listHostedStarterFeatures(
     if (res.kind === "ok") {
       return ok(neutralFeatures(res.result));
     }
-    return describeMCPCallResult(res, "features");
+    return describeMCPCallResult(res, "features", clientIsHosted(clientRef));
   } catch (e) {
     const { message, details } = describeError(e);
     return fail(message, details);

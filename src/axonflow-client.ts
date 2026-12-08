@@ -581,6 +581,11 @@ export class AxonFlowClient {
   // the failure exactly once per process lifetime, even if multiple
   // methods cross the 401 boundary concurrently.
   private authWarningEmitted: boolean = false;
+  /** Whether this client talks to Hosted (community-saas): only words limit notices. */
+  isHosted(): boolean {
+    return this.hosted;
+  }
+
   constructor(config: AxonFlowPluginConfig) {
     // Strip trailing slashes without regex (avoids ReDoS on polynomial patterns)
     let ep = config.endpoint;
