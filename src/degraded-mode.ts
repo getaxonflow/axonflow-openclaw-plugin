@@ -1180,6 +1180,16 @@ function processLineUnknown(params: Record<string, unknown> | undefined): boolea
   return PROCESS_LINES.get(processSessionKey(params))?.unknown ?? false;
 }
 
+/**
+ * The characters a command word may hold and still be read as written
+ * (#229 R3): any other character (`{ } , * ? [ ] $ ~` and the like) can
+ * expand into another command, `fc` included, so the line is asked.
+ */
+const HISTORY_SAFE_COMMAND_WORD = /^[A-Za-z0-9._/+:@%-]+$/;
+
+/** Command words outside the whitelist that are themselves a known command: `test` and bash's conditional. */
+const HISTORY_SAFE_COMMAND_NAMES = new Set(["[", "[["]);
+
 /** Words that run the next word as the command (bash and zsh precommands, keywords). */
 const HISTORY_CMD_PREFIXES = new Set([
   "builtin", "command", "time", "exec", "nohup", "noglob", "nocorrect", "-", "!",
@@ -1191,8 +1201,8 @@ const HISTORY_CMD_PREFIXES = new Set([
  * after quotes and backslashes are removed:
  * - `fc` as a whole word anywhere (also `x=fc`, so an alias for it);
  * - zsh's `r` as the first word of a command;
- * - a command word built from an expansion (`$`, a backquote), which can
- *   spell either.
+ * - a command word with any character outside HISTORY_SAFE_COMMAND_WORD
+ *   (brace expansion, a glob, `$`, `~`), which can expand into either.
  * A command starts at the line's start or after `;`, `&`, `|`, `(`, `{`,
  * `}`, `)` or a backquote, past precommands, keywords, options and
  * assignments.
@@ -1204,7 +1214,7 @@ function historyCommandWords(plain: string): boolean {
     if (tok.length === 1 && ";&|(){}`".includes(tok) && tok !== "{") { start = true; continue; }
     if (!start) continue;
     if (HISTORY_CMD_PREFIXES.has(tok) || tok.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
-    if (tok === "r" || tok.includes("$")) return true;
+    if (tok === "r" || (!HISTORY_SAFE_COMMAND_NAMES.has(tok) && !HISTORY_SAFE_COMMAND_WORD.test(tok))) return true;
     start = false;
   }
   return false;
@@ -1212,14 +1222,14 @@ function historyCommandWords(plain: string): boolean {
 
 /**
  * Whether bash's history expansion can rewrite a typed interactive line
- * (#229): a line that starts with `^` (quick substitution), whose command
- * words can re-run history (historyCommandWords), or that holds a `!`
+ * (#229): a line whose command words can re-run history
+ * (historyCommandWords; a line that starts with `^`, quick substitution, has
+ * `^` in its command word and is asked there), or that holds a `!`
  * designator outside single quotes and not escaped with a backslash. A `!`
  * followed by a blank, `=`, `(` or a double quote, or at the end of the
  * line, is not expanded by bash and is not counted.
  */
 export function historyRewrites(line: string): boolean {
-  if (/^[ \t]*\^/.test(line)) return true;
   if (historyCommandWords(line.replace(/['"\\]/g, ""))) return true;
   let quote = "";
   for (let i = 0; i < line.length; i++) {

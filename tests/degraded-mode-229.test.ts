@@ -110,18 +110,23 @@ describe("#229: a typed line history expansion can rewrite is asked when it ends
   it.each<string>([
     // fc behind prefixes, quotes and escapes (master's R3 round 2)
     "builtin fc -s", "command fc -s", "time fc", "! fc", "if true; then fc -s; fi", "x=1 fc",
-    "\\fc", "'fc'", "\"fc\"", "f\\c", "f''c", "alias x=fc", "echo fc", "eval \"fc -s\"",
+    "\\fc", "'fc'", "\"fc\"", "f\\c", "f''c", "alias x=fc", "alias x=f\\c", "alias x='f'c", "echo fc", "eval \"fc -s\"",
     // zsh's r as the first word of a command
     "r", "r rm", "builtin r", "command -p r", "time -p r", "x=1 r", "ls; r", "ls && r x",
     "if true; then r; fi", "'r'", "\\r", "{ r; }", "(r)", "nocorrect r", "- r",
     // a command word built from an expansion
     "${x}c -s", "$'\\x66c' -s", "$EDITOR f", "ls; `printf fc`",
+    // brace expansion and globs in the command word (master's R3 round 3)
+    "{fc,-s,X=Y}", "{fc,-s} X=Y", "[f]c", "f?", "f*", "f[c]", "~/bin/x", "ls; {a,b}", "command f*", "x=1 f?",
   ])("asks %j", async (line) => {
     expect(await last([w(line + "\n")])).toBe("ask");
   });
 
   it.each<string>([
     "echo r", "ls -r", "rm -r build", "grep r f", "ruby x.rb", "echo $HOME", "x=$(pwd)", "fcgi-start", "echo fcx", "cd /tmp/rfc",
+    // the whitelist: arguments may hold anything; command words of plain characters pass
+    "ls *.txt", "cat {a,b}.md", "echo f?", "ls [ab]*", "./run.sh --x", "/usr/bin/env node x.js", "python3.12 -m pip list",
+    "c++ a.cc", "node_modules/.bin/jest", "npm run build:prod", "git@x", "user%1", "ls ~/proj", "[ -d x ] && ls", "[[ -n x ]] && ls",
   ])("allows %j", async (line) => {
     expect(await last([w(line + "\n")])).toBe("allow");
   });
@@ -152,7 +157,7 @@ describe("#229: a typed line history expansion can rewrite is asked when it ends
 
   it("the check on its own", () => {
     for (const l of ["^a^b", "!!", "x !y", "!1", "echo \"!!\"", "a; fc", "{ fc -s; }", "`fc -s`", "echo \"'\" !!"]) expect(historyRewrites(l)).toBe(true);
-    for (const l of ["", "a^b", "echo '!!'", "a \\!b", "a !", "a! b", "a!=b", "!(x)", "echo \"a!\"", "afc -s", "fcx", "'!!' \"x\"", "echo r", "ls -r"]) expect(historyRewrites(l)).toBe(false);
+    for (const l of ["", "echo a^b", "echo '!!'", "a \\!b", "a !", "echo a! b", "test a!=b", "!(x)", "echo \"a!\"", "echo afc -s", "echo fcx", "echo '!!' \"x\"", "echo r", "ls -r", "[ -f x ]", "[[ -n x ]]"]) expect(historyRewrites(l)).toBe(false);
   });
 
   it("is linear on a long line", () => {
