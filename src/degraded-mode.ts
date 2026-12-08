@@ -282,7 +282,34 @@ const HEREDOC_SHELL_WORDS = "sh|ash|bash|zsh|dash|ksh|mksh|rbash|csh|tcsh|fish|b
 const HOMEBREW_OWNERSHIP = new Set(["chown:/usr/local", "chgrp:/usr/local", "chown:/opt/homebrew", "chgrp:/opt/homebrew"]);
 const FORMATTERS = /^(mkfs|mkfs\.[\s\S]*|newfs|newfs_[\s\S]*|mke2fs|mkswap|wipefs|fdisk|sfdisk|gdisk|parted)$/;
 const DISKUTIL_ERASE = new Set(["erasedisk", "erasevolume", "zerodisk", "randomdisk", "secureerase", "partitiondisk", "reformat", "apfs"]);
-const DISK_DEVICE_OF = /^of=\/dev\/(disk|rdisk|sd|hd|nvme|xvd|vd|mmcblk)/;
+const DISK_DEVICE_OF = /^of=\/dev\/(disk|rdisk|sd|hd|nvme|xvd|vd|mmcblk|mapper\/|dm-)/;
+/** ${HOME} with any parameter operator: :- := :? :+ - = ? + % %% # ## / // ^ ^^ , ,, (B5). */
+const HOME_PARAM = /\$\{HOME(:?[-?+=][^}\n]*|[%#/^,][^}\n]*)?\}/g;
+
+/** The command without one trailing backslash that escapes nothing (an odd run at the very end). */
+function dropTrailingBackslash(c: string): string {
+  const m = /\\+$/.exec(c);
+  return m !== null && m[0].length % 2 === 1 ? c.slice(0, -1) : c;
+}
+
+/**
+ * A fork bomb under any name (B6): a function (`f(){ ...; }` or
+ * `function f { ...; }`) whose body runs itself at least twice with a pipe or
+ * `&` between, called after it is defined. `f() { echo hi; }; f` is not.
+ */
+function forkBomb(cmd: string): boolean {
+  const def = /(?:\bfunction[ \t]+([A-Za-z_][\w.:-]*)[ \t]*(?:\([ \t]*\))?|(?:^|[\s;&|(])([A-Za-z_.:][\w.:-]*)[ \t]*\([ \t]*\))[ \t\n]*\{([^{}]*)\}/g;
+  for (const m of cmd.matchAll(def)) {
+    const name = m[1] ?? m[2] ?? "";
+    const body = m[3] ?? "";
+    if (name === "" || !/[|&]/.test(body)) continue;
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const word = new RegExp(`(^|[\\s;&|(!])${esc}(?=$|[\\s;&|)])`, "g");
+    if ((body.match(word) ?? []).length < 2) continue;
+    if (word.test(cmd.slice((m.index ?? 0) + m[0].length))) return true;
+  }
+  return false;
+}
 const FIND_FILTERS = new Set(["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"]);
 /** A redirection is not an argument: `rm -rf ~>/dev/null` removes ~. */
 const REDIRECTION = /[0-9]*(&>>|&>|>>|>\||>&|<&|<>|>|<)[ \t\r\f\v]*[^ \t\n\r\f\v]*/g;
@@ -293,6 +320,51 @@ interface ScanState {
   cdProtected: string;
   /** A protected path the previous command printed, for `... | xargs rm -rf`. */
   pipeProtected: string;
+  /**
+   * The directory the command runs in, when it is known: the exec tool's
+   * `workdir` (absolute or from ~), then each `cd` (a bare cd goes home).
+   * "" when it is not known (a relative workdir, `cd -`, a cd to a variable).
+   */
+  cwd: string;
+  /** True once a `cd` in the command moved `cwd` (find reads only the tool's workdir, as #136 237510a does not follow cd for find). */
+  cwdFromCd: boolean;
+}
+
+/**
+ * The directory `arg` names, taken from `cwd`: an absolute path or one from
+ * ~ or $HOME as written, $PWD as `cwd`, anything else joined to `cwd`. An
+ * absolute result has "." and ".." resolved by text (above / is /); a result
+ * from ~ is left for protectedTarget, which resolves it. "" when it cannot be
+ * known (no cwd for a relative word, a variable other than $PWD and $HOME,
+ * `cd -`).
+ */
+function resolveFrom(arg: string, cwd: string): string {
+  let p: string;
+  if (/^(\/|~|\$HOME|\$\{HOME\})/.test(arg)) p = arg;
+  else if (/^(\$PWD|\$\{PWD\})(\/|$)/.test(arg)) {
+    if (cwd === "") return "";
+    p = cwd + arg.replace(/^(\$PWD|\$\{PWD\})/, "");
+  } else if (arg.startsWith("$") || arg === "-" || arg.startsWith("__AXF_SUB__")) return "";
+  else {
+    if (cwd === "") return "";
+    p = `${cwd}/${arg}`;
+  }
+  if (!p.startsWith("/")) return p;
+  const kept: string[] = [];
+  for (const part of p.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") { kept.pop(); continue; }
+    kept.push(part);
+  }
+  return `/${kept.join("/")}${p.endsWith("/") && kept.length > 0 ? "/" : ""}`;
+}
+
+/** A target word read in the known working directory: protected there? (B1: rm -rf .. from ~/x, rm -rf * in /.) */
+function protectedInCwd(w: string, home: string, st: ScanState): boolean {
+  if (st.cwd === "" || w === "") return false;
+  if (/^(\/|~|\$HOME|\$\{HOME\})/.test(w)) return false;
+  const r = resolveFrom(w, st.cwd);
+  return r !== "" && protectedTarget(r, home);
 }
 
 /** The words bash `read -r -a` gives (IFS space, tab, newline). */
@@ -341,7 +413,8 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
   if (words[i]!.startsWith("__AXF_SUB__") || words[i]!.startsWith("$")) base = "rm";
 
   if (SHELLS.has(base)) {
-    if (depth >= 3) return null;
+    // Nested deeper than the checks read: asked, never allowed (B3).
+    if (depth >= 3) return SLOW_RULE;
     let rest = "";
     if (base === "eval") {
       rest = words.slice(i + 1).join(" ");
@@ -373,9 +446,12 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
         if (/[rR]/.test(w.slice(1))) recursive = true;
       } else if (protectedTarget(w, home)) {
         if (!HOMEBREW_OWNERSHIP.has(`${base}:${w.endsWith("/") ? w.slice(0, -1) : w}`)) target = w;
-      } else if (st.cdProtected !== "") {
+      } else if (st.cdProtected !== "" && (w === "*" || w === "." || w === "./" || w === "./*" || w === ".*")) {
         // After `cd <protected dir>`, *, . and ./* name that directory.
-        if (w === "*" || w === "." || w === "./" || w === "./*" || w === ".*") target = `${w} (in ${st.cdProtected})`;
+        target = `${w} (in ${st.cdProtected})`;
+      } else if (protectedInCwd(w, home, st)) {
+        // A relative word (.., *, $PWD) in a known working directory.
+        target = `${w} (in ${st.cwd})`;
       }
     }
     if (recursive && target !== "") return `a recursive ${base} of ${target}`;
@@ -395,7 +471,7 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
       if (w.startsWith("--delete") || w === "--del") del = true;
       else if (!w.startsWith("-")) last = w;
     }
-    return del && last !== "" && protectedTarget(last, home) ? `an rsync --delete into ${last}` : null;
+    return del && last !== "" && (protectedTarget(last, home) || protectedInCwd(last, home, st)) ? `an rsync --delete into ${last}` : null;
   }
 
   if (FORMATTERS.test(base)) return `a disk or filesystem format (${base})`;
@@ -434,7 +510,7 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
         if (next === "rm" || next.endsWith("/rm") || next === "shred" || next.endsWith("/shred")) destructive = true;
       } else if (w.startsWith("-")) {
         // another option
-      } else if (rootHit === "" && protectedTarget(w, home)) {
+      } else if (rootHit === "" && (protectedTarget(w, home) || (!st.cwdFromCd && protectedInCwd(w, home, st)))) {
         rootHit = w;
       }
     }
@@ -892,12 +968,18 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
   const rawCmd = ifsCmd.split("${IFS}").join(" ").split("$IFS").join(" ");
   const squeezed = rawCmd.replace(/[ \t]/g, "");
   if (squeezed.includes(":(){:|:&};:") || squeezed.includes(":(){:|:};:")) return "a fork bomb";
-  if (/>[ \t\r\f\v]*\/dev\/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9])/.test(rawCmd)) {
+  if (forkBomb(rawCmd)) return "a fork bomb";
+  if (/>[ \t\r\f\v]*\/dev\/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9]|mapper\/|dm-[0-9])/.test(rawCmd)) {
     return "a raw write to a disk device";
   }
   // ${HOME}, ${HOME:?}, ${HOME:-x} ... all name the home directory: write them
   // as $HOME before the split below cuts the braces apart.
-  let cmd = rawCmd.replace(/\$\{HOME(:?[-?+=][^}\n]*)?\}/g, () => "$HOME").replace(TRAILING_NEWLINES, "");
+  // ${HOME%/}, ${HOME#x}, ${HOME/x/y}, ${HOME^}, ${HOME,} ... read as $HOME
+  // too (B5): a superset, so a change that could still name home is caught.
+  let cmd = rawCmd.replace(HOME_PARAM, () => "$HOME").replace(TRAILING_NEWLINES, "");
+  // A backslash at the very end escapes nothing: bash drops it, so
+  // `rm -rf ~\` is `rm -rf ~` (B4).
+  cmd = dropTrailingBackslash(cmd);
   const bover = braceOver(cmd);
   // Here-doc bodies that are data are dropped on the command as written,
   // before brace expansion: bash reads a delimiter literally (<<'A{B,C}' ends
@@ -907,6 +989,8 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
   // Expand brace lists the way the shell will, so a { } list is not read as
   // a group.
   cmd = braceExpand(cmd);
+  // A relative target in a known working directory is read by
+  // protectedInCwd (B1).
   st.cdProtected = "";
   st.pipeProtected = "";
   for (const seg of simpleCommands(cmd)) {
@@ -923,6 +1007,8 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
     const arg = words[1] ?? "";
     if (first === "cd" || first === "pushd") {
       st.cdProtected = arg === "" || protectedTarget(arg, home) ? arg || "~" : "";
+      st.cwd = arg === "" ? "~" : resolveFrom(arg, st.cwd);
+      st.cwdFromCd = true;
     }
   }
   // Too many brace lists to expand: nothing above denied, so ask.
@@ -971,6 +1057,7 @@ export function shellWorkdirOf(params: Record<string, unknown> | undefined): str
  *     the way the checks do).
  */
 export function shellInputProblem(toolName: string, params: unknown): string | null {
+  if (isProcessTool(toolName)) return processInputProblem(params);
   if (!isShellTool(toolName)) return null;
   if (params === null || typeof params !== "object" || Array.isArray(params)) return "the tool parameters are not an object";
   const p = params as Record<string, unknown>;
@@ -991,17 +1078,94 @@ export function shellInputProblem(toolName: string, params: unknown): string | n
   return null;
 }
 
+/** The process tool's input: each text it sends must be a string (B2), with no NUL. */
+function processInputProblem(params: unknown): string | null {
+  if (params === null || typeof params !== "object" || Array.isArray(params)) return "the tool parameters are not an object";
+  const p = params as Record<string, unknown>;
+  for (const k of ["data", "text", "literal"]) {
+    const v = p[k];
+    if (v !== undefined && typeof v !== "string") return `the ${k} to send is not a string`;
+    if (typeof v === "string" && v.includes("\u0000")) return `the ${k} to send holds a NUL character`;
+  }
+  for (const k of ["keys", "hex"]) {
+    const v = p[k];
+    if (v !== undefined && (!Array.isArray(v) || v.some((x) => typeof x !== "string"))) return `the ${k} to send are not a list of strings`;
+  }
+  return null;
+}
+
 /** The reason when the call is a catastrophic shell command; null otherwise. */
 export function catastrophicReason(
   toolName: string,
   params: Record<string, unknown> | undefined,
   home: string = os.homedir(),
 ): string | null {
+  // The process tool writes text to a running shell's stdin (B2): each text
+  // it would send is read as a command.
+  if (isProcessTool(toolName)) {
+    for (const text of processTexts(params)) {
+      const t = text.replace(TRAILING_NEWLINES, "");
+      if (t.trim() === "") continue;
+      const r = catastrophicReasonDepth(0, t, home, { cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false });
+      if (r !== null) return r;
+    }
+    return null;
+  }
   // Trailing newlines carry no command (the bash reads the command with $( ),
   // which drops them).
   const cmd = shellCommandOf(toolName, params).replace(TRAILING_NEWLINES, "");
   if (cmd === "") return null;
-  return catastrophicReasonDepth(0, cmd, home, { cdProtected: "", pipeProtected: "" });
+  const wd = shellWorkdirOf(params);
+  const cwd = /^(\/|~|\$HOME|\$\{HOME\})/.test(wd) ? resolveFrom(wd, "") : "";
+  return catastrophicReasonDepth(0, cmd, home, { cdProtected: "", pipeProtected: "", cwd, cwdFromCd: false });
+}
+
+/** OpenClaw's process tool, which writes to a backgrounded or pty exec session. */
+export function isProcessTool(toolName: string): boolean {
+  return typeof toolName === "string" && toolName.trim().toLowerCase() === "process";
+}
+
+const PROCESS_NAMED_KEYS: Record<string, string> = { enter: "\r", return: "\r", tab: "\t", space: " " };
+
+/**
+ * The texts a process call would send to the session, as OpenClaw encodes
+ * them: `data` (write), `text` (paste), and for send-keys `literal`, then the
+ * `hex` bytes, then the `keys` (enter and return are a carriage return, a
+ * one-character key is itself, another named key sends no text, an unknown
+ * name is sent as written; ^M and C-m are a carriage return).
+ */
+export function processTexts(params: Record<string, unknown> | undefined): string[] {
+  const out: string[] = [];
+  for (const k of ["data", "text"]) {
+    const v = params?.[k];
+    if (typeof v === "string") out.push(v);
+  }
+  let keys = typeof params?.["literal"] === "string" ? (params["literal"] as string) : "";
+  const hex = params?.["hex"];
+  if (Array.isArray(hex)) {
+    for (const raw of hex) {
+      if (typeof raw !== "string") continue;
+      const h = raw.trim().toLowerCase().replace(/^0x/, "");
+      if (/^[0-9a-f]{1,2}$/.test(h)) keys += String.fromCharCode(parseInt(h, 16));
+    }
+  }
+  const ks = params?.["keys"];
+  if (Array.isArray(ks)) {
+    for (const raw of ks) {
+      if (typeof raw !== "string") continue;
+      const t = raw.trim();
+      const low = t.toLowerCase();
+      if (t === "") continue;
+      if (low === "^m" || low === "c-m" || low === "ctrl-m" || low === "^j" || low === "c-j") { keys += "\r"; continue; }
+      if (PROCESS_NAMED_KEYS[low] !== undefined) { keys += PROCESS_NAMED_KEYS[low]; continue; }
+      if (t.length === 1) { keys += t; continue; }
+      if (/^(escape|esc|bspace|backspace|up|down|right|left|home|end|pageup|pgup|ppage|pagedown|pgdn|npage|insert|ic|delete|del|dc|f[0-9]+)$/.test(low)) continue;
+      if (/^[a-z]-./i.test(t) || t.startsWith("^")) continue;
+      keys += t;
+    }
+  }
+  if (keys !== "") out.push(keys);
+  return out;
 }
 
 export function seatbeltReason(rule: string): string {
@@ -1417,7 +1581,7 @@ const XARGS_READERS = new Set(["", "cat", "ls", "grep", "egrep", "rg", "head", "
  * x | xargs rm) counts as a find that deletes, unless xargs only reads.
  */
 function commandReachesConfig(cmd: string, cwd: string, home: string): string | null {
-  const c = cmd.replace(/\$\{HOME(:?[-?+=][^}]*)?\}/g, "$HOME");
+  const c = cmd.replace(HOME_PARAM, "$HOME");
   let segCwd = cwd;
   let lastFind: string[] | null = null;
   let findCwd = "";
@@ -1520,7 +1684,7 @@ function wordsReachConfig(cmd: string, cwd: string, home: string, writes: boolea
   const nameSet = new Set<string>();
   const vals: string[] = [];
   let wcwd = cwd;
-  const words = cmd.replace(/\$\{HOME(:?[-?+=][^}]*)?\}/g, "$HOME").replace(/[;|&()<>\n\t`]/g, " ").split(" ").filter((w) => w !== "");
+  const words = cmd.replace(HOME_PARAM, "$HOME").replace(/[;|&()<>\n\t`]/g, " ").split(" ").filter((w) => w !== "");
   for (let k = 0; k < words.length; k++) {
     if (outOfTime()) return SLOW_REASON;
     let w = words[k]!;

@@ -50,6 +50,7 @@ import { markLinkedInstall } from "./install-linked.js";
 import { writePluginRuntimeState } from "./plugin-runtime-state.js";
 import { RETIRED_LICENSE_TOKEN_INIT_LINE } from "./status.js";
 import { VERSION } from "./version.js";
+import { errorText } from "./degraded-mode.js";
 
 /** Plugin version — re-exported from version.ts so non-index consumers
  * (axonflow-client.ts, etc.) can read it without circular-dep risk. */
@@ -158,7 +159,7 @@ export function registerAxonFlowGovernance(api: GovernanceApi): void {
   try {
     registerAxonFlowGovernanceInner(api);
   } catch (err) {
-    const why = String(err instanceof Error ? err.message : err).slice(0, 200);
+    const why = errorText(err);
     const reason = `AxonFlow governance blocked: the plugin failed to load (${why}), so tool calls are blocked and messages cancelled. Fix the AxonFlow plugin configuration and restart the OpenClaw gateway.`;
     try {
       api.on("before_tool_call", () => ({ block: true, blockReason: reason }), { priority: 1000 });
