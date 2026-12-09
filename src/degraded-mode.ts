@@ -123,8 +123,9 @@ export const SLOW_RULE = "__AXF_SLOW__";
 /** What the person sees for SLOW_RULE. */
 export const SLOW_REASON = "a command too long or complex to check in time";
 /**
- * The rule the seatbelt answers for a recursive rm/chmod/chown/chgrp or a
- * deleting find whose relative target climbs with `..` while the working
+ * The rule the seatbelt answers for a recursive rm/chmod/chown/chgrp, a
+ * deleting find or an rsync --delete whose relative target climbs with `..`
+ * while the working
  * directory is not known: it could name anything, so the person decides.
  */
 export const CLIMB_RULE = "__AXF_CLIMB__";
@@ -518,7 +519,9 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
       if (w.startsWith("--delete") || w === "--del") del = true;
       else if (!w.startsWith("-")) last = w;
     }
-    return del && last !== "" && (protectedTarget(last, home) || protectedInCwd(last, home, st)) ? `an rsync --delete into ${last}` : null;
+    if (del && last !== "" && (protectedTarget(last, home) || protectedInCwd(last, home, st))) return `an rsync --delete into ${last}`;
+    // Into a relative target that climbs, with no known working directory.
+    return del && st.cwd === "" && climbsRelative(last) ? CLIMB_RULE : null;
   }
 
   if (FORMATTERS.test(base)) return `a disk or filesystem format (${base})`;
@@ -1016,9 +1019,7 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
   if (ifsCmd.length > CHECK_MAX_BYTES) return SLOW_RULE;
   if (depth === 0 && sizeOver(ifsCmd) !== null) return SLOW_RULE;
   // $IFS and ${IFS} split words like a space (rm${IFS}-rf${IFS}~).
-  // APFS folds compatibility forms and case in names (ſ is s, K is k): the
-  // command is read as NFKC, so /Uſers is /Users.
-  const rawCmd = ifsCmd.normalize("NFKC").split("${IFS}").join(" ").split("$IFS").join(" ");
+  const rawCmd = ifsCmd.split("${IFS}").join(" ").split("$IFS").join(" ");
   const squeezed = rawCmd.replace(/[ \t]/g, "");
   if (squeezed.includes(":(){:|:&};:") || squeezed.includes(":(){:|:};:")) return "a fork bomb";
   if (forkBomb(rawCmd)) return "a fork bomb";
@@ -1170,7 +1171,7 @@ export function catastrophicReason(
       if (pending.length > CHECK_MAX_CMD_BYTES) { ask = true; break; }
       const t = pending.replace(TRAILING_NEWLINES, "");
       if (t.trim() === "") continue;
-      const r = catastrophicReasonDepth(0, t, home, { cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false });
+      const r = readBothWays(t, home, () => ({ cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false }));
       if (r === SLOW_RULE) ask = true;
       else if (r === CLIMB_RULE) climb = CLIMB_RULE;
       else if (r !== null) return r;
@@ -1196,7 +1197,29 @@ export function catastrophicReason(
   if (cmd === "") return null;
   const wd = shellWorkdirOf(params);
   const cwd = /^(\/|~|\$HOME|\$\{HOME\})/.test(wd) ? resolveFrom(wd, "") : "";
-  return catastrophicReasonDepth(0, cmd, home, { cdProtected: "", pipeProtected: "", cwd, cwdFromCd: false });
+  return readBothWays(cmd, home, () => ({ cdProtected: "", pipeProtected: "", cwd, cwdFromCd: false }));
+}
+
+/**
+ * The seatbelt's answer for a command read twice: as bash parses it, and as
+ * NFKC (APFS folds compatibility forms in names: /Uſers is /Users). NFKC also
+ * turns fullwidth punctuation into shell syntax bash never sees (＂ is a
+ * literal to bash), so neither reading alone decides: the more restrictive
+ * answer stands (a deny over an ask over an allow).
+ */
+function readBothWays(cmd: string, home: string, fresh: () => ScanState): string | null {
+  const asParsed = catastrophicReasonDepth(0, cmd, home, fresh());
+  const folded = cmd.normalize("NFKC");
+  if (folded === cmd) return asParsed;
+  return mostRestrictive(asParsed, catastrophicReasonDepth(0, folded, home, fresh()));
+}
+
+/** A deny over an ask over an allow; the first of two equals. */
+function mostRestrictive(a: string | null, b: string | null): string | null {
+  if (a !== null && !isAskRule(a)) return a;
+  if (b !== null && !isAskRule(b)) return b;
+  if (a === SLOW_RULE || b === SLOW_RULE) return SLOW_RULE;
+  return a ?? b;
 }
 
 /**
@@ -2199,11 +2222,20 @@ export function governanceOffReason(
   if (raw.length > CHECK_MAX_BYTES) return `it is a command too long to check (over ${CHECK_MAX_BYTES} characters)`;
   const size = sizeOver(raw);
   if (size !== null) return `it is ${size}`;
+  // Read twice, and the first answer stands (each is an ask): the command
+  // as bash parses it, and as NFKC. APFS folds compatibility forms in names
+  // (extenſions is extensions, K is K), but NFKC also turns fullwidth
+  // punctuation into shell syntax bash never sees (＂ is a literal to bash),
+  // so the NFKC reading is never the only one.
+  const nfkc = raw.normalize("NFKC");
+  return shellGovernanceOff(raw, params) ?? (nfkc === raw ? null : shellGovernanceOff(nfkc, params));
+}
+
+/** The governance-off reason for one reading of a shell command, or null. */
+function shellGovernanceOff(raw: string, params: Record<string, unknown> | undefined): string | null {
   // A here-doc body that nothing runs is data (a file the command writes,
   // say), not paths: dropped first.
-  // Read as NFKC: APFS folds compatibility forms in names, so extenſions is
-  // extensions and K is K (letter case is ignored below).
-  const cmd = dropHereDocBodies(raw.normalize("NFKC")).join("\n");
+  const cmd = dropHereDocBodies(raw).join("\n");
   // One reading of the command for every check: #136's canonical form, with
   // brace lists expanded.
   const canonText = canonCommand(cmd);

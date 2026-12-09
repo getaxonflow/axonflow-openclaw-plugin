@@ -278,12 +278,12 @@ describe("APFS folds names: matched as NFKC, in any letter case", () => {
   });
 
   it.each([
-    [`rm -rf /U${LONG_S}ers/tester`, "a recursive rm of /Users/tester"],
-    [`rm -rf /u${LONG_S}r`, "a recursive rm of /usr"],
+    [`rm -rf /U${LONG_S}ers/tester`, `a recursive rm of /U${LONG_S}ers/tester`],
+    [`rm -rf /u${LONG_S}r`, `a recursive rm of /u${LONG_S}r`],
     ["rm -rf /USR", "a recursive rm of /USR"],
     ["chmod -R 777 /LIBRARY", "a recursive chmod of /LIBRARY"],
-    [`rm -rf /${KELVIN}ernel/../Users`, "a recursive rm of /Kernel/../Users"],
-  ])("seatbelt: %s -> denied", (cmd, reason) => {
+    [`rm -rf /${KELVIN}ernel/../Users`, `a recursive rm of /${KELVIN}ernel/../Users`],
+  ])("seatbelt: %s -> denied, the reason naming the word as typed", (cmd, reason) => {
     expect(catastrophicReason("exec", { command: cmd }, HOME)).toBe(reason);
   });
 
@@ -318,5 +318,95 @@ describe("climb asks: only for a recursive or deleting command, in every shell t
   it("the process tool: a typed recursive rm that climbs is asked (its shell's directory is not known)", () => {
     expect(catastrophicReason("process", { action: "write", sessionId: "climb-1", data: "rm -rf ../..\n" }, HOME)).toBe(CLIMB_RULE);
     expect(catastrophicReason("process", { action: "write", sessionId: "climb-2", data: "rm -rf ./build\n" }, HOME)).toBeNull();
+  });
+});
+
+describe("fullwidth punctuation: the command is read as bash parses it AND as NFKC", () => {
+  const FQ = "\uFF02"; // ＂, a literal character to bash; NFKC makes it "
+  const FA = "\uFF07"; // ＇, NFKC makes it '
+  beforeEach(() => setGovernanceHomeForTests(HOME));
+  afterEach(() => setGovernanceHomeForTests(null));
+
+  it.each([
+    [`echo ${FQ} ; rm -rf ~ ; echo ${FQ}`, "a recursive rm of ~"],
+    [`echo ${FA} ; rm -rf ~ ; echo ${FA}`, "a recursive rm of ~"],
+    [`echo ${FQ};rm -rf /;echo ${FQ}`, "a recursive rm of /"],
+  ])("seatbelt: %s -> denied (bash runs the rm)", (cmd, reason) => {
+    expect(catastrophicReason("exec", { command: cmd }, HOME)).toBe(reason);
+  });
+
+  it("seatbelt, process tool: the same command typed into a shell is denied", () => {
+    expect(catastrophicReason("process", { action: "write", sessionId: "fw-1", data: `echo ${FQ} ; rm -rf ~ ; echo ${FQ}\n` }, HOME)).toBe("a recursive rm of ~");
+  });
+
+  it.each([
+    `mv x ${FQ};mv y ~/.config/axonflow/z;${FQ}`,
+    `echo ${FA};rm ~/.config/axonflow/install-linked;${FA}`,
+  ])("governance-off: %s -> approval", (cmd) => {
+    expect(governanceOffReason("exec", { command: cmd })).toMatch(/AxonFlow's saved credential or settings/);
+  });
+
+  it("the NFKC reading still finds a folded name the raw reading cannot", () => {
+    expect(catastrophicReason("exec", { command: "rm -rf /U\u017Fers/tester" }, HOME)).toBe("a recursive rm of /U\u017Fers/tester");
+    expect(governanceOffReason("exec", { command: "mv /tmp/x ~/.config/axonflow/\u017Featbelt-off" })).toMatch(/saved credential or settings/);
+  });
+
+  it("(control) an é path and a plain benign command are unchanged", () => {
+    expect(catastrophicReason("exec", { command: "rm -rf ./caf\u00e9 && ls" }, HOME)).toBeNull();
+    expect(governanceOffReason("exec", { command: "cp caf\u00e9.txt ~/proj/" })).toBeNull();
+    expect(catastrophicReason("exec", { command: `echo ${FQ}hello${FQ}` }, HOME)).toBeNull();
+    expect(governanceOffReason("exec", { command: "git status" })).toBeNull();
+  });
+});
+
+describe("rsync --delete into a climbing target with no known working directory asks", () => {
+  it("asks", () => {
+    expect(catastrophicReason("exec", { command: "rsync -a --delete src/ ../.." }, HOME)).toBe(CLIMB_RULE);
+  });
+  it("(control) rsync --delete into a plain relative dir, or without --delete: unchanged", () => {
+    expect(catastrophicReason("exec", { command: "rsync -a --delete src/ ./dist" }, HOME)).toBeNull();
+    expect(catastrophicReason("exec", { command: "rsync -a src/ ../.." }, HOME)).toBeNull();
+    expect(catastrophicReason("exec", { command: "rsync -a --delete src/ ../dist", workdir: "/tmp/a/b" }, HOME)).toBeNull();
+  });
+});
+
+describe("the two readings disagree: the more restrictive answer stands", () => {
+  const FQ = "\uFF02"; // ＂
+  const FSLASH = "\uFF0F"; // ／, NFKC makes it /
+  const FDOT = "\uFF0E"; // ．, NFKC makes it .
+  const FSEMI = "\uFF1B"; // ；, NFKC makes it ;
+  beforeEach(() => setGovernanceHomeForTests(HOME));
+  afterEach(() => setGovernanceHomeForTests(null));
+
+  it("governance-off: a here-doc whose delimiter only LOOKS quoted runs its $(...) in bash: approval (raw reading)", () => {
+    // bash: the delimiter ＂EOF＂ has no quote characters, so the body is expanded and the rm runs.
+    // NFKC: <<"EOF" is quoted, the body is data and is dropped: that reading alone would allow it.
+    const cmd = `cat <<${FQ}EOF${FQ} > /tmp/out\n$(rm ~/.config/axonflow/install-linked)\n${FQ}EOF${FQ}`;
+    expect(governanceOffReason("exec", { command: cmd })).toMatch(/AxonFlow's saved credential or settings/);
+    // Closed by a plain EOF line: NFKC reads a quoted, terminated here-doc (data, dropped); bash's
+    // delimiter is ＂EOF＂, so the here-doc never closes and its body is still expanded.
+    const plainEnd = `cat <<${FQ}EOF${FQ} > /tmp/out\n$(rm ~/.config/axonflow/install-linked)\nEOF`;
+    expect(governanceOffReason("exec", { command: plainEnd })).toMatch(/AxonFlow's saved credential or settings/);
+  });
+
+  it("seatbelt: the same here-doc trick with rm -rf ~ is denied (raw reading)", () => {
+    const cmd = `cat <<${FQ}EOF${FQ} > /tmp/out\n$(rm -rf ~)\n${FQ}EOF${FQ}`;
+    expect(catastrophicReason("exec", { command: cmd }, HOME)).toBe("a recursive rm of ~");
+  });
+
+  it("a folded name is denied by the raw reading already (protectedTarget folds names)", () => {
+    expect(catastrophicReason("exec", { command: `rm -rf ${FSLASH}` }, HOME)).toBe(`a recursive rm of ${FSLASH}`);
+  });
+
+  it("raw allows, NFKC denies: denied (fullwidth ； is a literal to bash; the stricter reading stands)", () => {
+    expect(catastrophicReason("exec", { command: `echo x${FSEMI}rm -rf ~` }, HOME)).toBe("a recursive rm of ~");
+  });
+
+  it("raw asks, NFKC denies: the deny stands", () => {
+    expect(catastrophicReason("exec", { command: `rm -rf .. && echo x${FSEMI}rm -rf ~` }, HOME)).toBe("a recursive rm of ~");
+  });
+
+  it("raw allows, NFKC asks: asked", () => {
+    expect(catastrophicReason("exec", { command: `rm -rf ${FDOT}${FDOT}` }, HOME)).toBe(CLIMB_RULE);
   });
 });
