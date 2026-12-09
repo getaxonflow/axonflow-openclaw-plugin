@@ -16,6 +16,9 @@ import { planLimitInfo, planLimitLine, type PlanLimit } from "./upgrade-prompt.j
 import {
   catastrophicReason,
   errorText,
+  isProcessTool,
+  processLineSnapshot,
+  restoreProcessLine,
   governanceOffReason,
   recordProcessInput,
   shellInputProblem,
@@ -457,12 +460,17 @@ function beforeToolCallChecks(
         blockReason: `AxonFlow governance blocked: ${unreadable}, so this shell call cannot be checked.`,
       };
     }
+    // The process tool's session line before this call's own write is
+    // recorded (decideBeforeToolCall records the original before the server
+    // answers). A substituted write is checked against this line, not one
+    // that already holds text the shell never receives.
+    const lineBefore = isProcessTool(event.toolName) ? processLineSnapshot(event.params) : null;
     const result = await decide(event);
     // A redaction SUBSTITUTES parameters (decideBeforeToolCall, #192). The
     // tool then runs on them, so they get the same local checks the original
     // parameters got: the seatbelt and the governance-off check.
     if (result?.params !== undefined && result.block !== true) {
-      return substitutedParamsCheck(event, result, result.params);
+      return substitutedParamsCheck(event, result, result.params, lineBefore);
     }
     if (result !== undefined) return result;
     const off = governanceOffReason(event.toolName, event.params);
@@ -504,7 +512,13 @@ function substitutedParamsCheck(
   event: { toolName: string; params: Record<string, unknown>; runId?: string },
   result: BeforeToolCallResult,
   masked: Record<string, unknown>,
+  lineBefore: ReturnType<typeof processLineSnapshot> | null,
 ): BeforeToolCallResult {
+  // Process tool: the original's write was recorded but is never sent. Undo
+  // it, so the substitution is read against the line the shell really has
+  // (its own session's, if it names another), and record the substitution
+  // below once the seatbelt lets it through, as for any write.
+  if (lineBefore !== null) restoreProcessLine(lineBefore);
   const statement = String(masked["command"] ?? masked["cmd"] ?? "");
   const unreadable = shellInputProblem(event.toolName, masked);
   if (unreadable !== null) {
@@ -516,6 +530,7 @@ function substitutedParamsCheck(
     };
   }
   const seatbelt = catastrophicReason(event.toolName, masked);
+  if (seatbelt === null || seatbelt === SLOW_RULE || seatbeltOff()) recordProcessInput(event.toolName, masked);
   if (seatbelt !== null && seatbeltOff()) {
     logDegraded({ kind: "seatbelt", detail: `redaction substitution: seatbelt off by ${seatbeltOffFile()}; would deny: ${seatbelt}`, toolName: event.toolName, statement, sessionId: event.runId });
   } else if (seatbelt === SLOW_RULE) {

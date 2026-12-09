@@ -22,7 +22,7 @@ import { AxonFlowHttpError } from "../src/axonflow-client.js";
 import { resolveConfig, type AxonFlowPluginConfig } from "../src/config.js";
 import { createBeforeToolCallHandler } from "../src/governance.js";
 import { createMessageSendingHandler } from "../src/message-guard.js";
-import { degradedLogPath, resetDegradedNoticesForTests, setSeatbeltHomeForTests } from "../src/degraded-mode.js";
+import { degradedLogPath, resetDegradedNoticesForTests, resetProcessLinesForTests, setSeatbeltHomeForTests } from "../src/degraded-mode.js";
 import { getMetrics, resetMetrics } from "../src/metrics.js";
 
 const HOSTED: AxonFlowPluginConfig = {
@@ -71,6 +71,7 @@ describe("rc.1 review: explicit restrictive settings under Hosted degrade, and r
     process.env["AXONFLOW_CACHE_DIR"] = path.join(tmp, "cache");
     resetDegradedNoticesForTests();
     resetMetrics();
+    resetProcessLinesForTests();
     warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
   });
   afterEach(() => {
@@ -224,6 +225,78 @@ describe("rc.1 review: explicit restrictive settings under Hosted degrade, and r
       expect(result?.params).toEqual(masked);
       expect(result?.requireApproval?.title).toBe("AxonFlow: exec requires approval");
       expect(result?.requireApproval?.timeoutBehavior).toBe("deny");
+    });
+
+    describe("the process tool: a substituted write is read against the line the shell really has", () => {
+      // The server answers each call in turn: a redaction, then plain allows.
+      const sequence = (...answers: Array<Record<string, unknown>>) => {
+        const mcpCheckInput = jest.fn();
+        for (const a of answers) mcpCheckInput.mockResolvedValueOnce(a);
+        return createBeforeToolCallHandler({ current: { mcpCheckInput } } as any, SELF);
+      };
+      const redact = (masked: unknown) => ({ allowed: true, policies_evaluated: 1, redaction_evaluated: true, redacted_statement: JSON.stringify(masked) });
+      const ALLOW = { allowed: true, policies_evaluated: 1 };
+      const write = (sessionId: string, data: string) => ({ toolName: "process", params: { action: "write", sessionId, data } });
+      const SEATBELT_HOME = /^AxonFlow seatbelt: blocked a catastrophic command \(a recursive rm of ~\)\. /;
+
+      it("the original's unsent text is not joined to the substitution: 'a' + 'rm -rf ~' is BLOCKED", async () => {
+        const handler = sequence(redact(write("s", "rm -rf ~\n").params));
+        const result = await handler(write("s", "a"));
+        expect(result?.params).toBeUndefined();
+        expect(result?.block).toBe(true);
+        expect(result?.blockReason).toMatch(SEATBELT_HOME);
+        expect(logLines()).toEqual([expect.objectContaining({ kind: "seatbelt", detail: "redaction substitution: a recursive rm of ~" })]);
+      });
+
+      it("a substitution into ANOTHER session is recorded there, and the original's session line is left as it was", async () => {
+        const handler = sequence(
+          redact(write("t", "rm -rf ").params), // benign alone: no target yet
+          ALLOW, // then session t receives "~\n": its line is "rm -rf ~"
+          ALLOW, // and session s receives "rm -rf ~\n": its line must not hold the unsent "a"
+        );
+        expect(await handler(write("s", "a"))).toEqual({ params: write("t", "rm -rf ").params });
+        const onT = await handler(write("t", "~\n"));
+        expect(onT?.block).toBe(true);
+        expect(onT?.blockReason).toMatch(SEATBELT_HOME);
+        const onS = await handler(write("s", "rm -rf ~\n"));
+        expect(onS?.block).toBe(true);
+        expect(onS?.blockReason).toMatch(SEATBELT_HOME);
+      });
+
+      it("the recorded line afterwards is the MASKED data, not the original's", async () => {
+        const handler = sequence(redact(write("s", "rm -rf ").params), ALLOW);
+        // The original's text would make the next write harmless ("echo hi~"); the masked text makes it "rm -rf ~".
+        expect(await handler(write("s", "echo hi"))).toEqual({ params: write("s", "rm -rf ").params });
+        const next = await handler(write("s", "~\n"));
+        expect(next?.block).toBe(true);
+        expect(next?.blockReason).toMatch(SEATBELT_HOME);
+      });
+
+      it("the session's EARLIER line is kept: an original ending \\r does not drop it from the substitution's check", async () => {
+        const handler = sequence(ALLOW, redact(write("s", "~\n").params));
+        // The shell's line is "rm -rf " (sent earlier, unfinished).
+        expect(await handler(write("s", "rm -rf "))).toBeUndefined();
+        // The original "x\r" is never sent; the substitution "~\n" lands on "rm -rf ".
+        const result = await handler(write("s", "x\r"));
+        expect(result?.block).toBe(true);
+        expect(result?.blockReason).toMatch(SEATBELT_HOME);
+      });
+
+      it("a BLOCKED substitution leaves no trace on the line: the next bare Enter runs", async () => {
+        const handler = sequence(redact(write("s", "rm -rf ~").params), ALLOW);
+        const blocked = await handler(write("s", "echo hi"));
+        expect(blocked?.block).toBe(true);
+        expect(blocked?.blockReason).toMatch(SEATBELT_HOME);
+        // Nothing reached the shell, so its line is still empty: Enter alone is harmless.
+        expect(await handler(write("s", "\n"))).toBeUndefined();
+      });
+
+      it("(control) a benign process substitution passes, and a benign next write still runs", async () => {
+        const handler = sequence(redact(write("s", "echo [REDACTED]").params), ALLOW);
+        expect(await handler(write("s", "echo sarah.chen@example.com"))).toEqual({ params: write("s", "echo [REDACTED]").params });
+        expect(await handler(write("s", " done\n"))).toBeUndefined();
+        expect(logLines()).toEqual([]);
+      });
     });
 
     it("(control) a benign substitution passes with the masked params and nothing else", async () => {
