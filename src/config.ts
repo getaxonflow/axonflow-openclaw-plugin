@@ -168,6 +168,13 @@ export interface AxonFlowPluginConfig {
    * decide this case; it decides auth and configuration errors only.
    */
   failOpenMessages?: boolean;
+  /**
+   * True only when the operator set `failOpenMessages: false` explicitly. Under
+   * a Hosted degrade (not linked, no active plan, over a request limit) an
+   * outbound message is then cancelled instead of sent unscanned: an explicit
+   * restrictive setting beats the convenience default.
+   */
+  failOpenMessagesExplicitlyFalse?: boolean;
 
   /**
    * Allow plain http:// to an AxonFlow endpoint that is not this machine.
@@ -402,6 +409,7 @@ export function resolveConfig(
     ...(failOpen.ignored.length > 0 ? { failOpenToolsIgnored: failOpen.ignored } : {}),
     ...(failOpen.overridden.length > 0 ? { failOpenToolsOverriddenByHighRisk: failOpen.overridden } : {}),
     failOpenMessages: safe["failOpenMessages"] === true,
+    failOpenMessagesExplicitlyFalse: safe["failOpenMessages"] === false,
     allowInsecureHttpEndpoint: safe["allowInsecureHttpEndpoint"] === true,
     governedTools: Array.isArray(safe["governedTools"])
       ? (safe["governedTools"] as string[])
