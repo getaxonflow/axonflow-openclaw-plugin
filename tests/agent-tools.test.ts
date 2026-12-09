@@ -627,7 +627,7 @@ describe("agent-tool limit text on Hosted without a plan name (#224 R3)", () => 
   it("a request limit: not governing until it resets, never Free-tier", async () => {
     for (const lt of ["daily_quota", "per_minute"] as const) {
       expect(await run(true, lt)).toBe(
-        `AxonFlow: a Hosted limit was reached (${lt}, limit 1000). AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally. It resets at 2099-06-16T00:00:00Z. Plans: ${PRICING_URL}`,
+        `AxonFlow: a Hosted limit was reached (${lt}, limit 1000). AxonFlow is not governing calls until the limit resets; tool calls need your approval and are logged locally. It resets at 2099-06-16T00:00:00Z. Plans: ${PRICING_URL}`,
       );
     }
   });

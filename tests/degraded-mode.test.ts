@@ -467,15 +467,15 @@ describe("no decision: read-only tools run, every block names the way out", () =
     expect(blocked?.blockReason).toContain("openclaw plugins disable axonflow-governance");
   });
 
-  it("Hosted 402: the call runs degraded, logged as a limit, and the seatbelt still holds", async () => {
+  it("Hosted 402: the call needs approval, logged as a limit, and the seatbelt still holds", async () => {
     const client = mockClient();
     (client.mcpCheckInput as jest.Mock).mockRejectedValue(
       new AxonFlowHttpError(402, "Payment Required", { error: "payment_required" }, "check-input"),
     );
     const handler = createBeforeToolCallHandler({ current: client }, config());
-    expect(await handler({ toolName: "write", params: { path: "x" } })).toBeUndefined();
+    expect(await handler({ toolName: "write", params: { path: "x" } })).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ timeoutBehavior: "deny" }) }));
     expect(String(warn.mock.calls[0]?.[0])).toContain("no active plan");
-    expect(readLog()[0]).toMatchObject({ kind: "limit", detail: "payment_required", tool_name: "write" });
+    expect(readLog()[0]).toMatchObject({ kind: "limit", detail: "payment_required; approval required", tool_name: "write" });
     expect(await handler({ toolName: "exec", params: { command: "rm -rf ~" } })).toMatchObject({ block: true });
   });
 
@@ -500,12 +500,12 @@ describe("no decision: read-only tools run, every block names the way out", () =
 });
 
 describe("over a limit (Hosted)", () => {
-  it("a governed-limit envelope runs the call degraded, warned once, logged every time", async () => {
+  it("a governed-limit envelope: each call needs approval, warned once, logged every time", async () => {
     const client = mockClient();
     (client.mcpCheckInput as jest.Mock).mockResolvedValue({ allowed: false, governed_limit: true, block_reason: "limit", policies_evaluated: 0 });
     const handler = createBeforeToolCallHandler({ current: client }, config());
-    expect(await handler({ toolName: "web_fetch", params: { url: "https://example.com" } })).toBeUndefined();
-    expect(await handler({ toolName: "web_fetch", params: { url: "https://example.org" } })).toBeUndefined();
+    expect(await handler({ toolName: "web_fetch", params: { url: "https://example.com" } })).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ timeoutBehavior: "deny" }) }));
+    expect(await handler({ toolName: "web_fetch", params: { url: "https://example.org" } })).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ timeoutBehavior: "deny" }) }));
     expect(warn).toHaveBeenCalledTimes(1);
     expect(readLog().map((e) => e.kind)).toEqual(["limit", "limit"]);
   });
@@ -534,7 +534,7 @@ describe("over a limit (Hosted)", () => {
       new AxonFlowHttpError(429, "Too Many Requests", { error: "rate_limited", limit_type: "per_minute" }, "check-input"),
     );
     const handler = createBeforeToolCallHandler({ current: client }, config());
-    expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(await handler({ toolName: "web_fetch", params: {} })).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ timeoutBehavior: "deny" }) }));
     const text = String(warn.mock.calls[0]?.[0]);
     expect(text).toContain("the limit resets");
     expect(text).not.toMatch(/20[3-9][0-9]-/);
@@ -616,11 +616,11 @@ describe("the limit named in the warning", () => {
       new AxonFlowHttpError(429, "Too Many Requests", { error: "rate_limited", limit_type: "per_minute" }, "check-input"),
     );
     const handler = createBeforeToolCallHandler({ current: client }, config());
-    expect(await handler({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(await handler({ toolName: "web_fetch", params: {} })).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ timeoutBehavior: "deny" }) }));
     const text = String(warn.mock.calls[0]?.[0]);
     expect(text).toContain("per-minute request limit");
     expect(text).not.toContain("daily");
-    expect(readLog()[0]?.detail).toBe("per_minute");
+    expect(readLog()[0]?.detail).toBe("per_minute; approval required");
   });
 });
 

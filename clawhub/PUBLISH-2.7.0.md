@@ -6,7 +6,7 @@ This updates the separately published `@axonflow/governance-policies` skill. It 
 
 - Source folder: `clawhub/2.7.0`
 - Uploaded file: `clawhub/2.7.0/SKILL.md`
-- SHA-256: `5d4112bfa820bf63ee284b66f8672667970e093648894e6d2a5254be9c170e58` (recompute after any edit before merge, and update this line)
+- SHA-256: `369a3ca734f9d143117adebd37ea4562ae3b6c3106a3e90bb6ad518dce0a8764` (recompute after any edit before merge, and update this line)
 - ClawHub dry-run fingerprint: recorded by the operator from the dry-run in step 4, and compared with the real publish
 - Live version before this update: `2.6.0`
 

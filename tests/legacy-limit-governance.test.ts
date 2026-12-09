@@ -88,7 +88,7 @@ describe("legacy limit envelopes: Hosted degrades, self-hosted keeps its decisio
 
   for (const onError of ["allow", "block"] as const) {
     for (const status of [403, 429] as const) {
-      it(`Hosted: a current ${status} limit degrades tools and messages with onError=${onError}: they run, warned and logged`, async () => {
+      it(`Hosted: a current ${status} limit with onError=${onError}: a tool call needs approval, a message goes out; both warned and logged`, async () => {
         const config = { ...baseConfig, onError };
         const fetchMock = jest.fn().mockImplementation(async () =>
           new Response(JSON.stringify(legacyLimit), { status }),
@@ -98,7 +98,7 @@ describe("legacy limit envelopes: Hosted degrades, self-hosted keeps its decisio
         const before = fs.existsSync(degradedLogPath()) ? fs.readFileSync(degradedLogPath(), "utf8").length : 0;
 
         const tool = createBeforeToolCallHandler({ current: client }, config);
-        expect(await tool({ toolName: "web_fetch", params: {} })).toBeUndefined();
+        expect(await tool({ toolName: "web_fetch", params: {} })).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ title: "AxonFlow: web_fetch requires approval", timeoutBehavior: "deny" }) }));
         const message = createMessageSendingHandler({ current: client }, config);
         expect(await message({ to: "user", content: "sensitive content" })).toBeUndefined();
         expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -136,7 +136,7 @@ describe("legacy limit envelopes: Hosted degrades, self-hosted keeps its decisio
     upgrade_url: "https://getaxonflow.com/saas-pricing/",
   };
 
-  it("Hosted: a plan-named limit envelope runs the call with a warning that names the plan", async () => {
+  it("Hosted: a plan-named limit envelope: the call needs approval, with a warning that names the plan", async () => {
     globalThis.fetch = jest.fn().mockImplementation(async () =>
       new Response(JSON.stringify(planLimit), { status: 429 })) as typeof fetch;
     const client = new AxonFlowClient(baseConfig);
@@ -144,13 +144,15 @@ describe("legacy limit envelopes: Hosted degrades, self-hosted keeps its decisio
     client.setUpgradePromptLogger({ info: (m) => info.push(m), error: () => undefined });
     const tool = createBeforeToolCallHandler({ current: client }, baseConfig);
 
-    expect(await tool({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    const result = await tool({ toolName: "web_fetch", params: {} });
+    expect(result).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ title: "AxonFlow: web_fetch requires approval", timeoutBehavior: "deny" }) }));
+    expect(result?.requireApproval?.description).toContain("Your Free plan reached its limit (daily governed-event limit, limit 1000).");
     expect(info).toEqual([
-      "[AxonFlow] Your Free plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2099-06-16T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Calls run with a warning and are logged locally.",
+      "[AxonFlow] Your Free plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2099-06-16T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Tool calls need your approval and are logged locally.",
     ]);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0]?.[0])).toContain(
-      "AxonFlow: Your Free plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2099-06-16T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ",
+      "AxonFlow: Your Free plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2099-06-16T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Each tool call needs your approval, and calls are logged locally to ",
     );
     const message = createMessageSendingHandler({ current: client }, baseConfig);
     expect(await message({ to: "user", content: "hello" })).toBeUndefined();
@@ -167,7 +169,7 @@ describe("legacy limit envelopes: Hosted degrades, self-hosted keeps its decisio
     }), { status: 429 })) as typeof fetch;
     const tool = createBeforeToolCallHandler({ current: new AxonFlowClient(baseConfig) }, baseConfig);
 
-    expect(await tool({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(await tool({ toolName: "web_fetch", params: {} })).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ title: "AxonFlow: web_fetch requires approval", timeoutBehavior: "deny" }) }));
     expect(String(warn.mock.calls[0]?.[0])).toContain(
       "AxonFlow: Your Hosted Team plan reached its limit (monthly governed-event allowance, limit 1500000). AxonFlow is not governing calls until 2099-07-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/.",
     );
@@ -178,7 +180,7 @@ describe("legacy limit envelopes: Hosted degrades, self-hosted keeps its decisio
       new Response(JSON.stringify({ ...planLimit, plan_display_name: undefined }), { status: 429 })) as typeof fetch;
     const tool = createBeforeToolCallHandler({ current: new AxonFlowClient(baseConfig) }, baseConfig);
 
-    expect(await tool({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(await tool({ toolName: "web_fetch", params: {} })).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ title: "AxonFlow: web_fetch requires approval", timeoutBehavior: "deny" }) }));
     expect(String(warn.mock.calls[0]?.[0])).toContain("AxonFlow governance is OFF");
     expect(String(warn.mock.calls[0]?.[0])).not.toContain("plan reached its limit");
   });
@@ -219,14 +221,14 @@ describe("legacy limit envelopes: Hosted degrades, self-hosted keeps its decisio
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it("Hosted: an ordinary unstructured 429 is a request limit too: the call runs degraded", async () => {
+  it("Hosted: an ordinary unstructured 429 is a request limit too: the call needs approval", async () => {
     const fetchMock = jest.fn().mockResolvedValue(
       new Response(JSON.stringify({ error: "temporary capacity limit" }), { status: 429 }),
     );
     globalThis.fetch = fetchMock as typeof fetch;
     const tool = createBeforeToolCallHandler({ current: new AxonFlowClient(baseConfig) }, baseConfig);
 
-    expect(await tool({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(await tool({ toolName: "web_fetch", params: {} })).toEqual(expect.objectContaining({ requireApproval: expect.objectContaining({ title: "AxonFlow: web_fetch requires approval", timeoutBehavior: "deny" }) }));
     expect(warn).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });

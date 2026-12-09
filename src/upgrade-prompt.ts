@@ -75,9 +75,9 @@ export const DEFAULT_UPGRADE_COMPARE_URL = "https://getaxonflow.com/saas-pricing
 export const LIMIT_REACHED_LINE =
   "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.";
 
-/** On Hosted, a request limit with no usable plan name: the call runs degraded. */
+/** On Hosted, a request limit with no usable plan name: tool calls need approval. */
 export const HOSTED_LIMIT_DEGRADED_LINE =
-  "[AxonFlow] A Hosted limit was reached on AxonFlow. AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally.";
+  "[AxonFlow] A Hosted limit was reached on AxonFlow. AxonFlow is not governing calls until the limit resets; tool calls need your approval and are logged locally.";
 
 /** On Hosted, a feature or count limit with no usable plan name: nothing degrades. */
 export const HOSTED_LIMIT_REACHED_LINE = "[AxonFlow] A Hosted plan limit was reached on AxonFlow.";
@@ -163,8 +163,8 @@ export function limitFactText(limitType: unknown): string {
   }
 }
 
-/** A limit on request volume: on Hosted the call runs degraded (warned and
- * logged locally) instead of being blocked. Feature and object-count limits
+/** A limit on request volume: on Hosted a tool call needs approval (warned
+ * and logged locally) instead of being blocked. Feature and object-count limits
  * are not request limits. */
 export function isRequestVolumeLimit(limitType: unknown): boolean {
   return limitType === "per_minute" || limitType === "rate_limited" ||
@@ -217,16 +217,16 @@ export function planLimitLine(body: unknown, limitType?: unknown): string | null
 }
 
 /**
- * The plan-named sentence on Hosted. A request limit runs the call degraded:
- * "Your Hosted Team plan reached its limit (...). AxonFlow is not governing
- * calls until <time> or an upgrade: <url>. Calls run with a warning and are
- * logged locally." A feature or object-count limit names the plan and the
+ * The plan-named sentence on Hosted. Over a request limit a tool call needs
+ * approval: "Your Hosted Team plan reached its limit (...). AxonFlow is not
+ * governing calls until <time> or an upgrade: <url>. Tool calls need your
+ * approval and are logged locally." A feature or object-count limit names the plan and the
  * upgrade link only, and never says governance stopped.
  */
 export function hostedPlanLimitLine(info: PlanLimit, resetText?: string): string {
   const head = `Your ${info.plan} plan reached its limit (${info.fact}).`;
   if (!isRequestVolumeLimit(info.limitType)) return `${head} Upgrade: ${info.upgradeUrl}`;
-  return `${head} AxonFlow is not governing calls until ${info.reset ?? resetText ?? "the limit resets"} or an upgrade: ${info.upgradeUrl}. Calls run with a warning and are logged locally.`;
+  return `${head} AxonFlow is not governing calls until ${info.reset ?? resetText ?? "the limit resets"} or an upgrade: ${info.upgradeUrl}. Tool calls need your approval and are logged locally.`;
 }
 
 /** Shape of the JSON-RPC wrapper used by the MCP path. The `text` field
@@ -473,7 +473,7 @@ export function handleEnvelope(opts: {
   logger: UpgradePromptLogger;
   cacheDir?: string;
   now?: Date;
-  /** Hosted (community-saas): a request limit runs degraded, not blocked. */
+  /** Hosted (community-saas): a request limit asks for approval, not a block. */
   hosted?: boolean;
 }): HandleEnvelopeResult {
   const { status, body, retryAfterHeader, logger } = opts;
@@ -530,7 +530,7 @@ export function handleEnvelope(opts: {
       const resetsAt = safeTimestamp(envelope.resets_at);
       const resets = resetsAt !== null ? ` It resets at ${resetsAt}.` : "";
       // On Hosted the line never says "Free-tier" or that calls pause: a
-      // request limit runs the call degraded, warned and logged locally.
+      // request limit asks for approval, warned and logged locally.
       const line = opts.hosted !== true
         ? LIMIT_REACHED_LINE
         : isRequestVolumeLimit(envelope.limit_type) ? HOSTED_LIMIT_DEGRADED_LINE : HOSTED_LIMIT_REACHED_LINE;

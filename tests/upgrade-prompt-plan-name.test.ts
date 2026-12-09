@@ -202,9 +202,9 @@ describe("plan-named limit notice: Hosted wording and sanitised tool details", (
     return lines;
   }
 
-  it("Hosted request limit: says AxonFlow is not governing calls and that they run with a warning", () => {
+  it("Hosted request limit: says AxonFlow is not governing calls and that tool calls need approval", () => {
     expect(runHosted({ ...base, plan_display_name: "Hosted Team", period_resets_at: "2099-07-01T00:00:00Z" })).toEqual([
-      "[AxonFlow] Your Hosted Team plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2099-07-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Calls run with a warning and are logged locally.",
+      "[AxonFlow] Your Hosted Team plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2099-07-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Tool calls need your approval and are logged locally.",
     ]);
   });
 
@@ -230,7 +230,7 @@ describe("plan-named limit notice: Hosted wording and sanitised tool details", (
   it("Hosted request limit without plan_display_name: the degrade line, never Free-tier or a pause", () => {
     const lines = runHosted(base);
     expect(lines[0]).toBe(
-      "[AxonFlow] A Hosted limit was reached on AxonFlow. AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally. It resets at 2099-06-16T00:00:00Z.",
+      "[AxonFlow] A Hosted limit was reached on AxonFlow. AxonFlow is not governing calls until the limit resets; tool calls need your approval and are logged locally. It resets at 2099-06-16T00:00:00Z.",
     );
     expect(lines[0]).toBe(`${HOSTED_LIMIT_DEGRADED_LINE} It resets at 2099-06-16T00:00:00Z.`);
     for (const limit_type of ["per_minute"] as const) {

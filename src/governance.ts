@@ -147,8 +147,8 @@ export function isAxonFlowHostedLimitReached(err: unknown): boolean {
 
 /**
  * Any HTTP 429 is a request limit (operator ruling 2026-12-06), including a
- * bare one with no envelope: the call runs degraded instead of being blocked
- * or sent for approval.
+ * bare one with no envelope. On Hosted a tool call then needs approval, with
+ * the limit warning (operator ruling 2026-12-09).
  */
 export function isAxonFlowRequestLimit(err: unknown): boolean {
   return err instanceof AxonFlowHttpError && err.status === 429;
@@ -174,8 +174,9 @@ function statementForLog(params: Record<string, unknown> | undefined): string {
 }
 
 /**
- * Hosted degrade (not linked, no active plan, over a request limit) runs an
- * ordinary call with a warning (operator ruling 2026-12-06). A tool the
+ * Hosted degrade: not linked runs an ordinary call with a warning (operator
+ * ruling 2026-12-06); no active plan or over a request limit needs approval
+ * (approvalUnderLimit, operator ruling 2026-12-09). A tool the
  * operator listed in `highRiskTools` is a setting they turned on, and it beats
  * that convenience default: the call needs a person's approval, denied when
  * nobody answers in time. Returns undefined for any other tool.
@@ -213,13 +214,47 @@ const DEGRADE_WHY_UNLINKED = "this install is not linked to an AxonFlow Hosted a
 const DEGRADE_WHY_PAYMENT = "this Hosted account has no active plan";
 const DEGRADE_WHY_LIMIT = "the Hosted plan reached a request limit";
 
-/** Run the call degraded over a request limit: warned once, logged every time. */
+/**
+ * Hosted over a request limit, or without an active plan (402): a governed
+ * tool call needs a person's approval instead of running (operator ruling
+ * 2026-12-09). The prompt carries the warning: the cause and the fix or reset
+ * time. Denied when nobody answers in time. Logged locally like every
+ * degraded call, and the warning is shown as before.
+ */
+function approvalUnderLimit(
+  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  detail: string,
+  full: string,
+  short: string,
+): BeforeToolCallResult {
+  noteDegraded({
+    kind: "limit",
+    detail: `${detail}; approval required`,
+    toolName: event.toolName,
+    statement: statementForLog(event.params),
+    sessionId: event.runId,
+    full,
+    short,
+  });
+  recordToolCallApprovalRequired();
+  return {
+    requireApproval: {
+      title: `AxonFlow: ${event.toolName} requires approval`,
+      description: `${full} ${event.toolName} needs your approval before it runs.`,
+      severity: "critical",
+      timeoutMs: 60_000,
+      timeoutBehavior: "deny",
+    },
+  };
+}
+
+/** Over a request limit: the call needs approval, with the warning; logged every time. */
 function degradeOverLimit(
   event: { toolName: string; params: Record<string, unknown>; runId?: string },
   config: AxonFlowPluginConfig,
   limitType: string,
   planLimit?: PlanLimit | null,
-): BeforeToolCallResult | undefined {
+): BeforeToolCallResult {
   // The stamp only words the warning (when the limit resets); it never
   // decides anything here, so a forged stamp cannot switch governance off.
   const stamp = readThrottleStamp();
@@ -233,17 +268,12 @@ function degradeOverLimit(
     planLimit,
     planLimit ? plausibleDeadline(planLimit.limitType, stamp) : null,
   );
-  noteDegraded({
-    kind: "limit",
-    detail: type,
-    toolName: event.toolName,
-    statement: statementForLog(event.params),
-    sessionId: event.runId,
-    full: planned?.full ?? limitMessage(type, deadline),
-    short: planned?.short ?? limitReminder(type, deadline),
-  });
-  recordToolCallAllowed();
-  return undefined;
+  return approvalUnderLimit(
+    event,
+    type,
+    planned?.full ?? limitMessage(type, deadline),
+    planned?.short ?? limitReminder(type, deadline),
+  );
 }
 
 /**
@@ -367,12 +397,12 @@ function approvalWithoutDecision(
  * approval (src/degraded-mode.ts).
  *
  * Not linked, or (Hosted) over a request limit (any 429, or a limit
- * envelope) or without an active plan (402): the call runs degraded, with a warning and a local log (operator ruling 2026-12-06).
+ * envelope) or without an active plan (402): a tool call needs a person's approval, with the warning, and is logged locally (operator ruling 2026-12-09). Not linked: the call runs with a warning and a local log (operator ruling 2026-12-06).
  *
  * When the check itself fails otherwise there is no decision (a read-only
  * tool still runs, logged; every block names how to disable the plugin):
  * - (self-hosted) payment required, or a monthly-limit answer: block. On
- *   Hosted, payment required degrades like a limit.
+ *   Hosted, payment required is handled like a limit (approval).
  * - any non-auth failure (unreachable, timeout, 5xx, malformed answer):
  *   requireApproval, unless the operator listed the tool in `failOpenTools`
  *   (then it runs ungoverned, with the one-time warning). `highRiskTools`
@@ -705,23 +735,13 @@ function decideBeforeToolCall(
         const reason = checkoutUrl !== null
           ? `AxonFlow Hosted governance needs an active plan. Complete checkout: ${checkoutUrl}`
           : "AxonFlow Hosted governance needs an active paid plan. Open the Hosted Portal to complete checkout.";
-        // Hosted: no active plan degrades like a limit (operator ruling
-        // 2026-12-06: never brick the client). The call gets no governance,
-        // not the paid product. Self-hosted keeps the block.
+        // Hosted: no active plan is handled like a limit: the call needs
+        // approval, with the warning (operator ruling 2026-12-09). It gets no
+        // governance, not the paid product. Self-hosted keeps the block.
         if (config.mode === "community-saas") {
           const highRisk = highRiskUnderDegrade(event, config, "limit", "payment_required", DEGRADE_WHY_PAYMENT);
           if (highRisk !== undefined) return highRisk;
-          noteDegraded({
-            kind: "limit",
-            detail: "payment_required",
-            toolName: event.toolName,
-            statement: statementForLog(event.params),
-            sessionId: event.runId,
-            full: paymentMessage(),
-            short: paymentReminder(),
-          });
-          recordToolCallAllowed();
-          return undefined;
+          return approvalUnderLimit(event, "payment_required", paymentMessage(), paymentReminder());
         }
         if (readOnlyRunsAnyway(event, reason, config)) return undefined;
         recordToolCallBlocked();
@@ -729,8 +749,8 @@ function decideBeforeToolCall(
       }
 
       // Over a request limit (the Hosted monthly allowance, or any other
-      // 429): the call runs degraded, with a warning and a local log, instead
-      // of being blocked or sent for approval (operator ruling 2026-12-06).
+      // 429): the call needs approval, with the limit warning, and is logged
+      // locally (operator ruling 2026-12-09).
       // Hosted only: a self-hosted operator's own limit is their policy, and
       // keeps its earlier handling (a monthly-limit answer blocks; any other
       // 429 is a failed check that needs approval).
@@ -853,7 +873,7 @@ function decideBeforeToolCall(
     }
 
     // The plugin's own answer for a recognised limit envelope is not a policy
-    // decision: the call runs degraded.
+    // decision: the call needs approval, as over any Hosted limit.
     if (config.mode === "community-saas" && check.governed_limit === true) {
       return degradeOverLimit(event, config, "", check.plan_limit);
     }
