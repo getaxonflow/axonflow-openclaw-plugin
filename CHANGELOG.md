@@ -19,6 +19,8 @@
   - a command that disables, uninstalls or removes the AxonFlow plugin, or changes its installed files;
   - re-linking it with `--replace`, `--unlink`, `--endpoint` or `--portal`;
   - anything that touches AxonFlow's own config or cache directory, or moves or removes the folders above them.
+
+  A file-writing tool is checked on every file it names: each path key, at the top level and in every `edits` entry, and every file an `apply_patch` patch adds, updates, deletes or moves to. A file write whose files cannot all be read needs approval: parameters or an `edits` entry that are not an object, a path that is not a string, a patch that is not a string, cannot be read or names no file, a patch over 1 MiB, or more than 256 files.
 - **A command the checks cannot read in time is asked, never allowed:**
   - a command over 64 KB (data here-document bodies not counted), or a word over 16 KB;
   - more than 128 brace lists;
