@@ -273,7 +273,7 @@ describe("axonflow_list_recent_decisions", () => {
   it("on a Free cap-hit (429) returns the limit facts and the public pricing URL, never server wording or a payment link", async () => {
     // The host still gets a structured "limit reached" result rather than a
     // generic error, but only facts: which limit, its numbers, when it
-    // resets, and at most https://getaxonflow.com/pricing/. The server's
+    // resets, and at most https://getaxonflow.com/saas-pricing/. The server's
     // wording (on older servers it sells a retired plan) and its buy_url
     // never reach the agent.
     const ref = makeClientRef();
@@ -306,7 +306,7 @@ describe("axonflow_list_recent_decisions", () => {
     expect(all).not.toContain("wording");
     expect(all).not.toContain("buy_url");
     expect(text).toContain("decision_list_size");
-    expect(text).toContain("https://getaxonflow.com/pricing/");
+    expect(text).toContain("https://getaxonflow.com/saas-pricing/");
     const details = result.details as Record<string, unknown>;
     expect(details).toEqual({
       upgrade_required: true,
@@ -314,7 +314,7 @@ describe("axonflow_list_recent_decisions", () => {
       tier: "Free",
       limit: 5,
       remaining: 0,
-      pricing_url: "https://getaxonflow.com/pricing/",
+      pricing_url: "https://getaxonflow.com/saas-pricing/",
     });
   });
 
@@ -570,7 +570,7 @@ describe("throttled agent-tool reply", () => {
     expect(result.isError).toBe(true);
     const text = result.content[0]?.text ?? "";
     expect(text).toContain(
-      "An AxonFlow hosted limit is active. Try again after the reported deadline. Plans: https://getaxonflow.com/pricing/",
+      "An AxonFlow hosted limit is active. Try again after the reported deadline. Plans: https://getaxonflow.com/saas-pricing/",
     );
     expect(text).not.toMatch(/\bPoC\b|pilot|design partner|production program/i);
     expect((result as { details?: Record<string, unknown> }).details?.["throttled"]).toBe(true);

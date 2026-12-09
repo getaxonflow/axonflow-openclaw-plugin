@@ -138,12 +138,12 @@ This table is the published declaration for user-facing environment variables. T
 
 Hosted has four plans. All are billed monthly; the paid plans carry a 14-day refund.
 
-| Plan | Price | Governed events | Requests/min | Seats | Audit retention | Cases |
+| Plan | Price (USD per month) | Governed events | Requests/min | Seats | Audit retention | Cases |
 |---|---|---|---|---|---|---|
 | Free | $0 | 1,000 per UTC day | 25 | 1 | 3 days | none |
-| Hosted Starter | $9.99 USD per month | 100,000 per month | 120 | 2 | 30 days | 100/month |
-| Hosted Team | $99.99 USD per month | 1,500,000 per month | 750 | 5 | 90 days | 2,000/month |
-| Hosted Scale | $499.99 USD per month | 10,000,000 per month | 5,000 | 25 | 365 days | 20,000/month |
+| Hosted Starter | $9.99 | 100,000 per month | 120 | 2 | 30 days | 100/month |
+| Hosted Team | $99.99 | 1,500,000 per month | 750 | 5 | 90 days | 2,000/month |
+| Hosted Scale | $499.99 | 10,000,000 per month | 5,000 | 25 | 365 days | 20,000/month |
 
 See [Hosted pricing](https://getaxonflow.com/saas-pricing/). The steps below apply to every paid plan.
 
@@ -632,7 +632,7 @@ More examples — content/social agents, data analysts, RAG pipelines, and named
 
 ## MCP tools available to your agent
 
-Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the agent's MCP server at `/api/v1/mcp-server`. These are served by the platform (not the plugin), so new tools become available to every plugin without a code change. Tool results come from the AxonFlow server the plugin is connected to; when a plan limit is hit, the plugin's agent tools pass on only validated limit facts (which limit, its numbers, when it resets, and the plan name when the server sends one) and a pricing link, never the server's wording or any value that fails validation. The link is the server's `upgrade_url` only when it is an `https://` getaxonflow.com address; otherwise it is https://getaxonflow.com/saas-pricing/ (https://getaxonflow.com/pricing/ from a server that sends no plan name).
+Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the agent's MCP server at `/api/v1/mcp-server`. These are served by the platform (not the plugin), so new tools become available to every plugin without a code change. Tool results come from the AxonFlow server the plugin is connected to; when a plan limit is hit, the plugin's agent tools pass on only validated limit facts (which limit, its numbers, when it resets, and the plan name when the server sends one) and a pricing link, never the server's wording or any value that fails validation. The link is the server's `upgrade_url` only when it is an `https://` getaxonflow.com address; otherwise it is https://getaxonflow.com/saas-pricing/.
 
 **Governance (6):** `check_policy`, `check_output`, `audit_tool_call`, `list_policies`, `get_policy_stats`, `search_audit_events`
 

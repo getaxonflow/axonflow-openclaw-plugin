@@ -35,6 +35,8 @@ STACK="${STACK:-}"
 # "Pro"; the plugin never branches on it).
 EXPECTED_WORDING="Hosted Starter replaces the daily limit with a monthly allowance"
 EXPECTED_BUY_URL="https://getaxonflow.com/pricing/"
+# The plugin's own upgrade line names the Hosted plans page, whatever the server sends (#225).
+EXPECTED_PLUGIN_URL="https://getaxonflow.com/saas-pricing/"
 
 UTC_TS=$(date -u +%Y%m%dT%H%M%SZ)
 EVIDENCE="$SCRIPT_DIR/EVIDENCE/$UTC_TS"
@@ -253,8 +255,8 @@ LOG_HAS_LINE=$(jq -r '[.messages[] | select(startswith("[AxonFlow] Free-tier lim
 [ "$LOG_HAS_LINE" -ge 1 ] || fail "logger did not receive the plugin's limit line (got $LOG_HAS_LINE matches)"
 LOG_HAS_WORDING=$(jq -r --arg w "$EXPECTED_WORDING" '[.messages[] | select(contains($w))] | length' "$DRIVER_OUT")
 [ "$LOG_HAS_WORDING" -eq 0 ] || fail "logger repeated the server's wording ($LOG_HAS_WORDING lines)"
-LOG_HAS_URL=$(jq -r --arg u "[AxonFlow] Upgrade: $EXPECTED_BUY_URL (Hosted Starter)" '[.messages[] | select(. == $u)] | length' "$DRIVER_OUT")
-[ "$LOG_HAS_URL" -ge 1 ] || fail "logger did not receive '[AxonFlow] Upgrade: $EXPECTED_BUY_URL (Hosted Starter)' (got $LOG_HAS_URL matches)"
+LOG_HAS_URL=$(jq -r --arg u "[AxonFlow] Upgrade: $EXPECTED_PLUGIN_URL (Hosted Starter)" '[.messages[] | select(. == $u)] | length' "$DRIVER_OUT")
+[ "$LOG_HAS_URL" -ge 1 ] || fail "logger did not receive '[AxonFlow] Upgrade: $EXPECTED_PLUGIN_URL (Hosted Starter)' (got $LOG_HAS_URL matches)"
 LOG_HAS_PRO=$(jq -r '[.messages[] | select(test("\\bPro\\b"))] | length' "$DRIVER_OUT")
 [ "$LOG_HAS_PRO" -eq 0 ] || fail "plugin output still mentions Pro ($LOG_HAS_PRO lines)"
 

@@ -14,7 +14,7 @@
 
 import type { ClientRef } from "./client-ref.js";
 import { AxonFlowHttpError, describeErrorBody, redactErrorBody } from "./axonflow-client.js";
-import { isRequestVolumeLimit, planLimitInfo, safePlanName, safeTimestamp } from "./upgrade-prompt.js";
+import { isRequestVolumeLimit, planLimitInfo, safePlanName, safeTimestamp, SAAS_PRICING_URL } from "./upgrade-prompt.js";
 
 interface ToolContent {
   type: "text";
@@ -503,8 +503,8 @@ export function buildGetTenantIdTool(
 // drift-tracked: any change to the agent-side schemas needs a
 // matching update here.
 
-/** Public pricing page: the only link a limit result ever carries. */
-export const PRICING_URL = "https://getaxonflow.com/pricing/";
+/** The Hosted plans page: the only link a limit result ever carries. */
+export const PRICING_URL = SAAS_PRICING_URL;
 
 /**
  * The facts of a limit envelope that may reach the agent: which limit, its

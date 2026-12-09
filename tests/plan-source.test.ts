@@ -211,7 +211,7 @@ describe("proxy tool results: limit facts only, never server upsell text", () =>
       remaining: 0,
       window: "rolling_7d",
       resets_at: "2099-12-31T23:59:59Z",
-      pricing_url: "https://getaxonflow.com/pricing/",
+      pricing_url: "https://getaxonflow.com/saas-pricing/",
     });
     expect(res.content[0]?.text).toContain("active_policies");
     expect(res.content[0]?.text).toContain("2099-12-31T23:59:59Z");
@@ -258,7 +258,7 @@ describe("features tools: a successful payload is passed on neutral too", () => 
       expect(all).not.toMatch(/raises|sales line|9\.99/);
       expect(all).not.toMatch(/"(wording|buy_url|upgrade_url|compare_url|tone|pricing|price_usd)"/);
       const d = res.details as Record<string, unknown>;
-      expect(d["pricing_url"]).toBe("https://getaxonflow.com/pricing/");
+      expect(d["pricing_url"]).toBe("https://getaxonflow.com/saas-pricing/");
       expect(d["included"]).toEqual({ audit_retention_days: 30, seats: 1 });
       expect(d["differentiators"]).toEqual([
         { id: "audit_retention", capability: "Audit retention", hosted_starter: "30 days" },

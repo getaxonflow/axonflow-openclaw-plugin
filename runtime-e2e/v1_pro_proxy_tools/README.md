@@ -50,7 +50,7 @@ helper on `AxonFlowClient`.
      `success: true` and `plan: "Hosted Starter"`.
    - `get_cost_estimate` returned `isError=true` with
      `details.limit_type === "feature_pro_only"` and
-     `details.pricing_url === "https://getaxonflow.com/pricing/"`, with no
+     `details.pricing_url === "https://getaxonflow.com/saas-pricing/"`, with no
      server wording or buy link in the result.
    - The upgrade-prompt logger received the plugin's own limit line, not
      the server's wording.
