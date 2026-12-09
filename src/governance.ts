@@ -23,6 +23,8 @@ import {
   recordProcessInput,
   shellInputProblem,
   SLOW_RULE,
+  isAskRule,
+  askRuleReason,
   SLOW_REASON,
   startCheckClock,
   stopCheckClock,
@@ -535,10 +537,12 @@ function beforeToolCallChecks(
   };
 }
 
-function slowApproval(): NonNullable<BeforeToolCallResult["requireApproval"]> {
+function slowApproval(rule: string = SLOW_RULE): NonNullable<BeforeToolCallResult["requireApproval"]> {
   return {
     title: "AxonFlow: approve a command it cannot check",
-    description: `This command needs your approval: it is ${SLOW_REASON}, so the local seatbelt could not read it.`,
+    description: rule === SLOW_RULE
+      ? `This command needs your approval: it is ${SLOW_REASON}, so the local seatbelt could not read it.`
+      : `This command needs your approval: it is ${askRuleReason(rule)}, so the local seatbelt cannot tell what it acts on.`,
     severity: "critical",
     timeoutMs: 60_000,
     timeoutBehavior: "deny",
@@ -585,13 +589,13 @@ function substitutedParamsCheck(
     };
   }
   const seatbelt = catastrophicReason(event.toolName, masked);
-  if (seatbelt === null || seatbelt === SLOW_RULE || seatbeltOff()) recordProcessInput(event.toolName, masked);
+  if (seatbelt === null || isAskRule(seatbelt) || seatbeltOff()) recordProcessInput(event.toolName, masked);
   if (seatbelt !== null && seatbeltOff()) {
     logDegraded({ kind: "seatbelt", detail: `redaction substitution: seatbelt off by ${seatbeltOffFile()}; would deny: ${seatbelt}`, toolName: event.toolName, statement, sessionId: event.runId });
-  } else if (seatbelt === SLOW_RULE) {
-    logDegraded({ kind: "seatbelt", detail: `redaction substitution: ${SLOW_REASON}`, toolName: event.toolName, statement, sessionId: event.runId });
+  } else if (seatbelt !== null && isAskRule(seatbelt)) {
+    logDegraded({ kind: "seatbelt", detail: `redaction substitution: ${askRuleReason(seatbelt)}`, toolName: event.toolName, statement, sessionId: event.runId });
     recordToolCallApprovalRequired();
-    return { params: masked, requireApproval: slowApproval() };
+    return { params: masked, requireApproval: slowApproval(seatbelt) };
   } else if (seatbelt !== null) {
     logDegraded({ kind: "seatbelt", detail: `redaction substitution: ${seatbelt}`, toolName: event.toolName, statement, sessionId: event.runId });
     recordToolCallBlocked();
@@ -636,7 +640,7 @@ function decideBeforeToolCall(
     // A process write the seatbelt lets through (or asks about: the person may
     // approve it) extends that session's unfinished line, which the next
     // write is read joined to.
-    if (seatbelt === null || seatbelt === SLOW_RULE || seatbeltOff()) recordProcessInput(event.toolName, event.params);
+    if (seatbelt === null || isAskRule(seatbelt) || seatbeltOff()) recordProcessInput(event.toolName, event.params);
     if (seatbeltOff()) {
       // Switched off by the person (~/.config/axonflow/seatbelt-off): every
       // call is logged while the file exists, naming what would be blocked.
@@ -647,18 +651,18 @@ function decideBeforeToolCall(
         statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
         sessionId: event.runId,
       });
-    } else if (seatbelt === SLOW_RULE) {
+    } else if (seatbelt !== null && isAskRule(seatbelt)) {
       // Too long or too complex to check in time: the person decides,
       // before any request (never an allow).
       logDegraded({
         kind: "seatbelt",
-        detail: SLOW_REASON,
+        detail: askRuleReason(seatbelt),
         toolName: event.toolName,
         statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
         sessionId: event.runId,
       });
       recordToolCallApprovalRequired();
-      return { requireApproval: slowApproval() };
+      return { requireApproval: slowApproval(seatbelt) };
     } else if (seatbelt !== null) {
       logDegraded({
         kind: "seatbelt",

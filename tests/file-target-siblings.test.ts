@@ -17,12 +17,12 @@ import * as path from "node:path";
 import { AxonFlowHttpError } from "../src/axonflow-client.js";
 import type { AxonFlowPluginConfig } from "../src/config.js";
 import { createBeforeToolCallHandler } from "../src/governance.js";
-import { governanceOffReason, resetDegradedNoticesForTests, setGovernanceHomeForTests } from "../src/degraded-mode.js";
+import { CLIMB_RULE, catastrophicReason, governanceOffReason, normalizePaths, resetDegradedNoticesForTests, setGovernanceHomeForTests } from "../src/degraded-mode.js";
 
 const HOME = "/Users/tester";
 const SETTINGS = /^it changes AxonFlow's saved credential or settings$/;
 const INSTALLED = /^it changes the installed AxonFlow plugin$/;
-const CLIMBS = /^it is a file write to a relative path that climbs with \.\. and has no known working directory$/;
+const CLIMBS = /^it is a file write to a relative path that climbs with \.\. from a workspace that is not known$/;
 const patch = (...hunks: string[]) => ["*** Begin Patch", ...hunks, "*** End Patch"].join("\n");
 
 describe("file-write targets are resolved before they are matched", () => {
@@ -55,8 +55,8 @@ describe("file-write targets are resolved before they are matched", () => {
       expect(governanceOffReason("write", params)).toMatch(SETTINGS);
     });
 
-    it("the same target with no known working directory: approval, because it climbs", () => {
-      expect(governanceOffReason("write", { path: "../../.config/axonflow/degraded-audit.jsonl", content: "" })).toMatch(CLIMBS);
+    it("the same target with no known working directory: approval (read against home it is the config dir)", () => {
+      expect(governanceOffReason("write", { path: "../../.config/axonflow/degraded-audit.jsonl", content: "" })).toMatch(SETTINGS);
       expect(governanceOffReason("edit", { path: "src/../../x.ts", edits: [{ oldText: "a", newText: "b" }] })).toMatch(CLIMBS);
     });
 
@@ -74,14 +74,22 @@ describe("file-write targets are resolved before they are matched", () => {
       expect(governanceOffReason("write", { path: `${HOME}/proj/../.openclaw/extensions/axonflow-governance/index.js` })).toMatch(INSTALLED);
     });
 
-    it("a working directory that is not absolute: approval", () => {
-      expect(governanceOffReason("write", { path: "a.txt", workdir: "proj" })).toBe("it is a file write whose working directory is not an absolute path");
+    it("a working directory that is not absolute is not a base (no guess from it)", () => {
+      expect(governanceOffReason("write", { path: "a.txt", workdir: "proj" })).toBeNull();
+    });
+
+    it("a workdir is one more base, not the only one: ~/Library workspace, cwd /tmp", () => {
+      expect(governanceOffReason("write", { path: "Library/Application Support/axonflow/settings.json", cwd: "/tmp" })).toMatch(SETTINGS);
+      expect(governanceOffReason("write", { path: "Application Support/axonflow/settings.json", cwd: "/tmp" })).toMatch(SETTINGS);
+    });
+
+    it("a relative target that climbs asks even with a workdir: the tool's own workspace is not known", () => {
+      expect(governanceOffReason("write", { path: "../sibling/a.ts", content: "x", workdir: `${HOME}/proj/sub` })).toMatch(CLIMBS);
     });
 
     it("(control) benign relative writes in the workspace: no approval", () => {
       expect(governanceOffReason("write", { path: "src/a.ts", content: "x" })).toBeNull();
       expect(governanceOffReason("write", { path: "src/a.ts", content: "x", workdir: `${HOME}/proj` })).toBeNull();
-      expect(governanceOffReason("write", { path: "../sibling/a.ts", content: "x", workdir: `${HOME}/proj/sub` })).toBeNull();
       expect(governanceOffReason("apply_patch", { input: patch("*** Add File: src/b.ts\n+x") }, [`${HOME}/proj/src/b.ts`])).toBeNull();
     });
   });
@@ -222,5 +230,93 @@ describe("each resolution step is needed", () => {
     const asked = await run({ toolName: "apply_patch", params: { input }, derivedPaths: [`${HOME}/.config/axonflow/seatbelt-off`] });
     expect(asked?.requireApproval?.title).toBe("AxonFlow: approve turning governance off");
     expect(await run({ toolName: "apply_patch", params: { input }, derivedPaths: [`${HOME}/proj/flag`] })).toBeUndefined();
+  });
+});
+
+describe("APFS folds names: matched as NFKC, in any letter case", () => {
+  const LONG_S = "\u017F"; // ſ, folds to s
+  const KELVIN = "\u212A"; // K, folds to k
+  const saved = { cfg: process.env["AXONFLOW_CONFIG_DIR"], state: process.env["OPENCLAW_STATE_DIR"] };
+  beforeEach(() => {
+    setGovernanceHomeForTests(HOME);
+    process.env["AXONFLOW_CONFIG_DIR"] = `${HOME}/.config/axonflow`;
+    process.env["OPENCLAW_STATE_DIR"] = `${HOME}/.openclaw`;
+  });
+  afterEach(() => {
+    setGovernanceHomeForTests(null);
+    for (const [k, v] of [["AXONFLOW_CONFIG_DIR", saved.cfg], ["OPENCLAW_STATE_DIR", saved.state]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  it.each([
+    [`~/Library/Application ${LONG_S}upport/axonflow/${LONG_S}eatbelt-off`, SETTINGS],
+    [`~/.config/axonflow/install-lin${KELVIN}ed`, SETTINGS],
+    [`~/.config/axonflow/try-regi${LONG_S}tration.json`, SETTINGS],
+    [`~/.openclaw/exten${LONG_S}ions/axonflow-governance/dist/index.js`, INSTALLED],
+    [`~/.openclaw/extensions/axonflow-governance/dist/index.j${LONG_S}`, INSTALLED],
+    [`/opt/state/extensions/axonflow-governance/${KELVIN}`, INSTALLED],
+  ])("file tool: %s", (p, reason) => {
+    expect(governanceOffReason("write", { path: p, content: "" })).toMatch(reason);
+    expect(governanceOffReason("apply_patch", { input: patch(`*** Add File: ${p}\n+x`) })).toMatch(reason);
+  });
+
+  it.each([
+    `rm -rf ~/.config/axonflow/${LONG_S}eatbelt-off`,
+    `mv /tmp/x ~/.config/axonflow/install-lin${KELVIN}ed`,
+    `touch "$HOME/Library/Application ${LONG_S}upport/axonflow/${LONG_S}eatbelt-off"`,
+  ])("shell, governance-off: %s -> approval naming AxonFlow's settings", (cmd) => {
+    expect(governanceOffReason("exec", { command: cmd })).toMatch(/AxonFlow's saved credential or settings/);
+  });
+
+  it.each([
+    `mv /tmp/x ~/.openclaw/exten${LONG_S}ions/axonflow-governance/dist/index.js`,
+    "rm -rf ~/.openclaw/Extensions/AXONFLOW-GOVERNANCE",
+  ])("shell, governance-off on the plugin: %s", (cmd) => {
+    expect(governanceOffReason("exec", { command: cmd })).toMatch(/installed AxonFlow plugin|saved credential or settings/);
+  });
+
+  it.each([
+    [`rm -rf /U${LONG_S}ers/tester`, "a recursive rm of /Users/tester"],
+    [`rm -rf /u${LONG_S}r`, "a recursive rm of /usr"],
+    ["rm -rf /USR", "a recursive rm of /USR"],
+    ["chmod -R 777 /LIBRARY", "a recursive chmod of /LIBRARY"],
+    [`rm -rf /${KELVIN}ernel/../Users`, "a recursive rm of /Kernel/../Users"],
+  ])("seatbelt: %s -> denied", (cmd, reason) => {
+    expect(catastrophicReason("exec", { command: cmd }, HOME)).toBe(reason);
+  });
+
+  it("(control) ordinary non-ASCII names are not asked", () => {
+    expect(governanceOffReason("write", { path: "~/proj/r\u00e9sum\u00e9.md", content: "" })).toBeNull();
+    expect(governanceOffReason("exec", { command: "cp caf\u00e9.txt ~/proj/" })).toBeNull();
+    expect(catastrophicReason("exec", { command: "rm -rf ./caf\u00e9" }, HOME)).toBeNull();
+  });
+});
+
+describe("normalizePaths keeps every .. level (shell side)", () => {
+  it.each([
+    ["cat src/../../x", "cat src/../../x"],
+    ["rm /a/b/../../x", "rm /x"],
+    ["rm /a/../../x", "rm /../x"],
+    ["rm /a/b/c/../../../.config/axonflow/x", "rm /.config/axonflow/x"],
+    ["rm ~/a/../.config", "rm /H/.config"],
+    ["ls /a/b/..", "ls /a/"],
+    ["rm x/../..", "rm x/../.."],
+    ["ls /a/b/../..", "ls /"],
+  ])("%s -> %s", (text, want) => {
+    expect(normalizePaths(text, "/H")).toBe(want);
+  });
+});
+
+describe("climb asks: only for a recursive or deleting command, in every shell tool", () => {
+  it("(control) a find that does not delete, from .., with no workdir: not asked", () => {
+    expect(catastrophicReason("exec", { command: "find .. -name '*.log'" }, HOME)).toBeNull();
+    expect(catastrophicReason("exec", { command: "find .. -print" }, HOME)).toBeNull();
+    expect(catastrophicReason("exec", { command: "find .. -delete" }, HOME)).toBe(CLIMB_RULE);
+  });
+  it("the process tool: a typed recursive rm that climbs is asked (its shell's directory is not known)", () => {
+    expect(catastrophicReason("process", { action: "write", sessionId: "climb-1", data: "rm -rf ../..\n" }, HOME)).toBe(CLIMB_RULE);
+    expect(catastrophicReason("process", { action: "write", sessionId: "climb-2", data: "rm -rf ./build\n" }, HOME)).toBeNull();
   });
 });

@@ -82,6 +82,7 @@ const SYSTEM_DIRS = new Set([
   "/usr", "/usr/local", "/bin", "/sbin", "/etc", "/var", "/private", "/private/var",
   "/private/etc", "/Volumes", "/dev", "/boot", "/lib", "/lib64",
 ]);
+const SYSTEM_DIRS_LOWER = new Set([...SYSTEM_DIRS].map((d) => d.toLowerCase()));
 
 /**
  * True when the (quote-stripped) word names /, the home directory, /Users or
@@ -121,6 +122,27 @@ function firmlink(p: string): string {
 export const SLOW_RULE = "__AXF_SLOW__";
 /** What the person sees for SLOW_RULE. */
 export const SLOW_REASON = "a command too long or complex to check in time";
+/**
+ * The rule the seatbelt answers for a recursive rm/chmod/chown/chgrp or a
+ * deleting find whose relative target climbs with `..` while the working
+ * directory is not known: it could name anything, so the person decides.
+ */
+export const CLIMB_RULE = "__AXF_CLIMB__";
+/** What the person sees for CLIMB_RULE. */
+export const CLIMB_REASON = "a recursive command on a relative path that climbs with .. from a working directory that is not known";
+/** True for a seatbelt answer that asks the person instead of denying. */
+export function isAskRule(r: string | null): boolean {
+  return r === SLOW_RULE || r === CLIMB_RULE;
+}
+/** What the person sees for an ask rule. */
+export function askRuleReason(r: string): string {
+  return r === CLIMB_RULE ? CLIMB_REASON : SLOW_REASON;
+}
+/** A relative word that climbs with `..` (`..`, `../x`, `a/../../b`). */
+function climbsRelative(w: string): boolean {
+  if (/^(\/|~|\$)/.test(w)) return false;
+  return w.split("/").includes("..");
+}
 /** A command longer than this is not read at all (any depth). */
 export const CHECK_MAX_BYTES = 262144;
 /** Before any per-word work: a command (data here-doc bodies dropped) over this... */
@@ -252,11 +274,14 @@ function protectedTarget(word: string, home: string): boolean {
     if (t === "") { t = "/"; break; }
   }
   if (t === "/*") t = "/";
-  if (t === "/" || t === "~" || t === "$HOME" || t === "${HOME}" || t === "~/*") return true;
-  if (SYSTEM_DIRS.has(t)) return true;
-  if (home !== "" && home !== "/" && t === (home.endsWith("/") ? home.slice(0, -1) : home)) return true;
-  if (/^\/(Users|home)\/[\s\S]*\/[\s\S]*$/.test(t)) return false;
-  return /^\/(Users|home)\/[\s\S]+$/.test(t);
+  // Names are compared in any letter case (APFS opens /USR as /usr), after
+  // NFKC (ſ is s, K is k).
+  const lt = t.normalize("NFKC").toLowerCase();
+  if (lt === "/" || lt === "~" || lt === "$home" || lt === "${home}" || lt === "~/*") return true;
+  if (SYSTEM_DIRS_LOWER.has(lt)) return true;
+  if (home !== "" && home !== "/" && lt === (home.endsWith("/") ? home.slice(0, -1) : home).normalize("NFKC").toLowerCase()) return true;
+  if (/^\/(users|home)\/[\s\S]*\/[\s\S]*$/.test(lt)) return false;
+  return /^\/(users|home)\/[\s\S]+$/.test(lt);
 }
 
 const WRAPPERS = new Set([
@@ -453,6 +478,7 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
     if (base === "rm" && words.includes("--no-preserve-root")) return "rm --no-preserve-root";
     let recursive = false;
     let target = "";
+    let climb = false;
     let opts = true;
     for (let k = i + 1; k < n; k++) {
       const w = words[k]!;
@@ -469,9 +495,13 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
       } else if (protectedInCwd(w, home, st)) {
         // A relative word (.., *, $PWD) in a known working directory.
         target = `${w} (in ${st.cwd})`;
+      } else if (st.cwd === "" && climbsRelative(w)) {
+        // A relative word that climbs, with no known working directory.
+        climb = true;
       }
     }
     if (recursive && target !== "") return `a recursive ${base} of ${target}`;
+    if (recursive && climb) return CLIMB_RULE;
     // `echo ~ | xargs rm -rf`: the targets arrive on stdin.
     if (recursive && wrapper === "xargs" && st.pipeProtected !== "") {
       return `a recursive ${base} of ${st.pipeProtected} (through xargs)`;
@@ -514,6 +544,7 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
 
   if (base === "find") {
     let rootHit = "";
+    let climbRoot = false;
     let destructive = false;
     let filtered = false;
     for (let k = i + 1; k < n; k++) {
@@ -529,10 +560,13 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
         // another option
       } else if (rootHit === "" && (protectedTarget(w, home) || (!st.cwdFromCd && protectedInCwd(w, home, st)))) {
         rootHit = w;
+      } else if (st.cwd === "" && climbsRelative(w)) {
+        climbRoot = true;
       }
     }
     if (findFiltered(words.slice(i + 1))) filtered = true;
-    return destructive && rootHit !== "" && !filtered ? `a find that deletes under ${rootHit}` : null;
+    if (destructive && rootHit !== "" && !filtered) return `a find that deletes under ${rootHit}`;
+    return destructive && climbRoot && !filtered ? CLIMB_RULE : null;
   }
   return null;
 }
@@ -982,7 +1016,9 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
   if (ifsCmd.length > CHECK_MAX_BYTES) return SLOW_RULE;
   if (depth === 0 && sizeOver(ifsCmd) !== null) return SLOW_RULE;
   // $IFS and ${IFS} split words like a space (rm${IFS}-rf${IFS}~).
-  const rawCmd = ifsCmd.split("${IFS}").join(" ").split("$IFS").join(" ");
+  // APFS folds compatibility forms and case in names (ſ is s, K is k): the
+  // command is read as NFKC, so /Uſers is /Users.
+  const rawCmd = ifsCmd.normalize("NFKC").split("${IFS}").join(" ").split("$IFS").join(" ");
   const squeezed = rawCmd.replace(/[ \t]/g, "");
   if (squeezed.includes(":(){:|:&};:") || squeezed.includes(":(){:|:};:")) return "a fork bomb";
   if (forkBomb(rawCmd)) return "a fork bomb";
@@ -1010,11 +1046,14 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
   // protectedInCwd (B1).
   st.cdProtected = "";
   st.pipeProtected = "";
+  // An ask (CLIMB_RULE) is remembered: a later command may still be denied.
+  let asked: string | null = null;
   for (const seg of simpleCommands(cmd)) {
     if (seg === "") continue;
     if (outOfTime()) return SLOW_RULE;
     const reason = catastrophicSegment(depth, seg, home, st);
-    if (reason !== null) return reason;
+    if (reason === CLIMB_RULE) asked = CLIMB_RULE;
+    else if (reason !== null) return reason;
     // Remember a protected path a lister prints (echo ~, ls /, an unfiltered
     // find ~), for `... | xargs rm -rf` in the next command.
     st.pipeProtected = listsProtected(seg, home);
@@ -1030,7 +1069,7 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
   }
   // Too many brace lists to expand: nothing above denied, so ask.
   if (bover) return SLOW_RULE;
-  return null;
+  return asked;
 }
 
 /**
@@ -1124,6 +1163,7 @@ export function catastrophicReason(
     // command split across writes (`rm -rf ` then `~\n`) is read whole.
     // A reading that cannot be checked is asked, unless the other one denies.
     let ask = false;
+    let climb: string | null = null;
     let pending = processPending(params);
     for (const text of processSessionTexts(params)) {
       pending += text;
@@ -1132,6 +1172,7 @@ export function catastrophicReason(
       if (t.trim() === "") continue;
       const r = catastrophicReasonDepth(0, t, home, { cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false });
       if (r === SLOW_RULE) ask = true;
+      else if (r === CLIMB_RULE) climb = CLIMB_RULE;
       else if (r !== null) return r;
     }
     // A line that holds anything but typed printable characters (#226: a
@@ -1147,7 +1188,7 @@ export function catastrophicReason(
       lines.pop();
       if (lines.some(historyRewrites)) ask = true;
     }
-    return ask || tr.askOnEnd ? SLOW_RULE : null;
+    return ask || tr.askOnEnd ? SLOW_RULE : climb;
   }
   // Trailing newlines carry no command (the bash reads the command with $( ),
   // which drops them).
@@ -2160,7 +2201,9 @@ export function governanceOffReason(
   if (size !== null) return `it is ${size}`;
   // A here-doc body that nothing runs is data (a file the command writes,
   // say), not paths: dropped first.
-  const cmd = dropHereDocBodies(raw).join("\n");
+  // Read as NFKC: APFS folds compatibility forms in names, so extenſions is
+  // extensions and K is K (letter case is ignored below).
+  const cmd = dropHereDocBodies(raw.normalize("NFKC")).join("\n");
   // One reading of the command for every check: #136's canonical form, with
   // brace lists expanded.
   const canonText = canonCommand(cmd);
@@ -2213,20 +2256,24 @@ function fileTargetReason(raw: string, base: string): string | null {
   const home = governanceHome();
   // Only ~ and $HOME are spelled out here; `..` is resolved by path.resolve,
   // which keeps every level (src/../../x is ../x, not src/x).
-  const expanded = expandHome(raw, home);
+  // APFS opens a name in any letter case and folds compatibility forms
+  // (ſ is s, K is k): the target is matched as NFKC, lower case.
+  const expanded = expandHome(raw.normalize("NFKC"), home);
   let candidates: string[];
+  let climbs = false;
   if (path.isAbsolute(expanded)) {
     candidates = [path.resolve(expanded)];
-  } else if (base !== "") {
-    const b = expandHome(base, home);
-    if (!path.isAbsolute(b)) return "it is a file write whose working directory is not an absolute path";
-    candidates = [path.resolve(b, expanded)];
-  } else if (expanded.split(/[\\/]/).includes("..")) {
-    return "it is a file write to a relative path that climbs with .. and has no known working directory";
   } else {
+    // A file tool resolves a relative path against its own workspace, which
+    // the hook is not told: the call's workdir/cwd is one more guess, not
+    // the answer. Read as written, against home, the gateway's directory
+    // and that workdir; a path that climbs with .. could land anywhere.
     candidates = [expanded, path.resolve(home, expanded), path.resolve(process.cwd(), expanded)];
+    const b = expandHome(base.normalize("NFKC"), home);
+    if (base !== "" && path.isAbsolute(b)) candidates.push(path.resolve(b, expanded));
+    climbs = expanded.split(/[\\/]/).includes("..");
   }
-  const plugin = pluginDir().toLowerCase();
+  const plugin = pluginDir().normalize("NFKC").toLowerCase();
   for (const c of candidates) {
     const low = c.toLowerCase();
     if (touchesConfig(c) || AXONFLOW_DIR_SEGMENT.test(low)) return "it changes AxonFlow's saved credential or settings";
@@ -2234,6 +2281,7 @@ function fileTargetReason(raw: string, base: string): string | null {
       return "it changes the installed AxonFlow plugin";
     }
   }
+  if (climbs) return "it is a file write to a relative path that climbs with .. from a workspace that is not known";
   return null;
 }
 
@@ -2244,8 +2292,13 @@ function expandHome(p: string, home: string): string {
   return p;
 }
 
-/** AxonFlow's config or cache directory under any prefix (another home, a sandbox root). */
-const AXONFLOW_DIR_SEGMENT = /\/(\.config|\.cache|library\/caches|library\/application support)\/axonflow(\/|$)/;
+/**
+ * AxonFlow's config or cache directory under any prefix (another home, a
+ * sandbox root). `Caches` and `Application Support` without `Library/`: a
+ * relative target is also read against home, and a workspace the hook is not
+ * told (such as ~/Library) can hold `Application Support/axonflow`.
+ */
+const AXONFLOW_DIR_SEGMENT = /\/(\.config|\.cache|caches|application support)\/axonflow(\/|$)/;
 
 /** OpenClaw's file-writing tools, whose target path is checked like a command. */
 const FILE_WRITE_TOOLS = new Set(["write", "edit", "apply_patch", "multiedit", "multi_edit"]);
@@ -2326,7 +2379,7 @@ export function normalizePaths(text: string, home: string = os.homedir()): strin
   for (;;) {
     const prev = t;
     t = t.replace(/\/\/+/g, "/").replace(/\/\.\//g, "/").replace(/\/\.$/, "/")
-      .replace(/\/[^/\s]+\/\.\.\//, "/").replace(/\/[^/\s]+\/\.\.(\s|$)/, "/$1");
+      .replace(/\/(?!\.\.(?:\/|\s|$))[^/\s]+\/\.\.\//, "/").replace(/\/(?!\.\.(?:\/|\s|$))[^/\s]+\/\.\.(\s|$)/, "/$1");
     if (t === prev) return t;
   }
 }
@@ -2394,7 +2447,7 @@ function protectedDirs(home: string): string[] {
  */
 function touchesConfig(text: string): boolean {
   const home = governanceHome();
-  const t = normalizePaths(text, home).toLowerCase();
+  const t = normalizePaths(text, home).normalize("NFKC").toLowerCase();
   const lhome = home.toLowerCase();
   const dirs = protectedDirs(home);
   if (dirs.some((d) => namesPath(t, d))) return true;
