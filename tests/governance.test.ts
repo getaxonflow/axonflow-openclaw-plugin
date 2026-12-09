@@ -647,6 +647,28 @@ describe("createBeforeToolCallHandler", () => {
     expect(result?.blockReason).toContain("openclaw plugins disable axonflow-governance");
   });
 
+  it("self-hosted: names the plan on a monthly-limit block when the server sends plan_display_name", async () => {
+    const client = mockClient({});
+    (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
+      new AxonFlowHttpError(429, "Too Many Requests", {
+        error: "hosted_monthly_limit_reached",
+        plan: "hosted_scale",
+        plan_display_name: "Hosted\u001b[2J Scale",
+        limit: 10000000,
+        period_resets_at: "2099-07-01T00:00:00Z",
+        upgrade_url: "https://evil.example/pay",
+      }, "check-input"),
+    );
+    const handler = createBeforeToolCallHandler({ current: client }, baseConfig({ onError: "allow" as const }));
+
+    const result = await handler({ toolName: "payments_refund", params: {}, toolCallId: "call-plan" });
+
+    expect(result?.block).toBe(true);
+    expect(result?.blockReason?.startsWith(
+      "AxonFlow: Your Hosted2J Scale plan reached its limit (monthly governed-event allowance, limit 10000000). Governed tool calls pause until 2099-07-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/ ",
+    )).toBe(true);
+  });
+
   it("blocks on AUTH error when onError=block (default) — operator fixable (#1545)", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(

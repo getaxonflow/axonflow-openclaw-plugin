@@ -19,6 +19,7 @@ import {
   buildListHostedStarterFeaturesTool,
   HOSTED_STARTER_FEATURES_MCP_TOOL,
   LEGACY_FEATURES_MCP_TOOL,
+  PRICING_URL,
 } from "../src/agent-tools.js";
 import { AxonFlowClient, AxonFlowHttpError } from "../src/axonflow-client.js";
 import type { ClientRef } from "../src/client-ref.js";
@@ -573,5 +574,88 @@ describe("throttled agent-tool reply", () => {
     );
     expect(text).not.toMatch(/\bPoC\b|pilot|design partner|production program/i);
     expect((result as { details?: Record<string, unknown> }).details?.["throttled"]).toBe(true);
+  });
+});
+
+describe("agent-tool limit text without a plan name (R3 hardening)", () => {
+  it("prints neither an unchecked reset time nor a huge limit", async () => {
+    const ref = makeClientRef();
+    for (const [limit, resets_at] of [
+      [1e300, "2027-01-01T" + ":".repeat(1024 * 1024) + "Z"],
+      [Number.MAX_SAFE_INTEGER + 2, "9999-99-99T99:99:99Z"],
+      [-1, "2027-01-01T:Z"],
+    ] as const) {
+      const envelope = {
+        error: "limit",
+        limit_type: "active_policies",
+        tier: "Free",
+        limit,
+        remaining: 0,
+        resets_at,
+        upgrade: { tier: "HostedStarter", wording: "W", compare_url: "c", buy_url: "b" },
+      } as V1RateLimitEnvelope;
+      jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({ kind: "envelope", envelope });
+      const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+      const text = JSON.stringify(result.content);
+      expect(text.length).toBeLessThan(400);
+      expect(text).not.toContain("It resets at");
+      expect(text).not.toContain("e+");
+      expect(text).toContain("(active_policies)");
+    }
+  });
+});
+
+describe("agent-tool limit text on Hosted without a plan name (#224 R3)", () => {
+  const envelopeOf = (limit_type: V1RateLimitEnvelope["limit_type"]): V1RateLimitEnvelope => ({
+    error: "Free tier limit. Upgrade to Pro.",
+    limit_type,
+    tier: "Free",
+    limit: 1000,
+    remaining: 0,
+    resets_at: "2099-06-16T00:00:00Z",
+    upgrade: { tier: "HostedStarter", wording: "W", compare_url: "c", buy_url: "b" },
+  } as V1RateLimitEnvelope);
+
+  const run = async (hosted: boolean | null, limit_type: V1RateLimitEnvelope["limit_type"]) => {
+    const ref = makeClientRef();
+    if (hosted !== null) jest.spyOn(ref.current, "isHosted").mockReturnValue(hosted);
+    jest.spyOn(ref.current, "callMCPTool").mockResolvedValue({ kind: "envelope", envelope: envelopeOf(limit_type) });
+    const result = await buildListHostedStarterFeaturesTool(ref).execute("call-1", {});
+    return (result.content[0] as { text: string }).text.replace(/^Error: /, "");
+  };
+
+  it("a request limit: not governing until it resets, never Free-tier", async () => {
+    for (const lt of ["daily_quota", "per_minute"] as const) {
+      expect(await run(true, lt)).toBe(
+        `AxonFlow: a Hosted limit was reached (${lt}, limit 1000). AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally. It resets at 2099-06-16T00:00:00Z. Plans: ${PRICING_URL}`,
+      );
+    }
+  });
+
+  it("a feature or count limit: a Hosted plan limit was reached, never says governance stopped", async () => {
+    for (const lt of ["active_policies", "hitl_approvals_window", "feature_pro_only", "decision_list_size"] as const) {
+      const text = await run(true, lt);
+      expect(text).toBe(`AxonFlow: a Hosted plan limit was reached (${lt}, limit 1000). It resets at 2099-06-16T00:00:00Z. Plans: ${PRICING_URL}`);
+      expect(text).not.toMatch(/Free-tier|not governing|pause/);
+    }
+  });
+
+  it("the decisions tool reads the mode too", async () => {
+    const ref = makeClientRef();
+    jest.spyOn(ref.current, "isHosted").mockReturnValue(true);
+    jest.spyOn(ref.current, "listRecentDecisionsStrict").mockResolvedValue({ kind: "envelope", envelope: envelopeOf("decision_list_size") });
+    const result = await buildListRecentDecisionsTool(ref).execute("call-1", { limit: 10 });
+    expect((result.content[0] as { text: string }).text).toMatch(/^AxonFlow: a Hosted plan limit was reached \(decision_list_size, limit 1000\)\./);
+  });
+
+  it("self-hosted keeps the earlier wording", async () => {
+    expect(await run(false, "daily_quota")).toMatch(/^AxonFlow Free-tier limit reached \(daily_quota, limit 1000\)\./);
+    expect(await run(null, "daily_quota")).toMatch(/^AxonFlow Free-tier limit reached/);
+  });
+
+  it("a client in community-saas mode reports Hosted", () => {
+    const hostedClient = new AxonFlowClient({ endpoint: "https://try.getaxonflow.com", clientId: "c", clientSecret: "s", mode: "community-saas" } as never);
+    expect(hostedClient.isHosted()).toBe(true);
+    expect(makeClientRef().current.isHosted()).toBe(false);
   });
 });

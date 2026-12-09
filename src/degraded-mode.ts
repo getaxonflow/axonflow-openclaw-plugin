@@ -30,6 +30,7 @@ import * as path from "node:path";
 import { realHome } from "./env-injection.js";
 
 import { axonflowCacheDir, axonflowConfigDir } from "./cache-dir.js";
+import { isRequestVolumeLimit, type PlanLimit } from "./upgrade-prompt.js";
 import { VERSION } from "./version.js";
 
 /**
@@ -2534,6 +2535,24 @@ export function limitMessage(limitType: string, deadlineMs: number | null): stri
 
 export function limitReminder(limitType: string, deadlineMs: number | null): string {
   return `AxonFlow governance is still OFF until ${limitResetText(limitType, deadlineMs)} (${safeLimitType(limitType)}).`;
+}
+
+/**
+ * The degraded-mode warning that names the Hosted plan, for a request limit
+ * whose answer carried a usable plan_display_name (every field in `info` is
+ * already validated). Null otherwise: the caller keeps limitMessage and
+ * limitReminder.
+ */
+export function planLimitWarning(
+  info: PlanLimit | null | undefined,
+  deadlineMs: number | null,
+): { full: string; short: string } | null {
+  if (!info || !isRequestVolumeLimit(info.limitType)) return null;
+  const until = info.reset ?? limitResetText(info.limitType, deadlineMs);
+  return {
+    full: `AxonFlow: Your ${info.plan} plan reached its limit (${info.fact}). AxonFlow is not governing calls until ${until} or an upgrade: ${info.upgradeUrl}. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ${degradedLogPath()}.`,
+    short: `AxonFlow is still not governing calls until ${until} or an upgrade (your ${info.plan} plan reached its limit).`,
+  };
 }
 
 /**

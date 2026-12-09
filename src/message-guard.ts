@@ -6,6 +6,7 @@
  * or redact sensitive content.
  */
 
+import { AxonFlowHttpError } from "./axonflow-client.js";
 import type { ClientRef } from "./client-ref.js";
 import type { AxonFlowPluginConfig } from "./config.js";
 import {
@@ -28,6 +29,7 @@ import { installWasLinked, relinkMessage } from "./install-linked.js";
 import {
   limitMessage,
   limitReminder,
+  planLimitWarning,
   errorText,
   limitStampGates,
   logDegraded,
@@ -38,21 +40,28 @@ import {
   unlinkedMessage,
   unlinkedReminder,
 } from "./degraded-mode.js";
-import { readThrottleStamp } from "./upgrade-prompt.js";
+import { planLimitInfo, readThrottleStamp, type PlanLimit } from "./upgrade-prompt.js";
 import { currentInjectedEnv, injectedEnvMessage } from "./env-injection.js";
 
 /** An outbound message sent unscanned over a request limit: warned once, logged every time. */
-function sendOverLimit(content: string, limitType: string): undefined {
+function sendOverLimit(content: string, limitType: string, planLimit?: PlanLimit | null): undefined {
   // The stamp only words the warning; it never decides anything.
   const type = limitType || "rate_limited";
-  const deadline = plausibleDeadline(type, readThrottleStamp());
+  const stamp = readThrottleStamp();
+  const deadline = plausibleDeadline(type, stamp);
+  // A server that names the plan gets the plan-named warning (validated
+  // fields only); an older one keeps the earlier wording.
+  const planned = planLimitWarning(
+    planLimit,
+    planLimit ? plausibleDeadline(planLimit.limitType, stamp) : null,
+  );
   noteDegraded({
     kind: "limit",
     detail: type,
     toolName: "message_sending",
     statement: content,
-    full: limitMessage(type, deadline),
-    short: limitReminder(type, deadline),
+    full: planned?.full ?? limitMessage(type, deadline),
+    short: planned?.short ?? limitReminder(type, deadline),
   });
   return undefined;
 }
@@ -175,7 +184,12 @@ function messageSendingChecks(
       // unscanned, warned and logged locally (operator ruling 2026-12-06). A
       // self-hosted operator's own limit keeps its earlier handling.
       if (config.mode === "community-saas" && isAxonFlowRequestLimit(err)) {
-        return sendOverLimit(event.content, requestLimitType(err));
+        const limitType = requestLimitType(err);
+        return sendOverLimit(
+          event.content,
+          limitType,
+          err instanceof AxonFlowHttpError ? planLimitInfo(err.responseBody, limitType) : null,
+        );
       }
       // Hosted, no active plan (402): sent unscanned, warned and logged, like
       // a limit. Self-hosted keeps the cancel.
@@ -221,7 +235,7 @@ function messageSendingChecks(
     // The plugin's own answer for a recognised limit envelope is not a
     // decision: the message goes out unscanned, warned and logged.
     if (config.mode === "community-saas" && check.governed_limit === true) {
-      return sendOverLimit(event.content, "");
+      return sendOverLimit(event.content, "", check.plan_limit);
     }
 
     if (!check.allowed) {

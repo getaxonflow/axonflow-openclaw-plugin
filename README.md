@@ -13,7 +13,7 @@
 > **Rolling this plugin out for a real team or production workflow?**
 >
 > Choose the path that fits:
-> - **Hosted Starter:** $9.99/month; [verify your email and start secure Checkout](https://getaxonflow.com/saas-pricing/), then link this OpenClaw installation through the Portal
+> - **Hosted:** Free, or Hosted Starter ($9.99/month), Hosted Team ($99.99/month) or Hosted Scale ($499.99/month); [see the plans, verify your email and start secure Checkout](https://getaxonflow.com/saas-pricing/), then link this OpenClaw installation through the Portal
 > - **Free self-hosted:** Community Edition on infrastructure you operate
 
 ---
@@ -96,7 +96,7 @@ Until a fresh Hosted install loads a linked credential, governance is off: tool 
 | After linking: governed tool audit records include tool name, tool input (top-level string values are truncated after 500 characters; nested values are not truncated), up to 500 characters of the serialized result, error text when present, and duration | — |
 | (Separately, to `checkpoint.getaxonflow.com`: the usage heartbeat with plugin version, OS, runtime, instance ID and, as `org_id`, your Hosted tenant ID. See [Telemetry](#telemetry).) | Files outside the OpenClaw runtime |
 
-Hosted Starter includes the governance foundation and a Hosted case Portal. The verified account shows its exact governed-event, case, seat, integration, retention, and burst limits before purchase and through billing status. Higher volume, additional integrations, longer retention, production financial actions, and contractual controls are part of [AxonFlow Enterprise](https://docs.getaxonflow.com/docs/deployment/community-to-enterprise-migration/); contact [hello@getaxonflow.com](mailto:hello@getaxonflow.com). Read the [Community SaaS documentation](https://docs.getaxonflow.com/docs/deployment/community-saas/) for the data boundary and current limits.
+The paid Hosted plans include the governance foundation and a Hosted case Portal. The verified account shows its plan's limits before purchase and through billing status. Larger deployments, production financial actions, and contractual controls are part of [AxonFlow Enterprise](https://docs.getaxonflow.com/docs/deployment/community-to-enterprise-migration/); contact [hello@getaxonflow.com](mailto:hello@getaxonflow.com). Read the [Community SaaS documentation](https://docs.getaxonflow.com/docs/deployment/community-saas/) for the data boundary and current limits.
 
 ### Air-gapped: zero outbound
 
@@ -119,7 +119,7 @@ The plugin recognizes the following environment variables. All are optional with
 | `AXONFLOW_TELEMETRY=off` | Disables the 7-day usage heartbeat to `checkpoint.getaxonflow.com`. Accepted off-values: `off`, `0`, `false`, `no`. |
 | `AXONFLOW_COMMUNITY_SAAS=0` | Disables Hosted bootstrap entirely. With no explicit self-hosted endpoint, governance is off until the client is linked: calls run unchecked, warned and logged locally. Set `pluginConfig.endpoint` (or `AXONFLOW_ENDPOINT`) for self-hosted enforcement. Accepted off-values: `0`, `false`, `off`, `no`. |
 | `AXONFLOW_LEGACY_AUTO_REGISTER` | Obsolete Hosted flag. Setting it cannot create or renew an anonymous Hosted credential; link the client through the Portal instead. |
-| `AXONFLOW_CACHE_DIR` | Overrides the per-user cache dir (telemetry stamp, rate-limit backoff, free-tier throttle + upgrade-prompt stamps). Defaults to `$XDG_CACHE_HOME/axonflow` (Linux), `~/Library/Caches/axonflow` (macOS), `%LOCALAPPDATA%\axonflow` (Windows). |
+| `AXONFLOW_CACHE_DIR` | Overrides the per-user cache dir (telemetry stamp, rate-limit backoff, hosted-limit throttle + upgrade-prompt stamps). Defaults to `$XDG_CACHE_HOME/axonflow` (Linux), `~/Library/Caches/axonflow` (macOS), `%LOCALAPPDATA%\axonflow` (Windows). |
 | `AXONFLOW_CONFIG_DIR` | Overrides the per-user config dir (Community-SaaS registration file, disclosure stamp, plugin runtime-state record read by `axonflow-openclaw-status`). Defaults to OS conventions: `$XDG_CONFIG_HOME/axonflow` (Linux), `~/Library/Application Support/axonflow` (macOS), `%APPDATA%\axonflow` (Windows). |
 | `AXONFLOW_LICENSE_TOKEN` | Retired. Since 2.11.0 the plugin ignores it and sends no licence token; plugin init and `axonflow-openclaw-status` note that it is still set so you can remove it. Hosted Starter is resolved from your linked account. |
 | `AXONFLOW_USER_TOKEN` | Per-user authorization token forwarded on every governed request via the `X-User-Token` header, giving this developer a **validated** `{identity, role}` on the AxonFlow fleet plane: role-scoped reads return the developer's own rows, and audit attribution keys on the token's canonical email — beating the forgeable `userEmail` label — on the planes that consume the header (the MCP tools at `/api/v1/mcp-server` and the audit/decisions/overrides REST surface; the `check-input`/`check-output` hook plane keeps client-scoped attribution on current platforms). Minted by an org admin via the AxonFlow user-token mint API; delivered via managed settings/MDM. Resolution order: `pluginConfig.userToken` wins over this env var, which wins over the `0600` provisioning file `~/.config/axonflow/user-token.json` (a cross-plugin path shared with the other AxonFlow plugins). A malformed value is dropped with a warning — never sent — and resolution falls through to the next source. Unset (default): no header is sent; requests are byte-identical to v2.6.x. |
@@ -136,7 +136,16 @@ This table is the published declaration for user-facing environment variables. T
 <a id="link-your-hosted-account"></a>
 ## Activate Hosted Starter
 
-Hosted Starter is **$9.99 USD per month**. Self-serve enrollment is open: the verified account shows the current governed-event, case, seat, integration, retention, and burst allowances before purchase.
+Hosted has four plans. All are billed monthly; the paid plans carry a 14-day refund.
+
+| Plan | Price | Governed events | Requests/min | Seats | Audit retention | Cases |
+|---|---|---|---|---|---|---|
+| Free | $0 | 1,000 per UTC day | 25 | 1 | 3 days | none |
+| Hosted Starter | $9.99 USD per month | 100,000 per month | 120 | 2 | 30 days | 100/month |
+| Hosted Team | $99.99 USD per month | 1,500,000 per month | 750 | 5 | 90 days | 2,000/month |
+| Hosted Scale | $499.99 USD per month | 10,000,000 per month | 5,000 | 25 | 365 days | 20,000/month |
+
+See [Hosted pricing](https://getaxonflow.com/saas-pricing/). The steps below apply to every paid plan.
 
 To activate an installed plugin:
 
@@ -623,7 +632,7 @@ More examples — content/social agents, data analysts, RAG pipelines, and named
 
 ## MCP tools available to your agent
 
-Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the agent's MCP server at `/api/v1/mcp-server`. These are served by the platform (not the plugin), so new tools become available to every plugin without a code change. Tool results come from the AxonFlow server the plugin is connected to; when a plan limit is hit, the plugin's agent tools pass on only the limit facts (which limit, its numbers, when it resets) and https://getaxonflow.com/pricing/, never the server's wording or links.
+Beyond the lifecycle hooks, OpenClaw agents can call **15 MCP tools** via the agent's MCP server at `/api/v1/mcp-server`. These are served by the platform (not the plugin), so new tools become available to every plugin without a code change. Tool results come from the AxonFlow server the plugin is connected to; when a plan limit is hit, the plugin's agent tools pass on only validated limit facts (which limit, its numbers, when it resets, and the plan name when the server sends one) and a pricing link, never the server's wording or any value that fails validation. The link is the server's `upgrade_url` only when it is an `https://` getaxonflow.com address; otherwise it is https://getaxonflow.com/saas-pricing/ (https://getaxonflow.com/pricing/ from a server that sends no plan name).
 
 **Governance (6):** `check_policy`, `check_output`, `audit_tool_call`, `list_policies`, `get_policy_stats`, `search_audit_events`
 
@@ -647,7 +656,7 @@ See [Decision Explainability](https://docs.getaxonflow.com/docs/governance/expla
 
 ### Hosted payment and limit prompts
 
-An unpaid hosted call receives HTTP 402. The call runs degraded, with a warning that names an authenticated Checkout URL when one is available, or the Hosted Portal. A paid account that reaches its monthly governed-event allowance receives HTTP 429; the call runs degraded, with a warning that names the reset time (see [When governance is degraded](#when-governance-is-degraded-not-linked-or-over-a-hosted-limit)).
+An unpaid hosted call receives HTTP 402. The call runs degraded, with a warning that names an authenticated Checkout URL when one is available, or the Hosted Portal. A paid account that reaches its monthly governed-event allowance receives HTTP 429; the call runs degraded, with a warning that names the reset time (see [When governance is degraded](#when-governance-is-degraded-not-linked-or-over-a-hosted-limit)). When the server names the plan, the warning names it, for example `AxonFlow: Your Hosted Team plan reached its limit (monthly governed-event allowance, limit 1500000). AxonFlow is not governing calls until 2026-02-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ...`.
 
 An unpaid call may show:
 
@@ -655,7 +664,7 @@ An unpaid call may show:
 [AxonFlow] AxonFlow governance is OFF: this Hosted account has no active plan. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ~/.config/axonflow/degraded-audit.jsonl. To turn governance on, complete checkout: https://checkout.stripe.com/...
 ```
 
-Plan limits (daily, per-minute, active policies, approvals) answer with an upgrade envelope. The plugin prints its own limit notice, never the server's wording, plus, when the envelope names Hosted Starter, a link to the public pricing page (never the envelope's own links), stamps a local back-off file from `Retry-After` for non-governed service tools, and shows the nudge at most once per UTC day. This does not apply to the Hosted Starter monthly refusal above. A back-off stamp counts only within the bounds its limit can have: an authentication cooldown while it is at most 5 minutes old and ends within 5 minutes, a per-minute or rate limit while it ends within 2 minutes, any other limit while it ends within 32 days. Any other stamp is ignored and the next call asks again.
+Plan limits (daily, per-minute, active policies, approvals) answer with an upgrade envelope. The plugin prints its own limit notice, never the server's wording. When the envelope names the plan, the notice names it. On Hosted, a request limit (daily, monthly, per-minute) reads, for example, `[AxonFlow] Your Free plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2026-01-02T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Calls run with a warning and are logged locally.`; a feature or count limit names the plan and the upgrade link only. On a self-hosted endpoint, where a limit blocks, it reads `... Governed tool calls pause until <time> or an upgrade: <link>`. The reset time is the end of the billing period (`period_resets_at`) for the daily and monthly governed-event limits and the limit's own `resets_at` for a per-minute limit. Every server value is validated first: the plan name keeps letters, digits and spaces, a time must be a valid RFC 3339 date and time, and the link must be an `https://` getaxonflow.com address, otherwise https://getaxonflow.com/saas-pricing/. An older server that sends no plan name gets a plain notice. On Hosted, a request limit reads `[AxonFlow] A Hosted limit was reached on AxonFlow. AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally.`, and a feature or count limit reads `[AxonFlow] A Hosted plan limit was reached on AxonFlow.`. On a self-hosted endpoint it reads `[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.`. When the envelope names Hosted Starter, a link to the public pricing page follows (never the envelope's own links). The plugin stamps a local back-off file from `Retry-After` for non-governed service tools, and shows the nudge at most once per UTC day. This does not apply to the paid-plan monthly refusal above. A back-off stamp counts only within the bounds its limit can have: an authentication cooldown while it is at most 5 minutes old and ends within 5 minutes, a per-minute or rate limit while it ends within 2 minutes, any other limit while it ends within 32 days. Any other stamp is ignored and the next call asks again.
 
 ---
 

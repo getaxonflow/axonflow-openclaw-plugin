@@ -126,6 +126,99 @@ describe("legacy limit envelopes: Hosted degrades, self-hosted keeps its decisio
     }
   }
 
+  const planLimit = {
+    ...legacyLimit,
+    limit_type: "daily_quota",
+    limit: 1000,
+    plan: "free",
+    plan_display_name: "Free",
+    period_resets_at: "2099-06-16T00:00:00Z",
+    upgrade_url: "https://getaxonflow.com/saas-pricing/",
+  };
+
+  it("Hosted: a plan-named limit envelope runs the call with a warning that names the plan", async () => {
+    globalThis.fetch = jest.fn().mockImplementation(async () =>
+      new Response(JSON.stringify(planLimit), { status: 429 })) as typeof fetch;
+    const client = new AxonFlowClient(baseConfig);
+    const info: string[] = [];
+    client.setUpgradePromptLogger({ info: (m) => info.push(m), error: () => undefined });
+    const tool = createBeforeToolCallHandler({ current: client }, baseConfig);
+
+    expect(await tool({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(info).toEqual([
+      "[AxonFlow] Your Free plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2099-06-16T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Calls run with a warning and are logged locally.",
+    ]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain(
+      "AxonFlow: Your Free plan reached its limit (daily governed-event limit, limit 1000). AxonFlow is not governing calls until 2099-06-16T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ",
+    );
+    const message = createMessageSendingHandler({ current: client }, baseConfig);
+    expect(await message({ to: "user", content: "hello" })).toBeUndefined();
+  });
+
+  it("Hosted: the monthly-allowance 429 names the plan and the period reset in the warning", async () => {
+    globalThis.fetch = jest.fn().mockResolvedValue(new Response(JSON.stringify({
+      error: "hosted_monthly_limit_reached",
+      plan: "hosted_team",
+      plan_display_name: "Hosted Team",
+      limit: 1500000,
+      period_resets_at: "2099-07-01T00:00:00Z",
+      upgrade_url: "https://getaxonflow.com/saas-pricing/",
+    }), { status: 429 })) as typeof fetch;
+    const tool = createBeforeToolCallHandler({ current: new AxonFlowClient(baseConfig) }, baseConfig);
+
+    expect(await tool({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(String(warn.mock.calls[0]?.[0])).toContain(
+      "AxonFlow: Your Hosted Team plan reached its limit (monthly governed-event allowance, limit 1500000). AxonFlow is not governing calls until 2099-07-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/.",
+    );
+  });
+
+  it("Hosted: without plan_display_name the earlier warning is unchanged", async () => {
+    globalThis.fetch = jest.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ...planLimit, plan_display_name: undefined }), { status: 429 })) as typeof fetch;
+    const tool = createBeforeToolCallHandler({ current: new AxonFlowClient(baseConfig) }, baseConfig);
+
+    expect(await tool({ toolName: "web_fetch", params: {} })).toBeUndefined();
+    expect(String(warn.mock.calls[0]?.[0])).toContain("AxonFlow governance is OFF");
+    expect(String(warn.mock.calls[0]?.[0])).not.toContain("plan reached its limit");
+  });
+
+  it("Hosted: a plan-named feature limit names the plan and never says governance stopped in its notice", async () => {
+    globalThis.fetch = jest.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ...planLimit, limit_type: "active_policies", limit: 5, plan_display_name: "Hosted Starter" }), { status: 403 })) as typeof fetch;
+    const client = new AxonFlowClient(baseConfig);
+    const info: string[] = [];
+    client.setUpgradePromptLogger({ info: (m) => info.push(m), error: () => undefined });
+    await createBeforeToolCallHandler({ current: client }, baseConfig)({ toolName: "web_fetch", params: {} });
+    expect(info).toEqual([
+      "[AxonFlow] Your Hosted Starter plan reached its limit (active custom policy limit, limit 5). Upgrade: https://getaxonflow.com/saas-pricing/",
+    ]);
+  });
+
+  it("self-hosted: a plan-named limit still blocks, with the pause wording, and an older server keeps the generic reason", async () => {
+    const config = { ...baseConfig, mode: "self-hosted" as const };
+    globalThis.fetch = jest.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(planLimit), { status: 429 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(legacyLimit), { status: 429 })) as typeof fetch;
+    const client = new AxonFlowClient(config);
+    const info: string[] = [];
+    client.setUpgradePromptLogger({ info: (m) => info.push(m), error: () => undefined });
+    const tool = createBeforeToolCallHandler({ current: client }, config);
+
+    const first = await tool({ toolName: "web_fetch", params: {} });
+    expect(first?.block).toBe(true);
+    expect(first?.blockReason).toContain(
+      "AxonFlow: Your Free plan reached its limit (daily governed-event limit, limit 1000). Governed tool calls pause until 2099-06-16T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/",
+    );
+    expect(info[0]).toBe(
+      "[AxonFlow] Your Free plan reached its limit (daily governed-event limit, limit 1000). Governed tool calls pause until 2099-06-16T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/",
+    );
+    const second = await tool({ toolName: "web_fetch", params: {} });
+    expect(second?.block).toBe(true);
+    expect(second?.blockReason).toContain("AxonFlow tier limit reached; this action cannot proceed without governance.");
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("Hosted: an ordinary unstructured 429 is a request limit too: the call runs degraded", async () => {
     const fetchMock = jest.fn().mockResolvedValue(
       new Response(JSON.stringify({ error: "temporary capacity limit" }), { status: 429 }),

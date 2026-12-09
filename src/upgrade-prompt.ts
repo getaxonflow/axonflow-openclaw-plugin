@@ -70,9 +70,17 @@ export type V1LimitType = typeof V1_LIMIT_TYPES[number];
 /** The only link the upgrade line ever names: the public pricing page. */
 export const DEFAULT_UPGRADE_COMPARE_URL = "https://getaxonflow.com/pricing/";
 
-/** The plugin's own limit line; the server's upgrade wording is never logged. */
+/** The plugin's own limit line where a limit blocks (a self-hosted endpoint);
+ * the server's upgrade wording is never logged. */
 export const LIMIT_REACHED_LINE =
   "[AxonFlow] Free-tier limit reached on AxonFlow; governed tool calls pause until it resets.";
+
+/** On Hosted, a request limit with no usable plan name: the call runs degraded. */
+export const HOSTED_LIMIT_DEGRADED_LINE =
+  "[AxonFlow] A Hosted limit was reached on AxonFlow. AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally.";
+
+/** On Hosted, a feature or count limit with no usable plan name: nothing degrades. */
+export const HOSTED_LIMIT_REACHED_LINE = "[AxonFlow] A Hosted plan limit was reached on AxonFlow.";
 
 export interface V1UpgradeBlock {
   tier: string;
@@ -90,6 +98,135 @@ export interface V1RateLimitEnvelope {
   window?: string;
   resets_at?: string;
   upgrade: V1UpgradeBlock;
+  /** Hosted plan fields (newer servers; every one optional). */
+  plan?: string;
+  plan_display_name?: string;
+  limit_reached_at?: string;
+  period_resets_at?: string;
+  upgrade_url?: string;
+}
+
+/** The Hosted pricing page, named when a server's upgrade_url is absent or
+ * fails the allow-list below. */
+export const SAAS_PRICING_URL = "https://getaxonflow.com/saas-pricing/";
+
+const RFC3339_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$/;
+const UPGRADE_URL_RE = /^https:\/\/([a-z0-9][a-z0-9-]*\.)*getaxonflow\.com(\/[A-Za-z0-9._~/?=&%-]*)?$/;
+
+/** A server-supplied plan name, safe to print: letters, digits and single
+ * spaces only, at most 40 characters. Null when nothing is left. */
+export function safePlanName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.replace(/[^A-Za-z0-9 ]/g, "").replace(/ +/g, " ").trim().slice(0, 40).trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/** A server-supplied RFC 3339 time, or null when it is not one. The length
+ * is checked before the pattern, and every field must be in range. */
+export function safeTimestamp(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 40) return null;
+  const m = RFC3339_RE.exec(value);
+  if (m === null) return null;
+  const [y, mo, d, h, mi, se] = [m[1], m[2], m[3], m[4], m[5], m[6]].map(Number) as [number, number, number, number, number, number];
+  if (mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || se > 59) return null;
+  // Days in this month, February 29 only in a leap year.
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1] ?? 0;
+  if (d > daysInMonth) return null;
+  const tz = m[8] ?? "Z";
+  if (tz !== "Z" && (Number(tz.slice(1, 3)) > 23 || Number(tz.slice(4, 6)) > 59)) return null;
+  return value;
+}
+
+/** A server-supplied upgrade link when it is an https getaxonflow.com URL;
+ * otherwise the public Hosted pricing page. */
+export function safeUpgradeUrl(value: unknown): string {
+  return typeof value === "string" && value.length <= 200 && UPGRADE_URL_RE.test(value)
+    ? value
+    : SAAS_PRICING_URL;
+}
+
+/** The plugin's own name for a limit type. */
+export function limitFactText(limitType: unknown): string {
+  switch (limitType) {
+    case "daily_quota": return "daily governed-event limit";
+    case "monthly_governed_events": return "monthly governed-event allowance";
+    case "per_minute": return "per-minute request limit";
+    case "active_policies": return "active custom policy limit";
+    case "hitl_approvals_window": return "approval limit for the last 7 days";
+    case "feature_pro_only": return "this feature is not in the plan";
+    case "decision_list_size": return "recent-decision list limit";
+    default: {
+      const t = typeof limitType === "string" ? limitType.replace(/[^a-z_]/g, "").slice(0, 40) : "";
+      return t ? `usage limit ${t}` : "usage limit";
+    }
+  }
+}
+
+/** A limit on request volume: on Hosted the call runs degraded (warned and
+ * logged locally) instead of being blocked. Feature and object-count limits
+ * are not request limits. */
+export function isRequestVolumeLimit(limitType: unknown): boolean {
+  return limitType === "per_minute" || limitType === "rate_limited" ||
+    limitType === "daily_quota" || limitType === "monthly_governed_events";
+}
+
+/** The validated plan facts of a limit answer. Every field is safe to print. */
+export interface PlanLimit {
+  plan: string;
+  limitType: string;
+  /** "daily governed-event limit, limit 1000" */
+  fact: string;
+  /** When the limit resets: the billing period's end for the daily and
+   * monthly governed-event limits, the limit's own resets_at otherwise. */
+  reset: string | null;
+  upgradeUrl: string;
+}
+
+/** The plan facts of a limit answer, or null when it carries no usable
+ * plan_display_name (an older server): callers keep their old wording. */
+export function planLimitInfo(body: unknown, limitType?: unknown): PlanLimit | null {
+  if (body == null || typeof body !== "object") return null;
+  const b = body as Record<string, unknown>;
+  const plan = safePlanName(b["plan_display_name"]);
+  if (plan === null) return null;
+  const rawType = limitType ?? b["limit_type"];
+  const type = typeof rawType === "string" ? rawType.replace(/[^a-z_]/g, "").slice(0, 40) : "";
+  const periodLimit = type === "daily_quota" || type === "monthly_governed_events";
+  const limit = typeof b["limit"] === "number" && Number.isSafeInteger(b["limit"]) && b["limit"] >= 0
+    ? `, limit ${b["limit"]}`
+    : "";
+  return {
+    plan,
+    limitType: type,
+    fact: `${limitFactText(type)}${limit}`,
+    reset: safeTimestamp(periodLimit ? b["period_resets_at"] : b["resets_at"]),
+    upgradeUrl: safeUpgradeUrl(b["upgrade_url"]),
+  };
+}
+
+/**
+ * The plan-named sentence where a limit BLOCKS (a self-hosted endpoint):
+ * "Your Hosted Team plan reached its limit (...). Governed tool calls pause
+ * until <time> or an upgrade: <url>". Null without a usable plan name.
+ */
+export function planLimitLine(body: unknown, limitType?: unknown): string | null {
+  const info = planLimitInfo(body, limitType);
+  if (info === null) return null;
+  return `Your ${info.plan} plan reached its limit (${info.fact}). Governed tool calls pause until ${info.reset ?? "the limit resets"} or an upgrade: ${info.upgradeUrl}`;
+}
+
+/**
+ * The plan-named sentence on Hosted. A request limit runs the call degraded:
+ * "Your Hosted Team plan reached its limit (...). AxonFlow is not governing
+ * calls until <time> or an upgrade: <url>. Calls run with a warning and are
+ * logged locally." A feature or object-count limit names the plan and the
+ * upgrade link only, and never says governance stopped.
+ */
+export function hostedPlanLimitLine(info: PlanLimit, resetText?: string): string {
+  const head = `Your ${info.plan} plan reached its limit (${info.fact}).`;
+  if (!isRequestVolumeLimit(info.limitType)) return `${head} Upgrade: ${info.upgradeUrl}`;
+  return `${head} AxonFlow is not governing calls until ${info.reset ?? resetText ?? "the limit resets"} or an upgrade: ${info.upgradeUrl}. Calls run with a warning and are logged locally.`;
 }
 
 /** Shape of the JSON-RPC wrapper used by the MCP path. The `text` field
@@ -336,6 +473,8 @@ export function handleEnvelope(opts: {
   logger: UpgradePromptLogger;
   cacheDir?: string;
   now?: Date;
+  /** Hosted (community-saas): a request limit runs degraded, not blocked. */
+  hosted?: boolean;
 }): HandleEnvelopeResult {
   const { status, body, retryAfterHeader, logger } = opts;
   const cacheDir = opts.cacheDir ?? axonflowCacheDir();
@@ -377,11 +516,27 @@ export function handleEnvelope(opts: {
   if (wordingSurfaced) {
     // Never the server's wording: servers before the Hosted Starter rename
     // (upgrade.tier "Pro") sold a retired plan in it.
-    const resets = typeof envelope.resets_at === "string" && envelope.resets_at
-      ? ` It resets at ${envelope.resets_at}.`
-      : "";
-    logger.info(`${LIMIT_REACHED_LINE}${resets}`);
-    if (envelope.upgrade?.tier === "HostedStarter") {
+    // A server that names the plan gets the plan-named line; an older one
+    // keeps the earlier wording. Every printed field is validated first.
+    const info = planLimitInfo(envelope);
+    const planLine = info === null
+      ? null
+      : opts.hosted === true
+        ? hostedPlanLimitLine(info)
+        : planLimitLine(envelope);
+    if (planLine !== null) {
+      logger.info(`[AxonFlow] ${planLine}`);
+    } else {
+      const resetsAt = safeTimestamp(envelope.resets_at);
+      const resets = resetsAt !== null ? ` It resets at ${resetsAt}.` : "";
+      // On Hosted the line never says "Free-tier" or that calls pause: a
+      // request limit runs the call degraded, warned and logged locally.
+      const line = opts.hosted !== true
+        ? LIMIT_REACHED_LINE
+        : isRequestVolumeLimit(envelope.limit_type) ? HOSTED_LIMIT_DEGRADED_LINE : HOSTED_LIMIT_REACHED_LINE;
+      logger.info(`${line}${resets}`);
+    }
+    if (planLine === null && envelope.upgrade?.tier === "HostedStarter") {
       logger.info(`[AxonFlow] Upgrade: ${DEFAULT_UPGRADE_COMPARE_URL} (Hosted Starter)`);
     }
   }
