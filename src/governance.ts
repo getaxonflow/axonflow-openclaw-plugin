@@ -23,6 +23,8 @@ import {
   recordProcessInput,
   shellInputProblem,
   SLOW_RULE,
+  isAskRule,
+  askRuleReason,
   SLOW_REASON,
   startCheckClock,
   stopCheckClock,
@@ -182,7 +184,7 @@ function statementForLog(params: Record<string, unknown> | undefined): string {
  * nobody answers in time. Returns undefined for any other tool.
  */
 function highRiskUnderDegrade(
-  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  event: { toolName: string; params: Record<string, unknown>; runId?: string; derivedPaths?: readonly unknown[] },
   config: AxonFlowPluginConfig,
   kind: "unlinked" | "limit",
   detail: string,
@@ -202,12 +204,22 @@ function highRiskUnderDegrade(
       title: `AxonFlow: ${event.toolName} requires approval`,
       description:
         `AxonFlow is not governing calls right now: ${why}. ${event.toolName} is listed in highRiskTools, ` +
-        "so it needs your approval before it runs.",
+        `so it needs your approval before it runs.${governanceOffNote(event)}`,
       severity: "critical",
       timeoutMs: 60_000,
       timeoutBehavior: "deny",
     },
   };
+}
+
+/**
+ * When a call that is put up for approval because governance is degraded
+ * would also turn governance off, the prompt says so: the person approving
+ * it should know. Empty otherwise.
+ */
+function governanceOffNote(event: { toolName: string; params: Record<string, unknown>; derivedPaths?: readonly unknown[] }): string {
+  const off = governanceOffReason(event.toolName, event.params, event.derivedPaths);
+  return off === null ? "" : ` This call would also turn AxonFlow governance off: ${off}.`;
 }
 
 const DEGRADE_WHY_UNLINKED = "this install is not linked to an AxonFlow Hosted account";
@@ -222,7 +234,7 @@ const DEGRADE_WHY_LIMIT = "the Hosted plan reached a request limit";
  * degraded call, and the warning is shown as before.
  */
 function approvalUnderLimit(
-  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  event: { toolName: string; params: Record<string, unknown>; runId?: string; derivedPaths?: readonly unknown[] },
   detail: string,
   full: string,
   short: string,
@@ -240,7 +252,7 @@ function approvalUnderLimit(
   return {
     requireApproval: {
       title: `AxonFlow: ${event.toolName} requires approval`,
-      description: `${full} ${event.toolName} needs your approval before it runs.`,
+      description: `${full} ${event.toolName} needs your approval before it runs.${governanceOffNote(event)}`,
       severity: "critical",
       timeoutMs: 60_000,
       timeoutBehavior: "deny",
@@ -250,7 +262,7 @@ function approvalUnderLimit(
 
 /** Over a request limit: the call needs approval, with the warning; logged every time. */
 function degradeOverLimit(
-  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  event: { toolName: string; params: Record<string, unknown>; runId?: string; derivedPaths?: readonly unknown[] },
   config: AxonFlowPluginConfig,
   limitType: string,
   planLimit?: PlanLimit | null,
@@ -282,7 +294,7 @@ function degradeOverLimit(
  * the call should run.
  */
 function readOnlyRunsAnyway(
-  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  event: { toolName: string; params: Record<string, unknown>; runId?: string; derivedPaths?: readonly unknown[] },
   reason: string,
   config: AxonFlowPluginConfig,
 ): boolean {
@@ -425,6 +437,7 @@ export function createBeforeToolCallHandler(
     params: Record<string, unknown>;
     runId?: string;
     toolCallId?: string;
+    derivedPaths?: readonly unknown[];
   }): Promise<BeforeToolCallResult | undefined> => {
     try {
       // The seatbelt and the config check share one time budget per call
@@ -471,6 +484,7 @@ function beforeToolCallChecks(
     params: Record<string, unknown>;
     runId?: string;
     toolCallId?: string;
+    derivedPaths?: readonly unknown[];
   }): Promise<BeforeToolCallResult | undefined> => {
     // A repository's .env in the gateway's directory may have chosen where or
     // how AxonFlow decides: every call is blocked, before any request.
@@ -516,17 +530,19 @@ function beforeToolCallChecks(
       return substitutedParamsCheck(event, result, result.params, lineBefore);
     }
     if (result !== undefined) return result;
-    const off = governanceOffReason(event.toolName, event.params);
+    const off = governanceOffReason(event.toolName, event.params, event.derivedPaths);
     if (off === null) return undefined;
     recordToolCallApprovalRequired();
     return { requireApproval: governanceOffApproval(off) };
   };
 }
 
-function slowApproval(): NonNullable<BeforeToolCallResult["requireApproval"]> {
+function slowApproval(rule: string = SLOW_RULE): NonNullable<BeforeToolCallResult["requireApproval"]> {
   return {
     title: "AxonFlow: approve a command it cannot check",
-    description: `This command needs your approval: it is ${SLOW_REASON}, so the local seatbelt could not read it.`,
+    description: rule === SLOW_RULE
+      ? `This command needs your approval: it is ${SLOW_REASON}, so the local seatbelt could not read it.`
+      : `This command needs your approval: it is ${askRuleReason(rule)}, so the local seatbelt cannot tell what it acts on.`,
     severity: "critical",
     timeoutMs: 60_000,
     timeoutBehavior: "deny",
@@ -552,7 +568,7 @@ function governanceOffApproval(off: string): NonNullable<BeforeToolCallResult["r
  * decision it had (an approval it already carries stays).
  */
 function substitutedParamsCheck(
-  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  event: { toolName: string; params: Record<string, unknown>; runId?: string; derivedPaths?: readonly unknown[] },
   result: BeforeToolCallResult,
   masked: Record<string, unknown>,
   lineBefore: ReturnType<typeof processLineSnapshot> | null,
@@ -573,20 +589,20 @@ function substitutedParamsCheck(
     };
   }
   const seatbelt = catastrophicReason(event.toolName, masked);
-  if (seatbelt === null || seatbelt === SLOW_RULE || seatbeltOff()) recordProcessInput(event.toolName, masked);
+  if (seatbelt === null || isAskRule(seatbelt) || seatbeltOff()) recordProcessInput(event.toolName, masked);
   if (seatbelt !== null && seatbeltOff()) {
     logDegraded({ kind: "seatbelt", detail: `redaction substitution: seatbelt off by ${seatbeltOffFile()}; would deny: ${seatbelt}`, toolName: event.toolName, statement, sessionId: event.runId });
-  } else if (seatbelt === SLOW_RULE) {
-    logDegraded({ kind: "seatbelt", detail: `redaction substitution: ${SLOW_REASON}`, toolName: event.toolName, statement, sessionId: event.runId });
+  } else if (seatbelt !== null && isAskRule(seatbelt)) {
+    logDegraded({ kind: "seatbelt", detail: `redaction substitution: ${askRuleReason(seatbelt)}`, toolName: event.toolName, statement, sessionId: event.runId });
     recordToolCallApprovalRequired();
-    return { params: masked, requireApproval: slowApproval() };
+    return { params: masked, requireApproval: slowApproval(seatbelt) };
   } else if (seatbelt !== null) {
     logDegraded({ kind: "seatbelt", detail: `redaction substitution: ${seatbelt}`, toolName: event.toolName, statement, sessionId: event.runId });
     recordToolCallBlocked();
     return { block: true, blockReason: seatbeltReason(seatbelt) };
   }
   if (result.requireApproval !== undefined) return result;
-  const off = governanceOffReason(event.toolName, masked) ?? governanceOffReason(event.toolName, event.params);
+  const off = governanceOffReason(event.toolName, masked) ?? governanceOffReason(event.toolName, event.params, event.derivedPaths);
   if (off === null) return result;
   recordToolCallApprovalRequired();
   return { params: masked, requireApproval: governanceOffApproval(off) };
@@ -601,6 +617,7 @@ function decideBeforeToolCall(
     params: Record<string, unknown>;
     runId?: string;
     toolCallId?: string;
+    derivedPaths?: readonly unknown[];
   }): Promise<BeforeToolCallResult | undefined> => {
     // Recovery and the local seatbelt run first, in every mode, with no
     // network (operator ruling 2026-12-06):
@@ -623,7 +640,7 @@ function decideBeforeToolCall(
     // A process write the seatbelt lets through (or asks about: the person may
     // approve it) extends that session's unfinished line, which the next
     // write is read joined to.
-    if (seatbelt === null || seatbelt === SLOW_RULE || seatbeltOff()) recordProcessInput(event.toolName, event.params);
+    if (seatbelt === null || isAskRule(seatbelt) || seatbeltOff()) recordProcessInput(event.toolName, event.params);
     if (seatbeltOff()) {
       // Switched off by the person (~/.config/axonflow/seatbelt-off): every
       // call is logged while the file exists, naming what would be blocked.
@@ -634,18 +651,18 @@ function decideBeforeToolCall(
         statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
         sessionId: event.runId,
       });
-    } else if (seatbelt === SLOW_RULE) {
+    } else if (seatbelt !== null && isAskRule(seatbelt)) {
       // Too long or too complex to check in time: the person decides,
       // before any request (never an allow).
       logDegraded({
         kind: "seatbelt",
-        detail: SLOW_REASON,
+        detail: askRuleReason(seatbelt),
         toolName: event.toolName,
         statement: String(event.params?.["command"] ?? event.params?.["cmd"] ?? ""),
         sessionId: event.runId,
       });
       recordToolCallApprovalRequired();
-      return { requireApproval: slowApproval() };
+      return { requireApproval: slowApproval(seatbelt) };
     } else if (seatbelt !== null) {
       logDegraded({
         kind: "seatbelt",

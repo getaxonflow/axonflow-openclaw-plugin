@@ -1,12 +1,14 @@
 /**
  * Degraded mode and the local catastrophic-command seatbelt.
  *
- * Operator ruling 2026-12-06: when AxonFlow cannot govern a call for a known,
- * user-fixable reason, the call RUNS with a clear warning instead of being
- * blocked:
- *   - unlinked: Hosted mode with no linked credential;
+ * When AxonFlow cannot govern a call for a known, user-fixable reason, the
+ * session is not bricked:
+ *   - unlinked: Hosted mode with no linked credential: the call RUNS with a
+ *               clear warning (operator ruling 2026-12-06);
  *   - limit:    the tenant is over a Hosted request limit (any HTTP 429, or a
- *               limit envelope).
+ *               limit envelope) or has no active plan (402): a governed tool
+ *               call needs a person's approval, with the warning (operator
+ *               ruling 2026-12-09).
  * Each such call is recorded locally (one JSON line in
  * `<config dir>/degraded-audit.jsonl`), so it can be reconciled later, and
  * the warning is shown on the first such call of the process, then as a short
@@ -80,6 +82,7 @@ const SYSTEM_DIRS = new Set([
   "/usr", "/usr/local", "/bin", "/sbin", "/etc", "/var", "/private", "/private/var",
   "/private/etc", "/Volumes", "/dev", "/boot", "/lib", "/lib64",
 ]);
+const SYSTEM_DIRS_LOWER = new Set([...SYSTEM_DIRS].map((d) => d.toLowerCase()));
 
 /**
  * True when the (quote-stripped) word names /, the home directory, /Users or
@@ -119,6 +122,28 @@ function firmlink(p: string): string {
 export const SLOW_RULE = "__AXF_SLOW__";
 /** What the person sees for SLOW_RULE. */
 export const SLOW_REASON = "a command too long or complex to check in time";
+/**
+ * The rule the seatbelt answers for a recursive rm/chmod/chown/chgrp, a
+ * deleting find or an rsync --delete whose relative target climbs with `..`
+ * while the working
+ * directory is not known: it could name anything, so the person decides.
+ */
+export const CLIMB_RULE = "__AXF_CLIMB__";
+/** What the person sees for CLIMB_RULE. */
+export const CLIMB_REASON = "a recursive command on a relative path that climbs with .. from a working directory that is not known";
+/** True for a seatbelt answer that asks the person instead of denying. */
+export function isAskRule(r: string | null): boolean {
+  return r === SLOW_RULE || r === CLIMB_RULE;
+}
+/** What the person sees for an ask rule. */
+export function askRuleReason(r: string): string {
+  return r === CLIMB_RULE ? CLIMB_REASON : SLOW_REASON;
+}
+/** A relative word that climbs with `..` (`..`, `../x`, `a/../../b`). */
+function climbsRelative(w: string): boolean {
+  if (/^(\/|~|\$)/.test(w)) return false;
+  return w.split("/").includes("..");
+}
 /** A command longer than this is not read at all (any depth). */
 export const CHECK_MAX_BYTES = 262144;
 /** Before any per-word work: a command (data here-doc bodies dropped) over this... */
@@ -250,11 +275,14 @@ function protectedTarget(word: string, home: string): boolean {
     if (t === "") { t = "/"; break; }
   }
   if (t === "/*") t = "/";
-  if (t === "/" || t === "~" || t === "$HOME" || t === "${HOME}" || t === "~/*") return true;
-  if (SYSTEM_DIRS.has(t)) return true;
-  if (home !== "" && home !== "/" && t === (home.endsWith("/") ? home.slice(0, -1) : home)) return true;
-  if (/^\/(Users|home)\/[\s\S]*\/[\s\S]*$/.test(t)) return false;
-  return /^\/(Users|home)\/[\s\S]+$/.test(t);
+  // Names are compared in any letter case (APFS opens /USR as /usr), after
+  // NFKC (ſ is s, K is k).
+  const lt = t.normalize("NFKC").toLowerCase();
+  if (lt === "/" || lt === "~" || lt === "$home" || lt === "${home}" || lt === "~/*") return true;
+  if (SYSTEM_DIRS_LOWER.has(lt)) return true;
+  if (home !== "" && home !== "/" && lt === (home.endsWith("/") ? home.slice(0, -1) : home).normalize("NFKC").toLowerCase()) return true;
+  if (/^\/(users|home)\/[\s\S]*\/[\s\S]*$/.test(lt)) return false;
+  return /^\/(users|home)\/[\s\S]+$/.test(lt);
 }
 
 const WRAPPERS = new Set([
@@ -451,6 +479,7 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
     if (base === "rm" && words.includes("--no-preserve-root")) return "rm --no-preserve-root";
     let recursive = false;
     let target = "";
+    let climb = false;
     let opts = true;
     for (let k = i + 1; k < n; k++) {
       const w = words[k]!;
@@ -467,9 +496,13 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
       } else if (protectedInCwd(w, home, st)) {
         // A relative word (.., *, $PWD) in a known working directory.
         target = `${w} (in ${st.cwd})`;
+      } else if (st.cwd === "" && climbsRelative(w)) {
+        // A relative word that climbs, with no known working directory.
+        climb = true;
       }
     }
     if (recursive && target !== "") return `a recursive ${base} of ${target}`;
+    if (recursive && climb) return CLIMB_RULE;
     // `echo ~ | xargs rm -rf`: the targets arrive on stdin.
     if (recursive && wrapper === "xargs" && st.pipeProtected !== "") {
       return `a recursive ${base} of ${st.pipeProtected} (through xargs)`;
@@ -486,7 +519,9 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
       if (w.startsWith("--delete") || w === "--del") del = true;
       else if (!w.startsWith("-")) last = w;
     }
-    return del && last !== "" && (protectedTarget(last, home) || protectedInCwd(last, home, st)) ? `an rsync --delete into ${last}` : null;
+    if (del && last !== "" && (protectedTarget(last, home) || protectedInCwd(last, home, st))) return `an rsync --delete into ${last}`;
+    // Into a relative target that climbs, with no known working directory.
+    return del && st.cwd === "" && climbsRelative(last) ? CLIMB_RULE : null;
   }
 
   if (FORMATTERS.test(base)) return `a disk or filesystem format (${base})`;
@@ -512,6 +547,7 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
 
   if (base === "find") {
     let rootHit = "";
+    let climbRoot = false;
     let destructive = false;
     let filtered = false;
     for (let k = i + 1; k < n; k++) {
@@ -527,10 +563,13 @@ function catastrophicSegment(depth: number, rawSeg: string, home: string, st: Sc
         // another option
       } else if (rootHit === "" && (protectedTarget(w, home) || (!st.cwdFromCd && protectedInCwd(w, home, st)))) {
         rootHit = w;
+      } else if (st.cwd === "" && climbsRelative(w)) {
+        climbRoot = true;
       }
     }
     if (findFiltered(words.slice(i + 1))) filtered = true;
-    return destructive && rootHit !== "" && !filtered ? `a find that deletes under ${rootHit}` : null;
+    if (destructive && rootHit !== "" && !filtered) return `a find that deletes under ${rootHit}`;
+    return destructive && climbRoot && !filtered ? CLIMB_RULE : null;
   }
   return null;
 }
@@ -1008,11 +1047,14 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
   // protectedInCwd (B1).
   st.cdProtected = "";
   st.pipeProtected = "";
+  // An ask (CLIMB_RULE) is remembered: a later command may still be denied.
+  let asked: string | null = null;
   for (const seg of simpleCommands(cmd)) {
     if (seg === "") continue;
     if (outOfTime()) return SLOW_RULE;
     const reason = catastrophicSegment(depth, seg, home, st);
-    if (reason !== null) return reason;
+    if (reason === CLIMB_RULE) asked = CLIMB_RULE;
+    else if (reason !== null) return reason;
     // Remember a protected path a lister prints (echo ~, ls /, an unfiltered
     // find ~), for `... | xargs rm -rf` in the next command.
     st.pipeProtected = listsProtected(seg, home);
@@ -1028,7 +1070,7 @@ function catastrophicReasonDepth(depth: number, ifsCmd: string, home: string, st
   }
   // Too many brace lists to expand: nothing above denied, so ask.
   if (bover) return SLOW_RULE;
-  return null;
+  return asked;
 }
 
 /**
@@ -1122,14 +1164,16 @@ export function catastrophicReason(
     // command split across writes (`rm -rf ` then `~\n`) is read whole.
     // A reading that cannot be checked is asked, unless the other one denies.
     let ask = false;
+    let climb: string | null = null;
     let pending = processPending(params);
     for (const text of processSessionTexts(params)) {
       pending += text;
       if (pending.length > CHECK_MAX_CMD_BYTES) { ask = true; break; }
       const t = pending.replace(TRAILING_NEWLINES, "");
       if (t.trim() === "") continue;
-      const r = catastrophicReasonDepth(0, t, home, { cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false });
+      const r = readBothWays(t, home, () => ({ cdProtected: "", pipeProtected: "", cwd: "", cwdFromCd: false }));
       if (r === SLOW_RULE) ask = true;
+      else if (r === CLIMB_RULE) climb = CLIMB_RULE;
       else if (r !== null) return r;
     }
     // A line that holds anything but typed printable characters (#226: a
@@ -1145,7 +1189,7 @@ export function catastrophicReason(
       lines.pop();
       if (lines.some(historyRewrites)) ask = true;
     }
-    return ask || tr.askOnEnd ? SLOW_RULE : null;
+    return ask || tr.askOnEnd ? SLOW_RULE : climb;
   }
   // Trailing newlines carry no command (the bash reads the command with $( ),
   // which drops them).
@@ -1153,7 +1197,29 @@ export function catastrophicReason(
   if (cmd === "") return null;
   const wd = shellWorkdirOf(params);
   const cwd = /^(\/|~|\$HOME|\$\{HOME\})/.test(wd) ? resolveFrom(wd, "") : "";
-  return catastrophicReasonDepth(0, cmd, home, { cdProtected: "", pipeProtected: "", cwd, cwdFromCd: false });
+  return readBothWays(cmd, home, () => ({ cdProtected: "", pipeProtected: "", cwd, cwdFromCd: false }));
+}
+
+/**
+ * The seatbelt's answer for a command read twice: as bash parses it, and as
+ * NFKC (APFS folds compatibility forms in names: /Uſers is /Users). NFKC also
+ * turns fullwidth punctuation into shell syntax bash never sees (＂ is a
+ * literal to bash), so neither reading alone decides: the more restrictive
+ * answer stands (a deny over an ask over an allow).
+ */
+function readBothWays(cmd: string, home: string, fresh: () => ScanState): string | null {
+  const asParsed = catastrophicReasonDepth(0, cmd, home, fresh());
+  const folded = cmd.normalize("NFKC");
+  if (folded === cmd) return asParsed;
+  return mostRestrictive(asParsed, catastrophicReasonDepth(0, folded, home, fresh()));
+}
+
+/** A deny over an ask over an allow; the first of two equals. */
+function mostRestrictive(a: string | null, b: string | null): string | null {
+  if (a !== null && !isAskRule(a)) return a;
+  if (b !== null && !isAskRule(b)) return b;
+  if (a === SLOW_RULE || b === SLOW_RULE) return SLOW_RULE;
+  return a ?? b;
 }
 
 /**
@@ -2131,15 +2197,22 @@ function governanceHome(): string {
   return governanceHomeForTests ?? os.homedir();
 }
 
-export function governanceOffReason(toolName: string, params: Record<string, unknown> | undefined): string | null {
+export function governanceOffReason(
+  toolName: string,
+  params: Record<string, unknown> | undefined,
+  derivedPaths?: readonly unknown[],
+): string | null {
   if (FILE_WRITE_TOOLS.has(toolName.trim().toLowerCase())) {
     const targets = fileToolTargets(toolName.trim().toLowerCase(), params);
     if (typeof targets === "string") return `it is a file write whose target files cannot be read (${targets})`;
-    for (const filePath of targets) {
+    // OpenClaw hands the hook apply_patch's targets resolved against the
+    // agent's working directory: checked too.
+    const resolved = Array.isArray(derivedPaths) ? derivedPaths.filter((d): d is string => typeof d === "string" && d !== "") : [];
+    const base = shellWorkdirOf(params);
+    for (const filePath of [...targets, ...resolved]) {
       if (filePath.length > CHECK_MAX_WORD_BYTES) return `it names a path too long to check (over ${CHECK_MAX_WORD_BYTES} characters)`;
-      const p = normalizePaths(filePath, governanceHome());
-      if (touchesConfig(p)) return "it changes AxonFlow's saved credential or settings";
-      if (p.includes(`/extensions/${PLUGIN_ID}/`) || p.endsWith(`/extensions/${PLUGIN_ID}`)) return "it changes the installed AxonFlow plugin";
+      const why = fileTargetReason(filePath, base);
+      if (why !== null) return why;
     }
     return null;
   }
@@ -2149,6 +2222,17 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
   if (raw.length > CHECK_MAX_BYTES) return `it is a command too long to check (over ${CHECK_MAX_BYTES} characters)`;
   const size = sizeOver(raw);
   if (size !== null) return `it is ${size}`;
+  // Read twice, and the first answer stands (each is an ask): the command
+  // as bash parses it, and as NFKC. APFS folds compatibility forms in names
+  // (extenſions is extensions, K is K), but NFKC also turns fullwidth
+  // punctuation into shell syntax bash never sees (＂ is a literal to bash),
+  // so the NFKC reading is never the only one.
+  const nfkc = raw.normalize("NFKC");
+  return shellGovernanceOff(raw, params) ?? (nfkc === raw ? null : shellGovernanceOff(nfkc, params));
+}
+
+/** The governance-off reason for one reading of a shell command, or null. */
+function shellGovernanceOff(raw: string, params: Record<string, unknown> | undefined): string | null {
   // A here-doc body that nothing runs is data (a file the command writes,
   // say), not paths: dropped first.
   const cmd = dropHereDocBodies(raw).join("\n");
@@ -2191,11 +2275,68 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
   return null;
 }
 
+/**
+ * Why writing `raw` would touch AxonFlow's own files, or null. The target is
+ * resolved first: an absolute path (after ~ and $HOME) as it is, a relative
+ * one against the call's working directory when the call names one. With no
+ * known working directory a relative target is read as written, and against
+ * the home directory and the gateway's directory (a workspace can be either);
+ * one that climbs with `..` could land anywhere, so it is asked. Matched in
+ * any letter case (macOS file names are case-insensitive).
+ */
+function fileTargetReason(raw: string, base: string): string | null {
+  const home = governanceHome();
+  // Only ~ and $HOME are spelled out here; `..` is resolved by path.resolve,
+  // which keeps every level (src/../../x is ../x, not src/x).
+  // APFS opens a name in any letter case and folds compatibility forms
+  // (ſ is s, K is k): the target is matched as NFKC, lower case.
+  const expanded = expandHome(raw.normalize("NFKC"), home);
+  let candidates: string[];
+  let climbs = false;
+  if (path.isAbsolute(expanded)) {
+    candidates = [path.resolve(expanded)];
+  } else {
+    // A file tool resolves a relative path against its own workspace, which
+    // the hook is not told: the call's workdir/cwd is one more guess, not
+    // the answer. Read as written, against home, the gateway's directory
+    // and that workdir; a path that climbs with .. could land anywhere.
+    candidates = [expanded, path.resolve(home, expanded), path.resolve(process.cwd(), expanded)];
+    const b = expandHome(base.normalize("NFKC"), home);
+    if (base !== "" && path.isAbsolute(b)) candidates.push(path.resolve(b, expanded));
+    climbs = expanded.split(/[\\/]/).includes("..");
+  }
+  const plugin = pluginDir().normalize("NFKC").toLowerCase();
+  for (const c of candidates) {
+    const low = c.toLowerCase();
+    if (touchesConfig(c) || AXONFLOW_DIR_SEGMENT.test(low)) return "it changes AxonFlow's saved credential or settings";
+    if (low.includes(`/extensions/${PLUGIN_ID}/`) || low.endsWith(`/extensions/${PLUGIN_ID}`) || low === plugin || low.startsWith(`${plugin}/`)) {
+      return "it changes the installed AxonFlow plugin";
+    }
+  }
+  if (climbs) return "it is a file write to a relative path that climbs with .. from a workspace that is not known";
+  return null;
+}
+
+/** A path with a leading ~ or $HOME / ${HOME} spelled out as the home directory. */
+function expandHome(p: string, home: string): string {
+  if (p === "~" || p === "$HOME" || p === "${HOME}") return home;
+  for (const pre of ["~/", "$HOME/", "${HOME}/"]) if (p.startsWith(pre)) return `${home}/${p.slice(pre.length)}`;
+  return p;
+}
+
+/**
+ * AxonFlow's config or cache directory under any prefix (another home, a
+ * sandbox root). `Caches` and `Application Support` without `Library/`: a
+ * relative target is also read against home, and a workspace the hook is not
+ * told (such as ~/Library) can hold `Application Support/axonflow`.
+ */
+const AXONFLOW_DIR_SEGMENT = /\/(\.config|\.cache|caches|application support)\/axonflow(\/|$)/;
+
 /** OpenClaw's file-writing tools, whose target path is checked like a command. */
 const FILE_WRITE_TOOLS = new Set(["write", "edit", "apply_patch", "multiedit", "multi_edit"]);
 
 /** The keys a file tool, or one entry of its `edits`, may name its file under. */
-const FILE_PATH_KEYS = ["path", "file_path", "filePath", "file"];
+const FILE_PATH_KEYS = ["path", "file_path", "filePath", "filepath", "file"];
 /** apply_patch's hunk headers (OpenClaw's parser trims each line before it matches them). */
 const PATCH_TARGET_MARKERS = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "];
 /** A patch larger than this is not read: it needs approval. */
@@ -2270,7 +2411,7 @@ export function normalizePaths(text: string, home: string = os.homedir()): strin
   for (;;) {
     const prev = t;
     t = t.replace(/\/\/+/g, "/").replace(/\/\.\//g, "/").replace(/\/\.$/, "/")
-      .replace(/\/[^/\s]+\/\.\.\//, "/").replace(/\/[^/\s]+\/\.\.(\s|$)/, "/$1");
+      .replace(/\/(?!\.\.(?:\/|\s|$))[^/\s]+\/\.\.\//, "/").replace(/\/(?!\.\.(?:\/|\s|$))[^/\s]+\/\.\.(\s|$)/, "/$1");
     if (t === prev) return t;
   }
 }
@@ -2338,7 +2479,7 @@ function protectedDirs(home: string): string[] {
  */
 function touchesConfig(text: string): boolean {
   const home = governanceHome();
-  const t = normalizePaths(text, home).toLowerCase();
+  const t = normalizePaths(text, home).normalize("NFKC").toLowerCase();
   const lhome = home.toLowerCase();
   const dirs = protectedDirs(home);
   if (dirs.some((d) => namesPath(t, d))) return true;
@@ -2353,7 +2494,7 @@ function touchesConfig(text: string): boolean {
   if (/\.config|\.cache|application support|caches/.test(t) &&
       /(^|[\s=:;&|(<>`'"])axonflow(\/|$|[\s;&|)<>`'"])/.test(t)) return true;
   if (/(^|[^a-z0-9_])axonflow_(config|cache)_dir([^a-z0-9_]|$)/.test(t)) return true;
-  return /(^|[^a-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json|install-linked|seatbelt-off|trusted-env|throttle-until)([^a-z0-9_.-]|$)/.test(t);
+  return /(^|[^a-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json|install-linked|seatbelt-off|trusted-env|throttle-until|degraded-audit\.jsonl|openclaw-plugin-runtime-state\.json)([^a-z0-9_.-]|$)/.test(t);
 }
 
 export function isReadOnlyTool(toolName: string): boolean {

@@ -9,6 +9,7 @@ import type { AxonFlowClient } from "../src/axonflow-client.js";
 import type { AxonFlowPluginConfig } from "../src/config.js";
 import {
   catastrophicReason,
+  CLIMB_RULE,
   processTexts,
   resetDegradedNoticesForTests,
   resetProcessLinesForTests,
@@ -94,11 +95,42 @@ describe("B1: the working directory is where relative targets point", () => {
     ["rm -rf ..", "/tmp/x/y"],
     ["rm -rf node_modules", "~/proj"],
     ["rm -rf ./build *.log", "~/proj"],
-    ["rm -rf ..", "proj"],
-    ["rm -rf ..", undefined],
     ["find . -name '*.pyc' -delete", "~"],
+    // (control) no workdir, a relative target that does not climb: unchanged.
+    ["rm -rf ./build", undefined],
+    ["rm -rf build/..x", undefined],
+    ["rm -f ..", undefined],
   ])("allows %j in workdir %j", (cmd, wd) => {
     expect(sb(cmd, wd)).toBeNull();
+  });
+
+  // Pre-rc.5 review: with no known working directory a recursive target that
+  // climbs with .. could name anything, so the person decides (CLIMB_RULE).
+  it.each<[string, string | undefined]>([
+    ["rm -rf ..", undefined],
+    ["rm -rf ..", "proj"],
+    ["rm -rf ../..", undefined],
+    ["rm -rf ../x/../..", undefined],
+    ["chmod -R 777 ..", undefined],
+    ["chown -R nobody ../..", undefined],
+    ["find .. -delete", undefined],
+    ["cd \"$X\" && rm -rf ..", "/tmp"],
+    ["rm -rf .. ; echo done", undefined],
+  ])("asks %j in workdir %j", (cmd, wd) => {
+    expect(sb(cmd, wd)).toBe(CLIMB_RULE);
+  });
+
+  it("a later deny still wins over a climb ask", () => {
+    expect(sb("rm -rf .. ; rm -rf /")).toBe("a recursive rm of /");
+  });
+
+  it("the hook asks, naming why", async () => {
+    const client = allowingClient();
+    const r = await handler(client)({ toolName: "exec", params: { command: "rm -rf ../.." } });
+    expect(r?.block).toBeUndefined();
+    expect(r?.requireApproval).toMatchObject({ title: "AxonFlow: approve a command it cannot check", timeoutBehavior: "deny" });
+    expect(r?.requireApproval?.description).toBe("This command needs your approval: it is a recursive command on a relative path that climbs with .. from a working directory that is not known, so the local seatbelt cannot tell what it acts on.");
+    expect(client.mcpCheckInput).not.toHaveBeenCalled();
   });
 
   it("the hook reads the workdir the tool will use", async () => {

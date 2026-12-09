@@ -15,6 +15,7 @@ import { AxonFlowHttpError, type AxonFlowClient } from "../src/axonflow-client.j
 import type { AxonFlowPluginConfig } from "../src/config.js";
 import {
   catastrophicReason,
+  CLIMB_RULE,
   degradedLogPath,
   governanceOffReason,
   setGovernanceHomeForTests,
@@ -740,7 +741,18 @@ describe("seatbelt parity with the Claude Code plugin's reference (#136 237510a)
     reason: string;
   }>).map((r) => [r.command, r.verdict, r.reason] as const);
   it("has the whole corpus", () => expect(rows.length).toBe(985));
-  it.each(rows)("%j -> %s %s", (cmd, want, reason) => {
+  // Deliberate divergence (pre-rc.5 review): a recursive command whose
+  // relative target climbs with .. and no known working directory is ASKED
+  // here (CLIMB_RULE), where the reference allows it.
+  const ASKED_HERE = new Set(["rm -rf ../../../../../../.."]);
+  it("the divergent rows are allowed by the reference and asked here", () => {
+    for (const [cmd, want] of rows.filter((r) => ASKED_HERE.has(r[0]))) {
+      expect(want).toBe("ALLOW");
+      expect(catastrophicReason("exec", { command: cmd }, HOME)).toBe(CLIMB_RULE);
+    }
+    expect(rows.filter((r) => ASKED_HERE.has(r[0]))).toHaveLength(ASKED_HERE.size);
+  });
+  it.each(rows.filter((r) => !ASKED_HERE.has(r[0])))("%j -> %s %s", (cmd, want, reason) => {
     const got = catastrophicReason("exec", { command: cmd }, HOME);
     expect(got === null ? "ALLOW" : "DENY").toBe(want);
     expect(got ?? "").toBe(reason);
