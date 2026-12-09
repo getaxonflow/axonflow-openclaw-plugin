@@ -1481,6 +1481,23 @@ export function recordProcessInput(toolName: string, params: Record<string, unkn
   if (PROCESS_LINES.size > PROCESS_SESSIONS_MAX) PROCESS_LINES.delete(PROCESS_LINES.keys().next().value!);
 }
 
+/**
+ * The session's unfinished line as it is now, for one process call: taken
+ * before the call's own write is recorded, so a redaction that substitutes the
+ * write can be checked against (and recorded on) the line the shell really has
+ * (governance.ts, substitutedParamsCheck). Other sessions are not touched.
+ */
+export function processLineSnapshot(params: Record<string, unknown> | undefined): { key: string; entry: { raw: string; unknown: boolean } | undefined } {
+  const key = processSessionKey(params);
+  return { key, entry: PROCESS_LINES.get(key) };
+}
+
+/** Put one session's unfinished line back as a snapshot found it (undoing a write that never reached the shell). */
+export function restoreProcessLine(snapshot: { key: string; entry: { raw: string; unknown: boolean } | undefined }): void {
+  PROCESS_LINES.delete(snapshot.key);
+  if (snapshot.entry !== undefined) PROCESS_LINES.set(snapshot.key, snapshot.entry);
+}
+
 /** Tests only: forget every session's unfinished line. */
 export function resetProcessLinesForTests(): void {
   PROCESS_LINES.clear();

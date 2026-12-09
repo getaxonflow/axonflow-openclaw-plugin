@@ -43,10 +43,36 @@ import {
 import { planLimitInfo, readThrottleStamp, type PlanLimit } from "./upgrade-prompt.js";
 import { currentInjectedEnv, injectedEnvMessage } from "./env-injection.js";
 
+/**
+ * Hosted degrade sends an outbound message unscanned, with a warning (operator
+ * ruling 2026-12-06). An operator who set `failOpenMessages: false` explicitly
+ * asked that no message go out unscanned: it is cancelled, and the reason is
+ * logged and printed (a cancelled message carries no reason of its own).
+ */
+function cancelUnderDegrade(
+  config: AxonFlowPluginConfig,
+  kind: "unlinked" | "limit",
+  detail: string,
+  why: string,
+  content: string,
+): { cancel: true } | undefined {
+  if (config.failOpenMessagesExplicitlyFalse !== true) return undefined;
+  logDegraded({ kind, detail: `${detail}; failOpenMessages is false: cancelled`, toolName: "message_sending", statement: content });
+  console.warn(`[AxonFlow] Outbound message cancelled: AxonFlow is not governing calls right now (${why}), and failOpenMessages is set to false.`);
+  recordMessageCancelled();
+  return { cancel: true };
+}
+
+const DEGRADE_WHY_UNLINKED = "this install is not linked to an AxonFlow Hosted account";
+const DEGRADE_WHY_PAYMENT = "this Hosted account has no active plan";
+const DEGRADE_WHY_LIMIT = "the Hosted plan reached a request limit";
+
 /** An outbound message sent unscanned over a request limit: warned once, logged every time. */
-function sendOverLimit(content: string, limitType: string, planLimit?: PlanLimit | null): undefined {
+function sendOverLimit(config: AxonFlowPluginConfig, content: string, limitType: string, planLimit?: PlanLimit | null): { cancel: true } | undefined {
   // The stamp only words the warning; it never decides anything.
   const type = limitType || "rate_limited";
+  const cancelled = cancelUnderDegrade(config, "limit", type, DEGRADE_WHY_LIMIT, content);
+  if (cancelled !== undefined) return cancelled;
   const stamp = readThrottleStamp();
   const deadline = plausibleDeadline(type, stamp);
   // A server that names the plan gets the plan-named warning (validated
@@ -153,6 +179,8 @@ function messageSendingChecks(
         recordMessageCancelled();
         return { cancel: true };
       }
+      const cancelled = cancelUnderDegrade(config, "unlinked", "no linked Hosted credential", DEGRADE_WHY_UNLINKED, event.content);
+      if (cancelled !== undefined) return cancelled;
       noteDegraded({
         kind: "unlinked",
         detail: "no linked Hosted credential",
@@ -186,6 +214,7 @@ function messageSendingChecks(
       if (config.mode === "community-saas" && isAxonFlowRequestLimit(err)) {
         const limitType = requestLimitType(err);
         return sendOverLimit(
+          config,
           event.content,
           limitType,
           err instanceof AxonFlowHttpError ? planLimitInfo(err.responseBody, limitType) : null,
@@ -194,6 +223,8 @@ function messageSendingChecks(
       // Hosted, no active plan (402): sent unscanned, warned and logged, like
       // a limit. Self-hosted keeps the cancel.
       if (config.mode === "community-saas" && isAxonFlowPaymentRequired(err)) {
+        const cancelled = cancelUnderDegrade(config, "limit", "payment_required", DEGRADE_WHY_PAYMENT, event.content);
+        if (cancelled !== undefined) return cancelled;
         noteDegraded({
           kind: "limit",
           detail: "payment_required",
@@ -235,7 +266,7 @@ function messageSendingChecks(
     // The plugin's own answer for a recognised limit envelope is not a
     // decision: the message goes out unscanned, warned and logged.
     if (config.mode === "community-saas" && check.governed_limit === true) {
-      return sendOverLimit(event.content, "", check.plan_limit);
+      return sendOverLimit(config, event.content, "", check.plan_limit);
     }
 
     if (!check.allowed) {

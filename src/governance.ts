@@ -16,6 +16,9 @@ import { planLimitInfo, planLimitLine, type PlanLimit } from "./upgrade-prompt.j
 import {
   catastrophicReason,
   errorText,
+  isProcessTool,
+  processLineSnapshot,
+  restoreProcessLine,
   governanceOffReason,
   recordProcessInput,
   shellInputProblem,
@@ -170,16 +173,59 @@ function statementForLog(params: Record<string, unknown> | undefined): string {
   }
 }
 
+/**
+ * Hosted degrade (not linked, no active plan, over a request limit) runs an
+ * ordinary call with a warning (operator ruling 2026-12-06). A tool the
+ * operator listed in `highRiskTools` is a setting they turned on, and it beats
+ * that convenience default: the call needs a person's approval, denied when
+ * nobody answers in time. Returns undefined for any other tool.
+ */
+function highRiskUnderDegrade(
+  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  config: AxonFlowPluginConfig,
+  kind: "unlinked" | "limit",
+  detail: string,
+  why: string,
+): BeforeToolCallResult | undefined {
+  if (!config.highRiskTools?.includes(event.toolName)) return undefined;
+  logDegraded({
+    kind,
+    detail: `${detail}; in highRiskTools: approval required`,
+    toolName: event.toolName,
+    statement: statementForLog(event.params),
+    sessionId: event.runId,
+  });
+  recordToolCallApprovalRequired();
+  return {
+    requireApproval: {
+      title: `AxonFlow: ${event.toolName} requires approval`,
+      description:
+        `AxonFlow is not governing calls right now: ${why}. ${event.toolName} is listed in highRiskTools, ` +
+        "so it needs your approval before it runs.",
+      severity: "critical",
+      timeoutMs: 60_000,
+      timeoutBehavior: "deny",
+    },
+  };
+}
+
+const DEGRADE_WHY_UNLINKED = "this install is not linked to an AxonFlow Hosted account";
+const DEGRADE_WHY_PAYMENT = "this Hosted account has no active plan";
+const DEGRADE_WHY_LIMIT = "the Hosted plan reached a request limit";
+
 /** Run the call degraded over a request limit: warned once, logged every time. */
 function degradeOverLimit(
   event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  config: AxonFlowPluginConfig,
   limitType: string,
   planLimit?: PlanLimit | null,
-): undefined {
+): BeforeToolCallResult | undefined {
   // The stamp only words the warning (when the limit resets); it never
   // decides anything here, so a forged stamp cannot switch governance off.
   const stamp = readThrottleStamp();
   const type = limitType || "rate_limited";
+  const highRisk = highRiskUnderDegrade(event, config, "limit", type, DEGRADE_WHY_LIMIT);
+  if (highRisk !== undefined) return highRisk;
   const deadline = plausibleDeadline(type, stamp);
   // A server that names the plan gets the plan-named warning (validated
   // fields only); an older one keeps the earlier wording.
@@ -414,21 +460,93 @@ function beforeToolCallChecks(
         blockReason: `AxonFlow governance blocked: ${unreadable}, so this shell call cannot be checked.`,
       };
     }
+    // The process tool's session line before this call's own write is
+    // recorded (decideBeforeToolCall records the original before the server
+    // answers). A substituted write is checked against this line, not one
+    // that already holds text the shell never receives.
+    const lineBefore = isProcessTool(event.toolName) ? processLineSnapshot(event.params) : null;
     const result = await decide(event);
+    // A redaction SUBSTITUTES parameters (decideBeforeToolCall, #192). The
+    // tool then runs on them, so they get the same local checks the original
+    // parameters got: the seatbelt and the governance-off check.
+    if (result?.params !== undefined && result.block !== true) {
+      return substitutedParamsCheck(event, result, result.params, lineBefore);
+    }
     if (result !== undefined) return result;
     const off = governanceOffReason(event.toolName, event.params);
     if (off === null) return undefined;
     recordToolCallApprovalRequired();
-    return {
-      requireApproval: {
-        title: "AxonFlow: approve turning governance off",
-        description: `This command needs your approval because ${off}.`,
-        severity: "critical",
-        timeoutMs: 60_000,
-        timeoutBehavior: "deny",
-      },
-    };
+    return { requireApproval: governanceOffApproval(off) };
   };
+}
+
+function slowApproval(): NonNullable<BeforeToolCallResult["requireApproval"]> {
+  return {
+    title: "AxonFlow: approve a command it cannot check",
+    description: `This command needs your approval: it is ${SLOW_REASON}, so the local seatbelt could not read it.`,
+    severity: "critical",
+    timeoutMs: 60_000,
+    timeoutBehavior: "deny",
+  };
+}
+
+function governanceOffApproval(off: string): NonNullable<BeforeToolCallResult["requireApproval"]> {
+  return {
+    title: "AxonFlow: approve turning governance off",
+    description: `This command needs your approval because ${off}.`,
+    severity: "critical",
+    timeoutMs: 60_000,
+    timeoutBehavior: "deny",
+  };
+}
+
+/**
+ * The local checks for parameters a redaction substituted, with the answer
+ * the original parameters would get: input that cannot be read as one
+ * command is blocked; a catastrophic command is blocked (unless the person
+ * switched the seatbelt off); one too long or complex to check, or one that
+ * turns governance off, needs approval. A substitution that passes keeps the
+ * decision it had (an approval it already carries stays).
+ */
+function substitutedParamsCheck(
+  event: { toolName: string; params: Record<string, unknown>; runId?: string },
+  result: BeforeToolCallResult,
+  masked: Record<string, unknown>,
+  lineBefore: ReturnType<typeof processLineSnapshot> | null,
+): BeforeToolCallResult {
+  // Process tool: the original's write was recorded but is never sent. Undo
+  // it, so the substitution is read against the line the shell really has
+  // (its own session's, if it names another), and record the substitution
+  // below once the seatbelt lets it through, as for any write.
+  if (lineBefore !== null) restoreProcessLine(lineBefore);
+  const statement = String(masked["command"] ?? masked["cmd"] ?? "");
+  const unreadable = shellInputProblem(event.toolName, masked);
+  if (unreadable !== null) {
+    logDegraded({ kind: "seatbelt", detail: `redaction substitution: unreadable shell input: ${unreadable}`, toolName: event.toolName, statement: "", sessionId: event.runId });
+    recordToolCallBlocked();
+    return {
+      block: true,
+      blockReason: `AxonFlow governance blocked: the redacted parameters have ${unreadable}, so this shell call cannot be checked.`,
+    };
+  }
+  const seatbelt = catastrophicReason(event.toolName, masked);
+  if (seatbelt === null || seatbelt === SLOW_RULE || seatbeltOff()) recordProcessInput(event.toolName, masked);
+  if (seatbelt !== null && seatbeltOff()) {
+    logDegraded({ kind: "seatbelt", detail: `redaction substitution: seatbelt off by ${seatbeltOffFile()}; would deny: ${seatbelt}`, toolName: event.toolName, statement, sessionId: event.runId });
+  } else if (seatbelt === SLOW_RULE) {
+    logDegraded({ kind: "seatbelt", detail: `redaction substitution: ${SLOW_REASON}`, toolName: event.toolName, statement, sessionId: event.runId });
+    recordToolCallApprovalRequired();
+    return { params: masked, requireApproval: slowApproval() };
+  } else if (seatbelt !== null) {
+    logDegraded({ kind: "seatbelt", detail: `redaction substitution: ${seatbelt}`, toolName: event.toolName, statement, sessionId: event.runId });
+    recordToolCallBlocked();
+    return { block: true, blockReason: seatbeltReason(seatbelt) };
+  }
+  if (result.requireApproval !== undefined) return result;
+  const off = governanceOffReason(event.toolName, masked) ?? governanceOffReason(event.toolName, event.params);
+  if (off === null) return result;
+  recordToolCallApprovalRequired();
+  return { params: masked, requireApproval: governanceOffApproval(off) };
 }
 
 function decideBeforeToolCall(
@@ -484,15 +602,7 @@ function decideBeforeToolCall(
         sessionId: event.runId,
       });
       recordToolCallApprovalRequired();
-      return {
-        requireApproval: {
-          title: "AxonFlow: approve a command it cannot check",
-          description: `This command needs your approval: it is ${SLOW_REASON}, so the local seatbelt could not read it.`,
-          severity: "critical",
-          timeoutMs: 60_000,
-          timeoutBehavior: "deny",
-        },
-      };
+      return { requireApproval: slowApproval() };
     } else if (seatbelt !== null) {
       logDegraded({
         kind: "seatbelt",
@@ -523,6 +633,8 @@ function decideBeforeToolCall(
         recordToolCallBlocked();
         return { block: true, blockReason: relinkMessage() };
       }
+      const highRisk = highRiskUnderDegrade(event, config, "unlinked", "no linked Hosted credential", DEGRADE_WHY_UNLINKED);
+      if (highRisk !== undefined) return highRisk;
       noteDegraded({
         kind: "unlinked",
         detail: "no linked Hosted credential",
@@ -584,6 +696,8 @@ function decideBeforeToolCall(
         // 2026-12-06: never brick the client). The call gets no governance,
         // not the paid product. Self-hosted keeps the block.
         if (config.mode === "community-saas") {
+          const highRisk = highRiskUnderDegrade(event, config, "limit", "payment_required", DEGRADE_WHY_PAYMENT);
+          if (highRisk !== undefined) return highRisk;
           noteDegraded({
             kind: "limit",
             detail: "payment_required",
@@ -611,6 +725,7 @@ function decideBeforeToolCall(
         const limitType = requestLimitType(err);
         return degradeOverLimit(
           event,
+          config,
           limitType,
           err instanceof AxonFlowHttpError ? planLimitInfo(err.responseBody, limitType) : null,
         );
@@ -727,7 +842,7 @@ function decideBeforeToolCall(
     // The plugin's own answer for a recognised limit envelope is not a policy
     // decision: the call runs degraded.
     if (config.mode === "community-saas" && check.governed_limit === true) {
-      return degradeOverLimit(event, "", check.plan_limit);
+      return degradeOverLimit(event, config, "", check.plan_limit);
     }
 
     if (!check.allowed) {
