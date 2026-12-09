@@ -2408,12 +2408,33 @@ function fileToolTargets(tool: string, params: Record<string, unknown> | undefin
 export function normalizePaths(text: string, home: string = os.homedir()): string {
   let t = text.split("${HOME}").join(home).split("$HOME").join(home);
   t = t.replace(/(^|[\s=:'"])~\//g, (_m, pre: string) => `${pre}${home}/`);
-  for (;;) {
-    const prev = t;
-    t = t.replace(/\/\/+/g, "/").replace(/\/\.\//g, "/").replace(/\/\.$/, "/")
-      .replace(/\/(?!\.\.(?:\/|\s|$))[^/\s]+\/\.\.\//, "/").replace(/\/(?!\.\.(?:\/|\s|$))[^/\s]+\/\.\.(\s|$)/, "/$1");
-    if (t === prev) return t;
+  // One pass per word, with a stack (linear: a rewrite loop over the whole
+  // text was quadratic, 4 s for 64 KB of ~/x/../y words).
+  return t.replace(/\/\/+/g, "/").replace(/[^\s]+/g, (w: string, at: number, all: string) => collapseWord(w, at + w.length === all.length));
+}
+
+/**
+ * `.` and `seg/..` collapsed in one word, the way a stack resolves them: a
+ * `..` never cancels another `..`, nor the part before the first "/" (so
+ * `src/../../x` stays as it is, and `/a/../../x` is `/../x`). A word that
+ * ends with a collapsed part keeps its trailing "/" (`/a/b/..` is `/a/`). A
+ * final `/.` is dropped only at the end of the text (`/a/.` is `/a/` there).
+ */
+function collapseWord(word: string, endsText: boolean): string {
+  if (!word.includes("/")) return word;
+  const parts = word.split("/");
+  const out: string[] = [parts[0]!];
+  let trail = false;
+  for (let i = 1; i < parts.length; i++) {
+    const p = parts[i]!;
+    const last = i === parts.length - 1;
+    if (p === "." && (!last || endsText)) { trail = last; continue; }
+    const top = out[out.length - 1]!;
+    // "//" is already one "/", so only the first part can be empty.
+    if (p === ".." && out.length > 1 && top !== "..") { out.pop(); trail = last; continue; }
+    out.push(p);
   }
+  return out.join("/") + (trail ? "/" : "");
 }
 
 /** True when `text` names `dir` itself or a path under it (a word boundary after it). */
