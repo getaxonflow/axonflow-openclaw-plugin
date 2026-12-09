@@ -560,7 +560,7 @@ function clientIsHosted(clientRef: ClientRef): boolean {
 /**
  * The tool result's text for a limit. With a plan name: the plan-named
  * notice. Without one, on Hosted: never "Free-tier"; a request limit says
- * AxonFlow is not governing calls until it resets (they run with a warning
+ * AxonFlow is not governing calls until it resets (tool calls need approval
  * and are logged locally), a feature or count limit only that a Hosted plan
  * limit was reached. Self-hosted keeps the earlier wording.
  */
@@ -571,7 +571,7 @@ function limitText(facts: Record<string, unknown>, hosted = false): string {
     const limit = typeof facts["limit"] === "number" ? `, limit ${facts["limit"]}` : "";
     const resets = typeof facts["resets_at"] === "string" ? ` It resets at ${facts["resets_at"]}.` : "";
     const head = isRequestVolumeLimit(limitType)
-      ? `AxonFlow: a Hosted limit was reached (${limitType}${limit}). AxonFlow is not governing calls until the limit resets; calls run with a warning and are logged locally.`
+      ? `AxonFlow: a Hosted limit was reached (${limitType}${limit}). AxonFlow is not governing calls until the limit resets; tool calls need your approval and are logged locally.`
       : `AxonFlow: a Hosted plan limit was reached (${limitType}${limit}).`;
     return `${head}${resets} Plans: ${PRICING_URL}`;
   }

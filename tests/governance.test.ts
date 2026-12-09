@@ -615,18 +615,21 @@ describe("createBeforeToolCallHandler", () => {
     );
   });
 
-  it("Hosted: a monthly-limit response runs the call degraded, even when onError=block", async () => {
+  it("Hosted: a monthly-limit response needs approval, with the limit warning, even when onError=allow", async () => {
     const client = mockClient({});
     (client.mcpCheckInput as jest.Mock).mockRejectedValueOnce(
       new AxonFlowHttpError(429, "Too Many Requests", { error: "hosted_monthly_limit_reached" }, "check-input"),
     );
-    const config = baseConfig({ mode: "community-saas", onError: "block" as const });
+    const config = baseConfig({ mode: "community-saas", onError: "allow" as const });
     const handler = createBeforeToolCallHandler({ current: client }, config);
 
     resetDegradedNoticesForTests();
     const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
-      expect(await handler({ toolName: "payments_refund", params: {}, toolCallId: "call-limit" })).toBeUndefined();
+      const result = await handler({ toolName: "payments_refund", params: {}, toolCallId: "call-limit" });
+      expect(result?.block).toBeUndefined();
+      expect(result?.requireApproval).toMatchObject({ title: "AxonFlow: payments_refund requires approval", timeoutBehavior: "deny" });
+      expect(result?.requireApproval?.description).toContain("monthly governed-event allowance is used up");
       expect(String(warn.mock.calls[0]?.[0])).toContain("monthly governed-event allowance is used up");
     } finally {
       warn.mockRestore();

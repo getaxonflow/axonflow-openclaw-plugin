@@ -43,7 +43,7 @@ describe("Hosted refusal wire responses", () => {
       ["exact monthly body", '{"error":"hosted_monthly_limit_reached"}', undefined],
       ["truncated monthly body with Agent header", '{"error":', "monthly_governed_events"],
     ] as const) {
-      it(`${hook} runs degraded on ${name}: allowed, warned once, never blocked`, async () => {
+      it(`${hook} on ${name}: warned once, never blocked (a tool call needs approval, a message goes out)`, async () => {
         const fetchMock = jest.fn().mockResolvedValue(response(429, body, tierLimit));
         globalThis.fetch = fetchMock as typeof fetch;
         const client = new AxonFlowClient(config);
@@ -52,8 +52,10 @@ describe("Hosted refusal wire responses", () => {
         try {
           if (hook === "tool") {
             const check = createBeforeToolCallHandler({ current: client }, config);
-            expect(await check({ toolName: "web_fetch", params: { url: "https://example.com" } }))
-              .toBeUndefined();
+            const result = await check({ toolName: "web_fetch", params: { url: "https://example.com" } });
+            expect(result?.block).toBeUndefined();
+            expect(result?.requireApproval).toMatchObject({ title: "AxonFlow: web_fetch requires approval", timeoutBehavior: "deny" });
+            expect(result?.requireApproval?.description).toContain("monthly");
           } else {
             const check = createMessageSendingHandler({ current: client }, config);
             expect(await check({ to: "user", content: "hello" })).toBeUndefined();
@@ -71,7 +73,7 @@ describe("Hosted refusal wire responses", () => {
       });
     }
 
-    it(`${hook} runs degraded on a plain-text 402, with a warning that names the Hosted Portal`, async () => {
+    it(`${hook} on a plain-text 402: a warning that names the Hosted Portal (a tool call needs approval, a message goes out)`, async () => {
       const fetchMock = jest.fn()
         .mockResolvedValueOnce(response(402, "Payment Required"))
         .mockResolvedValueOnce(response(200, '{"checkout_url":"https://checkout.stripe.com/test"}'));
@@ -82,7 +84,9 @@ describe("Hosted refusal wire responses", () => {
       try {
         if (hook === "tool") {
           const check = createBeforeToolCallHandler({ current: client }, config);
-          expect(await check({ toolName: "web_fetch", params: {} })).toBeUndefined();
+          const result = await check({ toolName: "web_fetch", params: {} });
+          expect(result?.requireApproval).toMatchObject({ title: "AxonFlow: web_fetch requires approval", timeoutBehavior: "deny" });
+          expect(result?.requireApproval?.description).toContain("complete checkout in the Hosted Portal: https://portal.try.getaxonflow.com/hosted/start");
         } else {
           const check = createMessageSendingHandler({ current: client }, config);
           expect(await check({ to: "user", content: "hello" })).toBeUndefined();

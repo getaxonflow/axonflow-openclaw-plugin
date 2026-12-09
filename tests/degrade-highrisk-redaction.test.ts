@@ -110,11 +110,23 @@ describe("rc.1 review: explicit restrictive settings under Hosted degrade, and r
       expect(getMetrics()).toMatchObject({ toolCallsApprovalRequired: 1, toolCallsAllowed: 0 });
     });
 
-    it.each(cases)("%s (control): a tool NOT in highRiskTools still runs with the warning", async (_n, answer, unlinked) => {
-      const result = await tool(answer, HOSTED, unlinked)(EXEC);
+    // Operator ruling 2026-12-09: over a Hosted limit or without a plan, a
+    // tool NOT in highRiskTools needs approval too (with the limit warning);
+    // not linked, it still runs with the warning.
+    it.each(cases.filter((c) => !c[2]))("%s: a tool NOT in highRiskTools needs approval too, with the limit warning", async (_n, answer, _u, _why, detail) => {
+      const result = await tool(answer, HOSTED, false)(EXEC);
+      expect(result?.block).toBeUndefined();
+      expect(result?.requireApproval).toMatchObject({ title: "AxonFlow: exec requires approval", severity: "critical", timeoutMs: 60_000, timeoutBehavior: "deny" });
+      expect(result?.requireApproval?.description).toMatch(/^AxonFlow(:| governance is OFF).*Each tool call needs your approval.* exec needs your approval before it runs\.$/);
+      expect(logLines()[0]).toMatchObject({ kind: "limit", detail: detail.replace("in highRiskTools: approval required", "approval required"), tool_name: "exec" });
+      expect(getMetrics()).toMatchObject({ toolCallsApprovalRequired: 1, toolCallsAllowed: 0 });
+    });
+
+    it("not linked (control): a tool NOT in highRiskTools still runs with the warning", async () => {
+      const result = await tool({ resolve: { allowed: true, policies_evaluated: 1 } }, HOSTED, true)(EXEC);
       expect(result).toBeUndefined();
-      expect(String(warn.mock.calls[0]?.[0])).toMatch(/^\[AxonFlow\] .*(not governing calls|governance is OFF)/);
-      expect(logLines()[0]?.["detail"]).not.toMatch(/highRiskTools/);
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(/^\[AxonFlow\] AxonFlow governance is OFF for this session: this install is not linked/);
+      expect(logLines()[0]).toMatchObject({ kind: "unlinked", detail: "no linked Hosted credential" });
     });
 
     it("a once-linked install with its credential gone is still blocked, not asked (unchanged)", async () => {

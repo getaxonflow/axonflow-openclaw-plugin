@@ -2516,7 +2516,7 @@ export const HOSTED_PORTAL_URL = "https://portal.try.getaxonflow.com/hosted/star
  * plugin).
  */
 export function paymentMessage(): string {
-  return `AxonFlow governance is OFF: this Hosted account has no active plan. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ${degradedLogPath()}. To turn governance on, complete checkout in the Hosted Portal: ${HOSTED_PORTAL_URL}.`;
+  return `AxonFlow governance is OFF: this Hosted account has no active plan. Each tool call needs your approval, and calls are logged locally to ${degradedLogPath()}. To turn governance on, complete checkout in the Hosted Portal: ${HOSTED_PORTAL_URL}.`;
 }
 
 export function paymentReminder(): string {
@@ -2607,7 +2607,7 @@ export function limitStampGates(
 }
 
 export function limitMessage(limitType: string, deadlineMs: number | null): string {
-  return `AxonFlow governance is OFF until ${limitResetText(limitType, deadlineMs)}: ${limitFactPlain(limitType)}. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ${degradedLogPath()}.`;
+  return `AxonFlow governance is OFF until ${limitResetText(limitType, deadlineMs)}: ${limitFactPlain(limitType)}. Each tool call needs your approval, and calls are logged locally to ${degradedLogPath()}.`;
 }
 
 export function limitReminder(limitType: string, deadlineMs: number | null): string {
@@ -2627,7 +2627,7 @@ export function planLimitWarning(
   if (!info || !isRequestVolumeLimit(info.limitType)) return null;
   const until = info.reset ?? limitResetText(info.limitType, deadlineMs);
   return {
-    full: `AxonFlow: Your ${info.plan} plan reached its limit (${info.fact}). AxonFlow is not governing calls until ${until} or an upgrade: ${info.upgradeUrl}. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ${degradedLogPath()}.`,
+    full: `AxonFlow: Your ${info.plan} plan reached its limit (${info.fact}). AxonFlow is not governing calls until ${until} or an upgrade: ${info.upgradeUrl}. Each tool call needs your approval, and calls are logged locally to ${degradedLogPath()}.`,
     short: `AxonFlow is still not governing calls until ${until} or an upgrade (your ${info.plan} plan reached its limit).`,
   };
 }
