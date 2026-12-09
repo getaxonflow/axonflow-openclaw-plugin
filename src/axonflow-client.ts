@@ -498,9 +498,9 @@ const noopUpgradePromptLogger: UpgradePromptLogger = {
 
 /**
  * The answer for a recognised limit envelope. `governed_limit` marks it as a
- * limit, not a policy decision: since the operator ruling of 2026-12-06 the
- * caller runs the call degraded (warned and logged locally) instead of
- * blocking it. The limit type and deadline are in the throttle stamp that
+ * limit, not a policy decision: on Hosted the caller asks for a person's
+ * approval of a tool call (warned and logged locally; operator ruling
+ * 2026-12-09) instead of blocking it. The limit type and deadline are in the throttle stamp that
  * handleEnvelope just wrote.
  */
 function deniedGovernedLimit(envelope?: V1RateLimitEnvelope) {

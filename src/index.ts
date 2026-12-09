@@ -365,9 +365,9 @@ function registerAxonFlowGovernanceInner(api: {
       }
       if (result.source === "opted-out") {
         // Operator set AXONFLOW_COMMUNITY_SAAS=0. The plugin loaded but
-        // is not linked to Hosted: calls run degraded (warned, logged
-        // locally) until an explicit self-hosted endpoint is set or the
-        // client is linked.
+        // is not linked to Hosted: calls run unchecked, warned and logged
+        // locally (the unlinked degrade), until an explicit self-hosted
+        // endpoint is set or the client is linked.
         const msg =
           "AxonFlow Community SaaS auto-bootstrap skipped (AXONFLOW_COMMUNITY_SAAS=0). " +
           "Until the client is linked, governance is OFF: tool calls and outbound messages run unchecked (a local catastrophic-command check stays on) and are logged locally. " +

@@ -1,12 +1,14 @@
 /**
  * Degraded mode and the local catastrophic-command seatbelt.
  *
- * Operator ruling 2026-12-06: when AxonFlow cannot govern a call for a known,
- * user-fixable reason, the call RUNS with a clear warning instead of being
- * blocked:
- *   - unlinked: Hosted mode with no linked credential;
+ * When AxonFlow cannot govern a call for a known, user-fixable reason, the
+ * session is not bricked:
+ *   - unlinked: Hosted mode with no linked credential: the call RUNS with a
+ *               clear warning (operator ruling 2026-12-06);
  *   - limit:    the tenant is over a Hosted request limit (any HTTP 429, or a
- *               limit envelope).
+ *               limit envelope) or has no active plan (402): a governed tool
+ *               call needs a person's approval, with the warning (operator
+ *               ruling 2026-12-09).
  * Each such call is recorded locally (one JSON line in
  * `<config dir>/degraded-audit.jsonl`), so it can be reconciled later, and
  * the warning is shown on the first such call of the process, then as a short
@@ -2131,15 +2133,22 @@ function governanceHome(): string {
   return governanceHomeForTests ?? os.homedir();
 }
 
-export function governanceOffReason(toolName: string, params: Record<string, unknown> | undefined): string | null {
+export function governanceOffReason(
+  toolName: string,
+  params: Record<string, unknown> | undefined,
+  derivedPaths?: readonly unknown[],
+): string | null {
   if (FILE_WRITE_TOOLS.has(toolName.trim().toLowerCase())) {
     const targets = fileToolTargets(toolName.trim().toLowerCase(), params);
     if (typeof targets === "string") return `it is a file write whose target files cannot be read (${targets})`;
-    for (const filePath of targets) {
+    // OpenClaw hands the hook apply_patch's targets resolved against the
+    // agent's working directory: checked too.
+    const resolved = Array.isArray(derivedPaths) ? derivedPaths.filter((d): d is string => typeof d === "string" && d !== "") : [];
+    const base = shellWorkdirOf(params);
+    for (const filePath of [...targets, ...resolved]) {
       if (filePath.length > CHECK_MAX_WORD_BYTES) return `it names a path too long to check (over ${CHECK_MAX_WORD_BYTES} characters)`;
-      const p = normalizePaths(filePath, governanceHome());
-      if (touchesConfig(p)) return "it changes AxonFlow's saved credential or settings";
-      if (p.includes(`/extensions/${PLUGIN_ID}/`) || p.endsWith(`/extensions/${PLUGIN_ID}`)) return "it changes the installed AxonFlow plugin";
+      const why = fileTargetReason(filePath, base);
+      if (why !== null) return why;
     }
     return null;
   }
@@ -2191,11 +2200,58 @@ export function governanceOffReason(toolName: string, params: Record<string, unk
   return null;
 }
 
+/**
+ * Why writing `raw` would touch AxonFlow's own files, or null. The target is
+ * resolved first: an absolute path (after ~ and $HOME) as it is, a relative
+ * one against the call's working directory when the call names one. With no
+ * known working directory a relative target is read as written, and against
+ * the home directory and the gateway's directory (a workspace can be either);
+ * one that climbs with `..` could land anywhere, so it is asked. Matched in
+ * any letter case (macOS file names are case-insensitive).
+ */
+function fileTargetReason(raw: string, base: string): string | null {
+  const home = governanceHome();
+  // Only ~ and $HOME are spelled out here; `..` is resolved by path.resolve,
+  // which keeps every level (src/../../x is ../x, not src/x).
+  const expanded = expandHome(raw, home);
+  let candidates: string[];
+  if (path.isAbsolute(expanded)) {
+    candidates = [path.resolve(expanded)];
+  } else if (base !== "") {
+    const b = expandHome(base, home);
+    if (!path.isAbsolute(b)) return "it is a file write whose working directory is not an absolute path";
+    candidates = [path.resolve(b, expanded)];
+  } else if (expanded.split(/[\\/]/).includes("..")) {
+    return "it is a file write to a relative path that climbs with .. and has no known working directory";
+  } else {
+    candidates = [expanded, path.resolve(home, expanded), path.resolve(process.cwd(), expanded)];
+  }
+  const plugin = pluginDir().toLowerCase();
+  for (const c of candidates) {
+    const low = c.toLowerCase();
+    if (touchesConfig(c) || AXONFLOW_DIR_SEGMENT.test(low)) return "it changes AxonFlow's saved credential or settings";
+    if (low.includes(`/extensions/${PLUGIN_ID}/`) || low.endsWith(`/extensions/${PLUGIN_ID}`) || low === plugin || low.startsWith(`${plugin}/`)) {
+      return "it changes the installed AxonFlow plugin";
+    }
+  }
+  return null;
+}
+
+/** A path with a leading ~ or $HOME / ${HOME} spelled out as the home directory. */
+function expandHome(p: string, home: string): string {
+  if (p === "~" || p === "$HOME" || p === "${HOME}") return home;
+  for (const pre of ["~/", "$HOME/", "${HOME}/"]) if (p.startsWith(pre)) return `${home}/${p.slice(pre.length)}`;
+  return p;
+}
+
+/** AxonFlow's config or cache directory under any prefix (another home, a sandbox root). */
+const AXONFLOW_DIR_SEGMENT = /\/(\.config|\.cache|library\/caches|library\/application support)\/axonflow(\/|$)/;
+
 /** OpenClaw's file-writing tools, whose target path is checked like a command. */
 const FILE_WRITE_TOOLS = new Set(["write", "edit", "apply_patch", "multiedit", "multi_edit"]);
 
 /** The keys a file tool, or one entry of its `edits`, may name its file under. */
-const FILE_PATH_KEYS = ["path", "file_path", "filePath", "file"];
+const FILE_PATH_KEYS = ["path", "file_path", "filePath", "filepath", "file"];
 /** apply_patch's hunk headers (OpenClaw's parser trims each line before it matches them). */
 const PATCH_TARGET_MARKERS = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "];
 /** A patch larger than this is not read: it needs approval. */
@@ -2353,7 +2409,7 @@ function touchesConfig(text: string): boolean {
   if (/\.config|\.cache|application support|caches/.test(t) &&
       /(^|[\s=:;&|(<>`'"])axonflow(\/|$|[\s;&|)<>`'"])/.test(t)) return true;
   if (/(^|[^a-z0-9_])axonflow_(config|cache)_dir([^a-z0-9_]|$)/.test(t)) return true;
-  return /(^|[^a-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json|install-linked|seatbelt-off|trusted-env|throttle-until)([^a-z0-9_.-]|$)/.test(t);
+  return /(^|[^a-z0-9_.-])(axonflow\/)?(hosted-[a-z-]+\.json|try-registration\.json|user-token\.json|install-linked|seatbelt-off|trusted-env|throttle-until|degraded-audit\.jsonl|openclaw-plugin-runtime-state\.json)([^a-z0-9_.-]|$)/.test(t);
 }
 
 export function isReadOnlyTool(toolName: string): boolean {
