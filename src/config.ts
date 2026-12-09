@@ -194,8 +194,16 @@ export interface AxonFlowPluginConfig {
 
   /**
    * Tools to exclude from governance. Takes precedence over governedTools.
+   * A tool also in highRiskTools is governed anyway: highRiskTools wins.
    */
   excludedTools?: string[];
+
+  /**
+   * Tools named in both highRiskTools and excludedTools. The restrictive
+   * side wins (they are governed and require approval); set by
+   * `resolveConfig` so index.ts can say so once at startup.
+   */
+  highRiskExcludedConflict?: string[];
 
   /**
    * Operation type sent to mcp_check_input.
@@ -414,6 +422,11 @@ export function resolveConfig(
     governedTools: Array.isArray(safe["governedTools"])
       ? (safe["governedTools"] as string[])
       : [],
+    ...(() => {
+      const excluded = Array.isArray(safe["excludedTools"]) ? (safe["excludedTools"] as unknown[]) : [];
+      const both = highRiskTools.filter((name) => excluded.includes(name));
+      return both.length > 0 ? { highRiskExcludedConflict: both } : {};
+    })(),
     excludedTools: Array.isArray(safe["excludedTools"])
       ? (safe["excludedTools"] as string[])
       : [],
@@ -432,6 +445,12 @@ export function shouldGovernTool(
   toolName: string,
   config: AxonFlowPluginConfig,
 ): boolean {
+  // A tool the operator listed in highRiskTools is always governed: an
+  // explicit restrictive setting beats excludedTools and a governedTools list
+  // that leaves it out.
+  if (config.highRiskTools?.includes(toolName)) {
+    return true;
+  }
   // Excluded tools take precedence
   if (config.excludedTools && config.excludedTools.includes(toolName)) {
     return false;
