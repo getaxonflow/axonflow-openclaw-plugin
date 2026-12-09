@@ -254,8 +254,21 @@ function degradeOverLimit(
 function readOnlyRunsAnyway(
   event: { toolName: string; params: Record<string, unknown>; runId?: string },
   reason: string,
+  config: AxonFlowPluginConfig,
 ): boolean {
   if (!isReadOnlyTool(event.toolName)) return false;
+  // A read-only tool the operator listed in highRiskTools gets no exemption:
+  // the call takes the answer every other governed call gets here.
+  if (config.highRiskTools?.includes(event.toolName)) {
+    logDegraded({
+      kind: "read_only",
+      detail: `${reason} Not exempt: ${event.toolName} is in highRiskTools.`,
+      toolName: event.toolName,
+      statement: statementForLog(event.params),
+      sessionId: event.runId,
+    });
+    return false;
+  }
   noteDegraded({
     kind: "read_only",
     detail: reason,
@@ -655,7 +668,7 @@ function decideBeforeToolCall(
     const gatedLimit = limitStampGates(config.mode);
     if (gatedLimit !== null) {
       const reason = `AxonFlow governance blocked: the AxonFlow agent reported a limit (${gatedLimit}), so this tool call is blocked.`;
-      if (readOnlyRunsAnyway(event, reason)) return undefined;
+      if (readOnlyRunsAnyway(event, reason, config)) return undefined;
       recordToolCallBlocked();
       return { block: true, blockReason: reason + recoveryHint() };
     }
@@ -710,7 +723,7 @@ function decideBeforeToolCall(
           recordToolCallAllowed();
           return undefined;
         }
-        if (readOnlyRunsAnyway(event, reason)) return undefined;
+        if (readOnlyRunsAnyway(event, reason, config)) return undefined;
         recordToolCallBlocked();
         return { block: true, blockReason: reason + recoveryHint() };
       }
@@ -791,7 +804,7 @@ function decideBeforeToolCall(
           !highRiskIgnoringCase &&
           config.failOpenTools?.includes(event.toolName) === true;
         if (!operatorAllowsUngoverned && POLICY_CHECK_FAILURE_DEFAULT === "approval") {
-          if (!transportRefused && readOnlyRunsAnyway(event, "AxonFlow policy check unavailable.")) return undefined;
+          if (!transportRefused && readOnlyRunsAnyway(event, "AxonFlow policy check unavailable.", config)) return undefined;
           recordToolCallApprovalRequired();
           return { requireApproval: approvalWithoutDecision(event.toolName, err) };
         }
@@ -834,7 +847,7 @@ function decideBeforeToolCall(
       }
       // The status is the whole message: no text from the response is repeated.
       const authReason = `AxonFlow auth error (HTTP ${(err as AxonFlowHttpError).status}): the endpoint rejected this client's credentials. Fix configuration to restore tool access.`;
-      if (readOnlyRunsAnyway(event, authReason)) return undefined;
+      if (readOnlyRunsAnyway(event, authReason, config)) return undefined;
       recordToolCallBlocked();
       return { block: true, blockReason: authReason + recoveryHint() };
     }

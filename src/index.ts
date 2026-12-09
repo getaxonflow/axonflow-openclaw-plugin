@@ -248,6 +248,12 @@ function registerAxonFlowGovernanceInner(api: {
         "require approval when the policy check fails.",
     );
   }
+  if ((config.highRiskExcludedConflict ?? []).length > 0) {
+    (api.logger.warn ?? api.logger.error)(
+      `[AxonFlow] highRiskTools and excludedTools both name: ${(config.highRiskExcludedConflict ?? []).join(", ")}. ` +
+        "highRiskTools wins: those tools are governed and require approval.",
+    );
+  }
   // Transport. Say once, at startup, what the transport rule makes of the
   // configured endpoint. The rule itself is enforced on every request by
   // bounded-fetch.ts; these lines are for the operator.

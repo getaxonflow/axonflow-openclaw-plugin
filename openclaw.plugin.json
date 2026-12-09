@@ -54,7 +54,7 @@
     "failOpenTools": {
       "label": "Fail-Open Tools",
       "placeholder": "(empty = none)",
-      "help": "Exact tool names that may run WITHOUT a policy decision while the policy check is failing for a non-auth reason (unreachable, timeout, 5xx, malformed answer). Empty by default: a governed tool whose check fails then requires native OpenClaw approval. No wildcard. A tool that is also in High-Risk Tools (compared ignoring case and surrounding whitespace) still requires approval. Excluded Tools are not governed at all.",
+      "help": "Exact tool names that may run WITHOUT a policy decision while the policy check is failing for a non-auth reason (unreachable, timeout, 5xx, malformed answer). Empty by default: a governed tool whose check fails then requires native OpenClaw approval. No wildcard. A tool that is also in High-Risk Tools (compared ignoring case and surrounding whitespace) still requires approval. Excluded Tools are not governed at all, unless they are also in High-Risk Tools.",
       "advanced": true
     },
     "failOpenMessages": {
@@ -70,13 +70,13 @@
     "governedTools": {
       "label": "Governed Tools",
       "placeholder": "(empty = all tools)",
-      "help": "Only govern these tools. Empty means all tools are governed.",
+      "help": "Only govern these tools. Empty means all tools are governed. A tool in High-Risk Tools is always governed.",
       "advanced": true
     },
     "excludedTools": {
       "label": "Excluded Tools",
       "placeholder": "(empty = none excluded)",
-      "help": "Exclude these tools from governance. Takes precedence over governedTools.",
+      "help": "Exclude these tools from governance. Takes precedence over governedTools. A tool also in High-Risk Tools is governed anyway: High-Risk Tools wins.",
       "advanced": true
     },
     "defaultOperation": {
